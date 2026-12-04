@@ -1,6 +1,6 @@
 import { basename, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { getWorkspaceSpecs, downloadSpec } from './tool-specs.mjs';
+import { getWorkspaceSpecs } from './tool-specs.mjs';
 import { resolveWorkspaceShell } from './runtime/shell.mjs';
 
 const ID = 'workspace';
@@ -165,7 +165,7 @@ export default {
   id: ID, label: 'Self Evolution', defaults, create,
   preflight(ctx) { settings(ctx); },
   describe: {
-    tools: [...getWorkspaceSpecs(), downloadSpec()].map(({ name, description, parameters, tags }) =>
+    tools: getWorkspaceSpecs().map(({ name, description, parameters, tags }) =>
       ({ name, description, parameters, tags })),
     events: [{
       type: 'workspace.job', trigger: 'flush',

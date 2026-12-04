@@ -6,7 +6,15 @@ import { lookup as systemLookup } from 'node:dns/promises';
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { isIP } from 'node:net';
-import { downloadSpec } from '../tool-specs.mjs';
+function downloadSpec({ maxRedirects = 3, maxBytes = 8 * 1024 * 1024, timeoutMs = 30000 } = {}) {
+  return {
+    name: 'workspace_download',
+    description: `Download an allowlisted HTTP(S) URL into a new workspace file. Limit ${maxBytes} bytes, ${timeoutMs} ms and ${maxRedirects} redirects.`,
+    tags: ['act', 'write'],
+    interruptible: true,
+    parameters: { type: 'object', properties: { url: { type: 'string' }, path: { type: 'string' } }, required: ['url', 'path'], additionalProperties: false },
+  };
+}
 
 // Runs inside the selected DSH OS sandbox. Keep the staging hardlink until the
 // parent knows whether it should commit or remove a cancelled publication.
