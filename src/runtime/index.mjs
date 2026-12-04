@@ -42,7 +42,7 @@ export async function openWorkspace({
 
   const active = new Map();
   const jobs = perms.has('execute') && jobsDir
-    ? new CommandJobs(jobsDir, onJobComplete, onJobError, maxWaitMs)
+    ? new CommandJobs({ directory: jobsDir, notify: onJobComplete, onError: onJobError, maxWaitMs })
     : null;
   let closed = false;
   let disposing;
@@ -201,7 +201,11 @@ export async function openWorkspace({
           : await targetFor(cwd, 'read', context);
       }
       const execCommand = hasScript ? shell : command;
-      const execute = async (signal, onOutputBytes) => {
+      const preview = (hasScript ? script : [command, ...resolvedArgs].join(' '))
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 120);
+      const execute = async (signal, onChunk) => {
         const prepared = hasScript ? scriptArguments(script, { loginShell }) : { args: resolvedArgs, cleanup: async () => {} };
         try {
           return await executeCommand([execCommand, ...prepared.args], {
@@ -211,21 +215,21 @@ export async function openWorkspace({
             isolateScope,
             timeoutMs,
             signal,
-            onChunk: onOutputBytes ? chunk => onOutputBytes(chunk.length) : undefined,
+            onChunk,
           });
         } finally {
           await prepared.cleanup();
         }
       };
       return jobs
-        ? jobs.run(execCommand, waitMs, context?.signal, execute)
+        ? jobs.run({ command: execCommand, preview }, waitMs, context?.signal, execute)
         : execute(context?.signal);
     },
 
-    async workspace_job({ action, id, sinceOutputBytes } = {}, context) {
+    async workspace_job({ action, id } = {}, context) {
       ensureActive('execute', context);
       if (!jobs) throw new Error('WORKSPACE_JOBS_UNAVAILABLE');
-      return JSON.stringify(jobs.operate({ action, id, ...(sinceOutputBytes !== undefined ? { sinceOutputBytes } : {}) }));
+      return JSON.stringify(jobs.operate({ action, id }));
     },
   };
 
