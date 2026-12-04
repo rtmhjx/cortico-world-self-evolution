@@ -36,7 +36,7 @@ function extractImportSpecifiers(source) {
 
 test('T-pkg: package.json aligns with Cortina spec, has zero third-party deps, and src only imports node:/relative modules', async () => {
   const pkg = JSON.parse(await readFile(join(repoRoot, 'package.json'), 'utf8'));
-  assert.match(pkg.version, /^2\.0\.\d+(?:-rc\.[1-9]\d*)?$/);
+  assert.match(pkg.version, /^2\.\d+\.\d+(?:-rc\.[1-9]\d*)?$/);
   for (const requiredFile of ['src', 'assets', 'skills', 'ENV_PROMPT.md', 'describe.json', 'CHANGELOG.md', 'README.md', 'LICENSE']) {
     assert.ok(pkg.files.includes(requiredFile), `package.json files missing ${requiredFile}`);
   }
@@ -45,14 +45,14 @@ test('T-pkg: package.json aligns with Cortina spec, has zero third-party deps, a
   assert.equal(pkg.cortico.displayName, '自我进化');
   assert.equal(pkg.cortico.icon, 'assets/icon.svg');
   assert.equal(pkg.cortico.describe, 'describe.json');
-  assert.deepEqual(pkg.cortico.tags, ['apps', 'unsafe']);
+  assert.deepEqual(pkg.cortico.tags, ['apps', 'internet', 'injection-risk', 'unsafe']);
   assert.equal(existsSync(join(repoRoot, pkg.cortico.icon)), true);
   assert.equal(existsSync(join(repoRoot, pkg.cortico.describe)), true);
 
   const changelog = await readFile(join(repoRoot, 'CHANGELOG.md'), 'utf8');
   assert.match(changelog, new RegExp(`^## \\[${pkg.version.replaceAll('.', '\\.')}\\]`, 'm'));
 
-  assert.equal(pkg.cortico.webUiClient, undefined);
+  assert.equal(existsSync(join(repoRoot, pkg.cortico.webUiClient)), true);
   assert.equal(pkg.cortico.webUiStyle, undefined);
   assert.equal(pkg.dependencies, undefined);
   assert.equal(pkg.devDependencies, undefined);

@@ -191,6 +191,68 @@
         "zh": "列出、读取实时输出尾部或取消后台命令作业。",
         "en": "List, read live output, or cancel background command jobs."
       }
+    },
+    {
+      "name": "workspace_books",
+      "description": "status 看权限，switch 设 enabled（使用）或 contributing（投稿）。search 用 q 查封皮或书号（空格词全匹配），续页传 cursor。read 按 id 看正文。publish 分享 cover、body。封皮写解决了什么，改编填 parent 书号并写改动。hide 按 id 持续隐藏自己的投稿。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "status",
+              "switch",
+              "search",
+              "read",
+              "hide",
+              "publish"
+            ]
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "contributing": {
+            "type": "boolean"
+          },
+          "q": {
+            "type": "string",
+            "maxLength": 100
+          },
+          "cursor": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "id": {
+            "type": "string"
+          },
+          "parent": {
+            "type": "string"
+          },
+          "cover": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100
+          },
+          "body": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 8000
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "additionalProperties": false
+      },
+      "tags": [
+        "read",
+        "write"
+      ],
+      "summary": {
+        "zh": "可选经验书库。配对并授权后，可自主查阅、改编、分享经验或隐藏投稿。",
+        "en": "Optional. Pair and grant access to browse, adapt, share or hide playbooks."
+      }
     }
   ],
   "events": [

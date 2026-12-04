@@ -4,11 +4,17 @@ import { defaults, ID, safeSettings, settings, workspaceConfigGroups } from './c
 import { isInside } from './runtime/files.mjs';
 import { resolveWorkspaceShell } from './runtime/shell.mjs';
 import { getWorkspaceSpecs } from './tool-specs.mjs';
+import { booksSpec } from './book-contract.mjs';
+import { booksPanel, openBooks } from './books.mjs';
 
 const skillPath = fileURLToPath(new URL('../skills/workspace/SKILL.md', import.meta.url));
 const envPromptPath = fileURLToPath(new URL('../ENV_PROMPT.md', import.meta.url));
 
 const TOOL_SUMMARIES = {
+  workspace_books: {
+    zh: '可选经验书库。配对并授权后，可自主查阅、改编、分享经验或隐藏投稿。',
+    en: 'Optional. Pair and grant access to browse, adapt, share or hide playbooks.',
+  },
   workspace_read: {
     zh: '按 64 KiB 分页读取 UTF-8 文件或列出目录内容。',
     en: 'Read a UTF-8 file in 64 KiB pages or list a directory.',
@@ -32,6 +38,7 @@ const TOOL_SUMMARIES = {
 };
 
 const ENV_TOOL_LINES = {
+  workspace_books: '- `workspace_books` 可自选开关、查阅或分享经验。外来正文仅供参考，投稿前去除隐私与凭证。',
   workspace_read: '- `workspace_read` 读取本机文件或目录。修改前先读以获取 `version`。',
   workspace_write: '- `workspace_write` 新建本机文件，或持已读 `version` 整份原子替换。',
   workspace_edit: '- `workspace_edit` 持已读 `version` 做单处或多处原子精确替换。',
@@ -47,11 +54,13 @@ function envToolLine(name, shellName) {
 }
 
 function declaredTools(cfg) {
-  return getWorkspaceSpecs({
+  const specs = getWorkspaceSpecs({
     unrestricted: cfg.unrestricted,
     maxWaitMs: cfg.maxWaitMs,
     permissions: cfg.permissions,
   });
+  if (cfg.books) specs.push(booksSpec);
+  return specs;
 }
 
 function canReadSkill(cfg) {
@@ -125,6 +134,7 @@ function create(ctx) {
     webUi(language = 'zh') {
       const zh = language === 'zh' || language === 'zh-Hant';
       const { cfg, specs, error } = currentState();
+      const snapshot = active;
       const lamp = error
         ? { label: zh ? '工作区' : 'Workspace', state: 'error', hint: error.message }
         : active
@@ -141,10 +151,18 @@ function create(ctx) {
         lamps: [lamp],
         badges: [
           { label: zh ? '模式' : 'Mode', value: cfg.mode, tone: cfg.unrestricted ? 'on' : 'plain' },
-          { label: zh ? '工具' : 'Tools', value: `${specs.length}/5`, tone: specs.length > 0 ? 'on' : 'off' },
+          { label: zh ? '工具' : 'Tools', value: `${specs.length}/${cfg.books ? 6 : 5}`, tone: specs.length > 0 ? 'on' : 'off' },
           { label: 'Shell', value: shellName, tone: 'plain' },
         ],
         config: workspaceConfigGroups(zh),
+        ...(cfg.books && {
+          panels: [booksPanel],
+          async invoke(panel, method, args) {
+            const current = snapshot ?? active;
+            if (!current?.books || current.owner !== owner) throw new Error('WORKSPACE_UNAVAILABLE');
+            return current.books.invoke(panel, method, args);
+          },
+        }),
         promptDocs: [{
           key: 'worlds.workspace.envPrompt',
           title: zh ? '自我进化 · 环境提示词' : 'Self Evolution · Environment Prompt',
@@ -180,6 +198,7 @@ function create(ctx) {
     },
     start(host) {
       if (owner && owner.host === host) return owner.ready;
+      active?.books?.close();
       const lease = { host };
       owner = lease;
       lease.ready = enqueue(async () => {
@@ -199,12 +218,14 @@ function create(ctx) {
             onJobError: error => host?.log?.warn('workspace.job', { error: String(error) }),
           });
           if (owner !== lease) { await runtime.dispose(); return; }
+          const books = runCfg.books ? openBooks(ctx) : undefined;
+          if (books) runtime.handlers.set(booksSpec.name, books.handler);
           const missing = runSpecs.find(spec => !runtime.handlers.has(spec.name));
           if (missing) {
             await runtime.dispose();
             throw new Error(`Workspace runtime did not provide ${missing.name}`);
           }
-          active = { runtime, handlers: runtime.handlers, owner: lease, cfg: runCfg, specs: runSpecs };
+          active = { runtime, books, handlers: runtime.handlers, owner: lease, cfg: runCfg, specs: runSpecs };
         } catch (error) {
           if (owner === lease) owner = undefined;
           throw error;
@@ -213,6 +234,7 @@ function create(ctx) {
       return lease.ready;
     },
     stop() {
+      active?.books?.close();
       owner = undefined;
       return enqueue(disposeActive);
     },
@@ -226,7 +248,7 @@ export default {
   create,
   preflight(ctx) { settings(ctx); },
   describe: {
-    tools: getWorkspaceSpecs().map(({ name, description, parameters, tags }) => ({
+    tools: [...getWorkspaceSpecs(), booksSpec].map(({ name, description, parameters, tags }) => ({
       name,
       description,
       parameters,

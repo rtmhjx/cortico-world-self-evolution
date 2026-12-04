@@ -155,10 +155,10 @@ test('T-world-5: start -> stop -> start works repeatedly and stale handlers thro
   await assert.rejects(lease2Tools[0].handler({ path: '.' }), /WORKSPACE_UNAVAILABLE/);
 });
 
-test('T-world-6: world.describe and describe.json match default tools() and ENV_PROMPT.md without drift', async t => {
+test('T-world-6: declared tools match default and opt-in configurations without prompt drift', async t => {
   const ctx = await makeCtx(t, world.defaults());
   const instance = world.create(ctx);
-  const liveTools = instance.tools().map(({ name, description, parameters, tags }) => ({
+  const liveTools = () => instance.tools().map(({ name, description, parameters, tags }) => ({
     name,
     description,
     parameters,
@@ -170,10 +170,12 @@ test('T-world-6: world.describe and describe.json match default tools() and ENV_
     assert.ok(summary.zh.length > 0 && summary.en.length > 0);
     return { name, description, parameters, tags };
   });
-  assert.deepEqual(liveTools, declaredTools);
+  assert.deepEqual(liveTools(), declaredTools.filter(tool => tool.name !== 'workspace_books'));
+  ctx.cfg.books = true;
+  assert.deepEqual(liveTools(), declaredTools);
   assert.deepEqual(
     declaredTools.map(tool => tool.name),
-    getWorkspaceSpecs().map(spec => spec.name),
+    [...getWorkspaceSpecs().map(spec => spec.name), 'workspace_books'],
   );
 
   const describeFile = JSON.parse(await readFile(join(repoRoot, 'describe.json'), 'utf8'));

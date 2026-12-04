@@ -1,5 +1,9 @@
 # Changelog
 
+## [2.1.0-rc.1]
+
+新增可选的 Bot 经验书库。默认工具和环境提示词保持不变。FFA 配对、安装权限与误发隐藏集成在自我进化设置中。跨 Bot 使用需要项目服务通过平台审核并开通。
+
 All notable changes to `cortico-world-self-evolution` are documented in this file.
 
 ## [2.0.3-rc.2] - 2026-12-05

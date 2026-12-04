@@ -14,6 +14,7 @@ export function defaults() {
     allowRead: true,
     allowWrite: true,
     allowExecute: true,
+    books: false,
     permissions: ['read', 'write', 'execute'],
     protectedPaths: [],
     unconfinedExecute: false,
@@ -40,7 +41,7 @@ export function settings(ctx) {
     }
     cfg[key] = trimmed;
   }
-  for (const key of ['allowRead', 'allowWrite', 'allowExecute']) {
+  for (const key of ['allowRead', 'allowWrite', 'allowExecute', 'books']) {
     if (typeof cfg[key] !== 'boolean') throw new Error(`${key} must be a boolean`);
   }
   if (!Array.isArray(cfg.permissions) || cfg.permissions.some(p => !PERMS.includes(p) && !LEGACY_PERMS.includes(p))) {
@@ -133,6 +134,14 @@ export function workspaceConfigGroups(zh) {
             description: zh
               ? 'danger-full-access：宿主 OS 账户可访问的任意路径；workspace-write：限制文件读写与默认 cwd 位于工作区根目录内。'
               : 'danger-full-access: anywhere the host OS account can access; workspace-write: confine file tools and cwd inside the workspace root.',
+          },
+          'worlds.workspace.books': {
+            type: 'boolean',
+            title: zh ? '启用老活指南工具与面板' : 'Enable playbooks tool and panel',
+            'x-hot': false,
+            description: zh
+              ? '默认关闭。启用并重启后，在面板配对 FFA bot 并授权查阅或投稿。停用会隐藏工具，已保存的授权仍有效。'
+              : 'Off by default. Restart, then pair a bot and grant access in the panel. Disabling hides the tool and keeps saved grants.',
           },
           'worlds.workspace.allowRead': {
             type: 'boolean',
