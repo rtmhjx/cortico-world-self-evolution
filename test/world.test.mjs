@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
 import { getWorkspaceSpecs } from '../src/tool-specs.mjs';
 import world from '../src/world.mjs';
+
+const repoRoot = fileURLToPath(new URL('..', import.meta.url));
 
 async function makeCtx(t, cfg = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'workspace-world-'));
@@ -141,9 +144,104 @@ test('T-world-5: start -> stop -> start works repeatedly and stale handlers thro
   await assert.rejects(lease2Tools[0].handler({ path: '.' }), /WORKSPACE_UNAVAILABLE/);
 });
 
-test('T-world-6: world.describe.tools matches getWorkspaceSpecs() tool names', () => {
+test('T-world-6: world.describe and describe.json match default tools() and ENV_PROMPT.md without drift', async t => {
+  const ctx = await makeCtx(t, world.defaults());
+  const instance = world.create(ctx);
+  const liveTools = instance.tools().map(({ name, description, parameters, tags }) => ({
+    name,
+    description,
+    parameters,
+    tags,
+  }));
+  const declaredTools = world.describe.tools.map(({ name, description, parameters, tags, summary }) => {
+    assert.equal(typeof summary?.zh, 'string');
+    assert.equal(typeof summary?.en, 'string');
+    assert.ok(summary.zh.length > 0 && summary.en.length > 0);
+    return { name, description, parameters, tags };
+  });
+  assert.deepEqual(liveTools, declaredTools);
   assert.deepEqual(
-    world.describe.tools.map(tool => tool.name),
+    declaredTools.map(tool => tool.name),
     getWorkspaceSpecs().map(spec => spec.name),
   );
+
+  const describeFile = JSON.parse(await readFile(join(repoRoot, 'describe.json'), 'utf8'));
+  assert.deepEqual(describeFile.tools, JSON.parse(JSON.stringify(world.describe.tools)));
+  assert.deepEqual(describeFile.events, JSON.parse(JSON.stringify(world.describe.events)));
+  const envTemplate = await readFile(join(repoRoot, 'ENV_PROMPT.md'), 'utf8');
+  assert.equal(describeFile.prompts?.length, 1);
+  assert.equal(describeFile.prompts[0].key, 'worlds.workspace.envPrompt');
+  assert.equal(describeFile.prompts[0].role, 'envPrompt');
+  assert.equal(describeFile.prompts[0].content, envTemplate);
+});
+
+test('T-world-7: declarative webUi() exposes lamps, badges, config groups matching defaults(), and aligned promptDocs vars', async t => {
+  const defaults = world.defaults();
+  assert.equal(defaults.enabled, false);
+  const ctx = await makeCtx(t, { ...defaults });
+  const instance = world.create(ctx);
+
+  const zhUi = instance.webUi('zh');
+  const enUi = instance.webUi('en');
+  assert.equal(zhUi.label, '自我进化');
+  assert.equal(enUi.label, 'Self Evolution');
+  assert.equal(zhUi.lamps[0].state, 'offline');
+  assert.equal(enUi.lamps[0].state, 'offline');
+  assert.deepEqual(
+    zhUi.config.map(g => g.id),
+    enUi.config.map(g => g.id),
+  );
+  for (const group of zhUi.config) {
+    assert.equal(group.owner, 'world:workspace');
+    for (const key of Object.keys(group.schema.properties)) {
+      assert.ok(key.startsWith('worlds.workspace.'), `Unexpected config path: ${key}`);
+      const shortKey = key.slice('worlds.workspace.'.length);
+      assert.ok(Object.hasOwn(defaults, shortKey), `Missing defaults() entry for ${key}`);
+    }
+  }
+
+  const envTemplate = await readFile(join(repoRoot, 'ENV_PROMPT.md'), 'utf8');
+  const templatePlaceholders = [...new Set([...envTemplate.matchAll(/\{\{\s*([\w.]+)\s*(?:\|[^}]*)?\}\}/g)].map(m => m[1]))];
+  const doc = zhUi.promptDocs[0];
+  assert.equal(doc.role, 'envPrompt');
+  assert.deepEqual(doc.vars.map(v => v.name), templatePlaceholders);
+
+  const host = makeHost();
+  await instance.start(host);
+  assert.equal(instance.webUi('zh').lamps[0].state, 'online');
+  await instance.stop();
+  assert.equal(instance.webUi('zh').lamps[0].state, 'offline');
+
+  // Invalid draft config keeps create() and webUi() alive with error lamp, while preflight() & start() reject
+  const badCtx = await makeCtx(t, { mode: 'workspace-write', allowExecute: true, unconfinedExecute: false });
+  const badInstance = world.create(badCtx);
+  assert.equal(badInstance.webUi('zh').lamps[0].state, 'error');
+  assert.deepEqual(badInstance.tools(), []);
+  assert.equal(badInstance.envPromptVars(), null);
+  assert.throws(() => world.preflight(badCtx), /unconfinedExecute/);
+  await assert.rejects(() => badInstance.start(makeHost()), /unconfinedExecute/);
+});
+
+test('T-world-8: live pre-activation ctx.cfg toggles update tools() and envPromptVars() accurately', async t => {
+  const ctx = await makeCtx(t, world.defaults());
+  const instance = world.create(ctx);
+  assert.equal(instance.tools().length, 5);
+  assert.match(instance.envPromptVars()['workspace.skillNote'], /SKILL\.md/);
+
+  // Mutate shared ctx.cfg in-place (simulating WebUI config save before activation)
+  ctx.cfg.mode = 'workspace-write';
+  ctx.cfg.allowExecute = false;
+  assert.deepEqual(
+    instance.tools().map(tool => tool.name),
+    ['workspace_read', 'workspace_write', 'workspace_edit'],
+  );
+  const restrictedVars = instance.envPromptVars();
+  assert.equal(restrictedVars['workspace.mode'], 'workspace-write');
+  assert.equal(restrictedVars['workspace.skillNote'], '');
+  assert.doesNotMatch(restrictedVars['workspace.tools'], /workspace_run/);
+
+  ctx.cfg.allowRead = false;
+  ctx.cfg.allowWrite = false;
+  assert.deepEqual(instance.tools(), []);
+  assert.equal(instance.envPromptVars(), null);
 });

@@ -42,12 +42,20 @@
 - **支持平台**：`linux`、`win32`
 
 ### 安装方式
-1. **扩展市场安装**：在 Cortico / Coopanion WebUI 的「扩展 → 扩展市场」中搜索 `cortico-world-self-evolution`（或「自我进化」/ `Self Evolution`），点击安装并启用。
+1. **扩展市场安装**：在 Cortico / Coopanion WebUI 的「扩展 → 扩展市场」中搜索 `cortico-world-self-evolution`（或「自我进化」/ `Self Evolution`），点击安装并重启进程后激活。
 2. **命令行安装**（在宿主 `extensions/` 目录下执行）：
 
 ```sh
 pnpm add cortico-world-self-evolution
 ```
+
+### WebUI 可视化配置（免手改 JSON）
+
+安装并加载后，进入 WebUI 左侧 **World → 自我进化**：
+- **状态灯与徽标**：实时展示工作区状态灯（`online` / `loading` / `error` / `offline`）、当前模式、已启用工具数（`N/5`）与宿主 Shell。
+- **模式与工具权限**：直接下拉切换 `danger-full-access` / `workspace-write`，用开关单独启停读取（`allowRead`）、写改（`allowWrite`）、命令执行（`allowExecute`）与受限目录命令确认（`unconfinedExecute`）。修改后点击「重启」按钮即可生效并同步刷新系统前缀。
+- **目录与执行参数**：使用原生目录选择器（`x-path`）挑选 `root` 与 `jobsDir`，以秒为单位调整同步等待上限（`maxWaitMs`），或切换 `loginShell`。
+- **环境提示词（`ENV_PROMPT.md`）**：激活后自动向模型 `ENVIRONMENT` 系统前缀注入「自我进化」工具清单、协作纪律与内置 `SKILL.md` 路径，支持在 WebUI 提示词页签预览与按部署覆盖编辑。
 
 ### `config.json` 配置示例
 
@@ -59,6 +67,9 @@ pnpm add cortico-world-self-evolution
     "workspace": {
       "enabled": true,
       "mode": "danger-full-access",
+      "allowRead": true,
+      "allowWrite": true,
+      "allowExecute": true,
       "permissions": ["read", "write", "execute"]
     }
   }
@@ -71,11 +82,14 @@ pnpm add cortico-world-self-evolution
 | --- | --- | --- |
 | `enabled` | `boolean`（默认 `false`） | 是否启用本 World |
 | `mode` | `"danger-full-access"`（默认）\| `"workspace-write"` | 文件工具路径范围策略 |
+| `allowRead` | `boolean`（默认 `true`） | WebUI 开关：是否启用 `workspace_read`（与 `permissions` 取交集） |
+| `allowWrite` | `boolean`（默认 `true`） | WebUI 开关：是否启用 `workspace_write` / `workspace_edit`（与 `permissions` 取交集） |
+| `allowExecute` | `boolean`（默认 `true`） | WebUI 开关：是否启用 `workspace_run` / `workspace_job`（与 `permissions` 取交集） |
 | `root` | `string`（默认 `""`） | 工作区根目录绝对路径；留空默认取宿主 `botDir` |
 | `jobsDir` | `string`（默认 `""`） | 后台作业持久化目录绝对路径；留空默认取 `<dataDir>/workspace-jobs` |
-| `maxWaitMs` | ` integer`（默认 `600000`） | `workspace_run` 单次同步等待上限（`0` ~ `3600000` 毫秒） |
-| `permissions` | `string[]`（默认 `["read", "write", "execute"]`） | 在两种 `mode` 下均生效，控制暴露哪些工具（旧版 `"network"` 已废弃，保留兼容忽略并告警） |
-| `unconfinedExecute` | `boolean`（默认 `false`） | 当 `mode: "workspace-write"` 且 `permissions` 含 `"execute"` 时，必须显式设为 `true` |
+| `maxWaitMs` | `integer`（默认 `600000`） | `workspace_run` 单次同步等待上限（`0` ~ `3600000` 毫秒，WebUI 按秒显示） |
+| `permissions` | `string[]`（默认 `["read", "write", "execute"]`） | 在两种 `mode` 下均生效，与 `allowRead` / `allowWrite` / `allowExecute` 共同决定暴露的工具子集（旧版 `"network"` 已废弃，保留兼容忽略并告警） |
+| `unconfinedExecute` | `boolean`（默认 `false`） | 当 `mode: "workspace-write"` 且最终启用了 `"execute"` 权限时，必须显式设为 `true` |
 | `protectedPaths` | `string[]`（默认 `[]`） | 禁止文件工具写入/编辑的宿主机绝对路径列表（兼容旧环境变量 `TINA_PROTECTED_WRITE_PATHS` / `TINA_ALLOW_PROTECTED_WRITES`，环境变量已标记 deprecated） |
 | `loginShell` | `boolean`（默认 `true`） | POSIX 下 `script` 模式是否使用 `-lc` 登录 Shell（设为 `false` 改用 `-c`） |
 | `isolateScope` | `boolean`（可选） | Linux 下启用 `systemd-run --user --scope` 内存隔离（兼容 `TINA_WORKSPACE_ISOLATE_SCOPE=1`） |

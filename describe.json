@@ -25,7 +25,11 @@
       },
       "tags": [
         "read"
-      ]
+      ],
+      "summary": {
+        "zh": "按 64 KiB 分页读取 UTF-8 文件或列出目录内容。",
+        "en": "Read a UTF-8 file in 64 KiB pages or list a directory."
+      }
     },
     {
       "name": "workspace_write",
@@ -51,7 +55,11 @@
       },
       "tags": [
         "write"
-      ]
+      ],
+      "summary": {
+        "zh": "独占新建 UTF-8 文件（自动建父目录）或凭 version 原子覆盖整文件。",
+        "en": "Create a new UTF-8 file or atomically replace an existing file with version."
+      }
     },
     {
       "name": "workspace_edit",
@@ -96,7 +104,11 @@
       },
       "tags": [
         "write"
-      ]
+      ],
+      "summary": {
+        "zh": "凭已读 version 对文件做单处或多处原子精确替换。",
+        "en": "Atomically replace exact text in a file checked against its read version."
+      }
     },
     {
       "name": "workspace_run",
@@ -133,7 +145,11 @@
       },
       "tags": [
         "act"
-      ]
+      ],
+      "summary": {
+        "zh": "以宿主账户权限执行本机命令或脚本，超时或 waitMs=0 自动转后台作业并完工唤醒。",
+        "en": "Run a host command or script; backgrounds on waitMs/timeout and wakes on completion."
+      }
     },
     {
       "name": "workspace_job",
@@ -160,7 +176,11 @@
       },
       "tags": [
         "act"
-      ]
+      ],
+      "summary": {
+        "zh": "列出、读取实时输出尾部或取消后台命令作业。",
+        "en": "List, read live output, or cancel background command jobs."
+      }
     }
   ],
   "events": [
@@ -171,6 +191,14 @@
         "zh": "后台命令已结束，按作业 ID 读取结果。",
         "en": "A background command ended. Read its result by job ID."
       }
+    }
+  ],
+  "prompts": [
+    {
+      "key": "worlds.workspace.envPrompt",
+      "title": "自我进化 · 环境提示词",
+      "role": "envPrompt",
+      "content": "你已挂载本机「自我进化」（Self Evolution，World ID：`workspace`）工作区底座（模式：`{{workspace.mode}}`，访问范围：{{workspace.scope}}，默认工作目录：`{{workspace.root}}`，宿主 Shell：`{{workspace.shell}}`）。\n当用户提及「自我进化」「Self Evolution」，或需要读写本机真实文件、运行终端命令与后台任务时，使用以下已启用的 `workspace_*` 工具（注意与操作 Persona 记忆文件的工具区分）：\n\n{{workspace.tools}}\n\n{{workspace.skillNote}}\n"
     }
   ]
 }
