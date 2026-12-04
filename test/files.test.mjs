@@ -9,9 +9,12 @@ import { openWorkspace } from '../src/runtime/index.mjs';
 
 async function makeTempWorkspace(t, options = {}) {
   const root = await mkdtemp(join(tmpdir(), 'workspace-files-'));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const ws = await openWorkspace({ root, permissions: new Set(['read', 'write']), ...options });
-  t.after(() => ws.dispose());
+  let ws;
+  t.after(async () => {
+    await ws?.dispose();
+    await rm(root, { recursive: true, force: true });
+  });
+  ws = await openWorkspace({ root, permissions: new Set(['read', 'write']), ...options });
   const invoke = async (name, args) => JSON.parse(await ws.handlers.get(name)(args));
   return { root, ws, invoke };
 }
@@ -205,18 +208,21 @@ test('T-files-9: multi-page workspace_read works without version and rejects mis
 
 test('T-files-10: protectedPaths configured via symlink still blocks writes to canonical target', { skip: process.platform === 'win32' }, async t => {
   const outer = await mkdtemp(join(tmpdir(), 'workspace-prot-'));
-  t.after(() => rm(outer, { recursive: true, force: true }));
+  let ws;
+  t.after(async () => {
+    await ws?.dispose();
+    await rm(outer, { recursive: true, force: true });
+  });
   const realProtected = join(outer, 'real-secret');
   const linkProtected = join(outer, 'link-secret');
   await mkdir(realProtected);
   await symlink(realProtected, linkProtected);
 
-  const ws = await openWorkspace({
+  ws = await openWorkspace({
     root: outer,
     permissions: new Set(['read', 'write']),
     protectedPaths: [linkProtected],
   });
-  t.after(() => ws.dispose());
   const write = args => ws.handlers.get('workspace_write')(args);
 
   await assert.rejects(

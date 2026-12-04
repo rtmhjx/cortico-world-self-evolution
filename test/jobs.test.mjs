@@ -9,9 +9,20 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { CommandJobs } from '../src/runtime/command-jobs.mjs';
 import { openWorkspace } from '../src/runtime/index.mjs';
 
+const dirCleanups = new WeakMap();
+
+function afterCleanup(t, fn) {
+  dirCleanups.get(t)?.push(fn);
+}
+
 function tempDirectory(t) {
   const directory = mkdtempSync(join(tmpdir(), 'workspace-jobs-'));
-  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const closers = [];
+  dirCleanups.set(t, closers);
+  t.after(async () => {
+    while (closers.length) await closers.pop()();
+    rmSync(directory, { recursive: true, force: true });
+  });
   return directory;
 }
 
@@ -115,7 +126,7 @@ test('running job receipt reports live outputBytes and outputTail and preserves 
   const jobs = new CommandJobs({ directory, notify: job => notified.push(job.id) });
   const { promise: work, resolve: finish } = Promise.withResolvers();
   let restored;
-  t.after(async () => {
+  afterCleanup(t, async () => {
     finish('{"code":0}');
     await jobs.close();
     await restored?.close();
@@ -190,7 +201,7 @@ test('native command progress counts both output streams beyond the retained out
 test('T-job-1: running job shows live outputTail and transitions to cancelled on cancel', async t => {
   const dir = tempDirectory(t);
   const ws = await openWorkspace({ root: dir, jobsDir: join(dir, 'jobs') });
-  t.after(() => ws.dispose());
+  afterCleanup(t, () => ws.dispose());
   const run = args => ws.handlers.get('workspace_run')(args).then(JSON.parse);
   const job = args => ws.handlers.get('workspace_job')(args).then(JSON.parse);
 
@@ -216,7 +227,7 @@ test('T-job-1: running job shows live outputTail and transitions to cancelled on
 test('T-job-2: reading a completed job multiple times returns identical output without double truncation', async t => {
   const dir = tempDirectory(t);
   const ws = await openWorkspace({ root: dir, jobsDir: join(dir, 'jobs') });
-  t.after(() => ws.dispose());
+  afterCleanup(t, () => ws.dispose());
   const run = args => ws.handlers.get('workspace_run')(args).then(JSON.parse);
   const job = args => ws.handlers.get('workspace_job')(args).then(JSON.parse);
 
@@ -238,7 +249,7 @@ test('T-job-2: reading a completed job multiple times returns identical output w
 test('T-job-3: workspace_job list includes preview on every item', async t => {
   const dir = tempDirectory(t);
   const ws = await openWorkspace({ root: dir, jobsDir: join(dir, 'jobs') });
-  t.after(() => ws.dispose());
+  afterCleanup(t, () => ws.dispose());
   const run = args => ws.handlers.get('workspace_run')(args).then(JSON.parse);
   const job = args => ws.handlers.get('workspace_job')(args).then(JSON.parse);
 
@@ -272,7 +283,7 @@ test('T-job-4: dispose persists running job as interrupted and reopening same jo
     jobsDir,
     onJobComplete(entry) { notices.push(entry); },
   });
-  t.after(() => ws2.dispose());
+  afterCleanup(t, () => ws2.dispose());
 
   await until(() => notices.length === 1);
   assert.equal(notices[0].id, started.id);
@@ -282,7 +293,7 @@ test('T-job-4: dispose persists running job as interrupted and reopening same jo
 test('T-job-5: without notify, completing 60 background jobs prunes retained records to <= 48', async t => {
   const dir = tempDirectory(t);
   const jobs = new CommandJobs({ directory: dir });
-  t.after(() => jobs.close());
+  afterCleanup(t, () => jobs.close());
 
   const ids = [];
   for (let i = 0; i < 60; i++) {
@@ -327,7 +338,7 @@ test('T-job-6: restore cleans orphan *.json.tmp and prune enforces hard count/ag
     notify: () => false,
     onError: err => errors.push(err),
   });
-  t.after(() => jobs.close());
+  afterCleanup(t, () => jobs.close());
 
   // 1) Orphan .json.tmp and expired undelivered job were cleaned during restore()
   assert.equal(existsSync(orphanTmp), false);

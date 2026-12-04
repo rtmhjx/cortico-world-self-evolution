@@ -7,9 +7,12 @@ import { openWorkspace } from '../src/runtime/index.mjs';
 
 test('batch edits match one original version and publish only after every match is valid', async t => {
   const root = await mkdtemp(join(tmpdir(), 'workspace-batch-'));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const ws = await openWorkspace({ root, permissions: new Set(['read', 'write']) });
-  t.after(() => ws.dispose());
+  let ws;
+  t.after(async () => {
+    await ws?.dispose();
+    await rm(root, { recursive: true, force: true });
+  });
+  ws = await openWorkspace({ root, permissions: new Set(['read', 'write']) });
   const invoke = async (name, args) => JSON.parse(await ws.handlers.get(name)(args));
   const path = '编码.txt';
   const file = join(root, path);

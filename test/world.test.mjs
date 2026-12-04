@@ -10,9 +10,20 @@ import world from '../src/world.mjs';
 
 const repoRoot = fileURLToPath(new URL('..', import.meta.url));
 
+const ctxCleanups = new WeakMap();
+
+function afterCtx(t, fn) {
+  ctxCleanups.get(t)?.push(fn);
+}
+
 async function makeCtx(t, cfg = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'workspace-world-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  const closers = [];
+  ctxCleanups.set(t, closers);
+  t.after(async () => {
+    while (closers.length) await closers.pop()();
+    await rm(dir, { recursive: true, force: true });
+  });
   const botDir = join(dir, 'bot');
   const dataDir = join(dir, 'data');
   await mkdir(botDir, { recursive: true });
@@ -60,7 +71,7 @@ test('T-world-2: legacy network permission, search:true, and download:{enabled:t
   const instance = world.create(ctx);
   const host = makeHost();
   await instance.start(host);
-  t.after(() => instance.stop());
+  afterCtx(t, () => instance.stop());
 
   assert.equal(host.warnings.length, 1);
   assert.equal(host.warnings[0].topic, 'workspace.config');
@@ -78,7 +89,7 @@ test('T-world-3: workspace-write with execute requires explicit unconfinedExecut
   const instance = world.create(ctxAllowed);
   const host = makeHost();
   await instance.start(host);
-  t.after(() => instance.stop());
+  afterCtx(t, () => instance.stop());
 
   const runTool = instance.tools().find(tool => tool.name === 'workspace_run');
   const started = JSON.parse(await runTool.handler({
@@ -100,7 +111,7 @@ test('T-world-4: workspace-write with read/write omits execute tools and blocks 
 
   const host = makeHost();
   await instance.start(host);
-  t.after(() => instance.stop());
+  afterCtx(t, () => instance.stop());
 
   const writeTool = instance.tools().find(tool => tool.name === 'workspace_write');
   await assert.rejects(
@@ -138,7 +149,7 @@ test('T-world-5: start -> stop -> start works repeatedly and stale handlers thro
 
   await instance.stop();
   await instance.start(host2);
-  t.after(() => instance.stop());
+  afterCtx(t, () => instance.stop());
   const lease3Tools = instance.tools();
   assert.equal(JSON.parse(await lease3Tools[0].handler({ path: '.' })).type, 'directory');
   await assert.rejects(lease2Tools[0].handler({ path: '.' }), /WORKSPACE_UNAVAILABLE/);
@@ -226,7 +237,10 @@ test('T-world-8: live pre-activation ctx.cfg toggles update tools() and envPromp
   const ctx = await makeCtx(t, world.defaults());
   const instance = world.create(ctx);
   assert.equal(instance.tools().length, 5);
-  assert.match(instance.envPromptVars()['workspace.skillNote'], /SKILL\.md/);
+  const fullVars = instance.envPromptVars();
+  assert.match(fullVars['workspace.skillNote'], /SKILL\.md/);
+  assert.match(fullVars['workspace.tools'], /`script` 直接运行/);
+  assert.match(fullVars['workspace.tools'], /`command` \+ `args`/);
 
   // Mutate shared ctx.cfg in-place (simulating WebUI config save before activation)
   ctx.cfg.mode = 'workspace-write';

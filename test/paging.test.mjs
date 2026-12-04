@@ -7,9 +7,12 @@ import { openWorkspace } from '../src/runtime/index.mjs';
 
 test('paging errors identify the bad argument and preserve versioned and unversioned seeks', async t => {
   const root = await mkdtemp(join(tmpdir(), 'workspace-paging-'));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const runtime = await openWorkspace({ root, permissions: new Set(['read', 'write']) });
-  t.after(() => runtime.dispose());
+  let runtime;
+  t.after(async () => {
+    await runtime?.dispose();
+    await rm(root, { recursive: true, force: true });
+  });
+  runtime = await openWorkspace({ root, permissions: new Set(['read', 'write']) });
   const handler = runtime.handlers.get('workspace_read');
   const path = '分页.txt';
   const read = async args => JSON.parse(await handler({ path, ...args }));

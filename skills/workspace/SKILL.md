@@ -36,12 +36,14 @@ description: workspace_* 工具操作手册。第一次读改文件或跑命令�
 | `WORKSPACE_BINARY_FILE` / `WORKSPACE_INVALID_UTF8` | 不是 UTF-8 文本。用 workspace_run 处理（如 `iconv -f gbk -t utf-8`、`Get-Content -Encoding`） |
 | `WORKSPACE_COMMAND_NOT_FOUND` | 命令没装或不在 PATH 里。Windows 上 npm/npx/yarn/pnpm 改用 `script` |
 | `WORKSPACE_CWD_NOT_FOUND` | cwd 写错了，先 read 上级目录确认 |
+| `WORKSPACE_PATH_OUTSIDE` / `WORKSPACE_PROTECTED_PATH` | `workspace-write` 模式下越界或命中受保护目录，核对路径与配置 |
+| `WORKSPACE_PERMISSION_DENIED` | 当前未启用对应的读/写/执行权限，检查 World 权限配置 |
 | job `state: timed-out` | 加大 `timeoutMs`，并用 `waitMs: 0` 重跑 |
 | job `state: interrupted` / `unknown-after-restart` | World 重启过。先查产物和日志确认是否已经生效，再决定要不要重跑 |
 | 输出里有 `[… N bytes omitted …]` | 输出只保留了开头和结尾。需要完整日志就重定向到文件，再用 read 分页看 |
 
 ## 平台差异
-- Linux：`script` 用 bash。Windows：`script` 用 PowerShell（优先 pwsh 7）。不要写 `cmd1 && cmd2`（PowerShell 5 不支持），改用 `cmd1; if ($?) { cmd2 }`。
+- Linux：`script` 用 bash。Windows：`script` 用 PowerShell（优先 pwsh 7）。不要写 `cmd1 && cmd2`（PowerShell 5 不支持），改用 `cmd1; if ($?) { cmd2 }`；JSON 路径写 `C:\\dir\\file` 或 `C:/dir/file`。
 - 文件是 CRLF 时，oldString 按 LF 写也能匹配。
 - stdin 已关闭：交互式命令会失败或卡到超时，要加 `-y` / `--yes` / `--non-interactive`。
 - 不确定位置的文件一律用绝对路径。

@@ -26,6 +26,7 @@ export function resolveWorkspaceShell(env = process.env) {
 export function scriptArguments(script, { platform = process.platform, loginShell = true, tmpDir = tmpdir() } = {}) {
   if (platform !== 'win32') return { args: [loginShell ? '-lc' : '-c', script], cleanup: async () => {} };
   const source = [
+    '$ProgressPreference = \'SilentlyContinue\'',
     '[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)',
     '$OutputEncoding = [Console]::OutputEncoding',
     script,
