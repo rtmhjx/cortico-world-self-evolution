@@ -3,14 +3,14 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { openDshWorkspace } from '../src/runtime/index.mjs';
+import { openWorkspace } from '../src/runtime/index.mjs';
 
-test('paging errors identify the bad argument and preserve versioned reads and seeks', async t => {
+test('paging errors identify the bad argument and preserve versioned and unversioned seeks', async t => {
   const root = await mkdtemp(join(tmpdir(), 'workspace-paging-'));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const runtime = await openDshWorkspace({ root, enableProcess: false });
+  const runtime = await openWorkspace({ root, permissions: new Set(['read', 'write']) });
   t.after(() => runtime.dispose());
-  const handler = runtime.tools.find(tool => tool.name === 'workspace_read').handler;
+  const handler = runtime.handlers.get('workspace_read');
   const path = '分页.txt';
   const read = async args => JSON.parse(await handler({ path, ...args }));
   await writeFile(join(root, path), 'abc你defghijkl');
@@ -18,7 +18,13 @@ test('paging errors identify the bad argument and preserve versioned reads and s
   const first = await read({ limit: 4 });
   assert.equal(first.text, 'abc');
   assert.equal(first.nextOffset, 3);
-  await assert.rejects(read({ offset: 9 }), /WORKSPACE_READ_VERSION_REQUIRED.*version.*nextOffset.*offset 0/);
+  assert.equal(first.offset, undefined);
+  assert.equal(first.size, undefined);
+
+  const unversionedSeek = await read({ offset: 9 });
+  assert.equal(unversionedSeek.text, 'ghijkl');
+  assert.equal(unversionedSeek.complete, true);
+
   await assert.rejects(read({ offset: -1 }), /offset must be a non-negative/);
   await assert.rejects(read({ offset: 1.5 }), /offset must be a non-negative/);
   await assert.rejects(read({ limit: 3 }), /limit must be an integer.*4.*262144/);

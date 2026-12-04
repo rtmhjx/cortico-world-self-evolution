@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
 import test from 'node:test';
 import { CommandJobs } from '../src/runtime/command-jobs.mjs';
-import { openDshWorkspace } from '../src/runtime/index.mjs';
+import { openWorkspace } from '../src/runtime/index.mjs';
 
 function tempDirectory(t) {
   const directory = mkdtempSync(join(tmpdir(), 'workspace-jobs-'));
@@ -145,8 +145,8 @@ test('native command progress counts both output streams beyond the retained out
   // On Linux with systemd-run, force preflight failure so the real command
   // runs via fallback. The discarded wrapper's stderr must not inflate 66007.
   const processEnv = {...process.env, TINA_WORKSPACE_ISOLATE_SCOPE: '1', DBUS_SESSION_BUS_ADDRESS: 'unix:path=' + join(directory, 'absent-bus')};
-  const workspace = await openDshWorkspace({root: directory, jobsDir: join(directory, 'jobs'), processEnv});
-  const use = async (name, args) => JSON.parse(await workspace.tools.find(tool => tool.name === name).handler(args));
+  const workspace = await openWorkspace({root: directory, jobsDir: join(directory, 'jobs'), processEnv});
+  const use = async (name, args) => JSON.parse(await workspace.handlers.get(name)(args));
   const marker = join(directory, 'release');
   t.after(async () => {
     writeFileSync(marker, '');

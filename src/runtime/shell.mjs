@@ -1,10 +1,27 @@
-import { existsSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { existsSync, writeFileSync } from 'node:fs';
+import { unlink } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { delimiter, isAbsolute, join } from 'node:path';
 
-export function resolveWorkspaceShell(env = process.env) {
-  if (process.platform !== 'win32') return existsSync('/bin/bash') ? '/bin/bash' : '/bin/sh';
+function pathDirectories(env, pathModuleIsAbsolute = isAbsolute) {
   const pathKey = Object.keys(env).find(key => key.toUpperCase() === 'PATH');
-  const directories = (env[pathKey] ?? '').split(delimiter).filter(isAbsolute);
+  return (pathKey ? env[pathKey] ?? '' : '')
+    .split(delimiter)
+    .map(entry => entry.trim().replace(/^"+|"+$/g, ''))
+    .filter(entry => entry && pathModuleIsAbsolute(entry));
+}
+
+export function resolveWorkspaceShell(env = process.env) {
+  const directories = pathDirectories(env);
+  if (process.platform !== 'win32') {
+    if (existsSync('/bin/bash')) return '/bin/bash';
+    for (const directory of directories) {
+      const candidate = join(directory, 'bash');
+      if (existsSync(candidate)) return candidate;
+    }
+    return '/bin/sh';
+  }
   for (const directory of directories) {
     const executable = join(directory, 'pwsh.exe');
     if (existsSync(executable)) return executable;
@@ -12,8 +29,10 @@ export function resolveWorkspaceShell(env = process.env) {
   return join(env.SystemRoot ?? process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
 }
 
-export function scriptArguments(script) {
-  if (process.platform !== 'win32') return ['-lc', script];
+export function scriptArguments(script, { platform = process.platform, loginShell = true, tmpDir = tmpdir() } = {}) {
+  if (platform !== 'win32') {
+    return { args: [loginShell ? '-lc' : '-c', script], cleanup: async () => {} };
+  }
   // Windows PowerShell 5 defaults to the console code page and loses a native
   // program's exit code under -Command. Preserve Unicode and diagnostic codes.
   const source = [
@@ -22,5 +41,17 @@ export function scriptArguments(script) {
     script,
     'if (-not $?) { if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1 }',
   ].join('\n');
-  return ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(source, 'utf16le').toString('base64')];
+  const encoded = Buffer.from(source, 'utf16le').toString('base64');
+  if (encoded.length <= 30000) {
+    return {
+      args: ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
+      cleanup: async () => {},
+    };
+  }
+  const ps1Path = join(tmpDir, `cortico-ws-${randomUUID()}.ps1`);
+  writeFileSync(ps1Path, '\ufeff' + source, { encoding: 'utf8', mode: 0o600 });
+  return {
+    args: ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', ps1Path],
+    cleanup: async () => { await unlink(ps1Path).catch(() => {}); },
+  };
 }

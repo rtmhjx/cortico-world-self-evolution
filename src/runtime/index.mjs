@@ -1,284 +1,52 @@
-import { open, readdir, readFile, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises';
-import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { execFile, spawn } from 'node:child_process';
-import { getWorkspaceSpecs } from '../tool-specs.mjs';
-import { CommandJobs, truncateCommandResultJson, truncateOutputText } from './command-jobs.mjs';
+import { readFile, realpath, stat } from 'node:fs/promises';
+import { isAbsolute, resolve } from 'node:path';
+import { CommandJobs } from './command-jobs.mjs';
+import {
+  applyEdits, atomicReplace, createExclusive, decodePage, isInside,
+  isProtectedPath, listDirectory, readByteRange, resolveCanonicalPath,
+  resolveProtectedRoots, statTarget, withPathLock,
+} from './files.mjs';
+import { executeCommand } from './process.mjs';
 import { resolveWorkspaceShell, scriptArguments } from './shell.mjs';
-export { resolveWorkspaceShell, truncateOutputText };
-import { randomUUID } from 'node:crypto';
-import { createDownloadTool, downloadLimits } from './download.mjs';
 
-export function isProtectedWritePath(targetPath, protectedRoots) {
-  if (process.env.TINA_ALLOW_PROTECTED_WRITES === '1') return false;
-  const roots = protectedRoots ?? process.env.TINA_PROTECTED_WRITE_PATHS?.split(delimiter).map(root => root.trim()).filter(Boolean) ?? [];
-  const target = resolve(targetPath);
-  return roots.some(root => {
-    const rel = relative(resolve(root), target);
-    return !isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + sep);
-  });
-}
+export { resolveWorkspaceShell };
 
-// Scope units have no exec context. Set the score in the process that execs the command.
-// FD 3 acknowledges scope startup before any user command can run, so fallback cannot replay it.
-const scopeLauncher = String.raw`
-printf '%s\n' "$1" > /proc/self/oom_score_adj || :
-shift
-printf '1' >&3 || exit 125
-exec "$@" 3>&-
-`;
-
-export function buildIsolatedCommand(argv, {
-  platform = process.platform, env = process.env, systemdRunPath, systemdVersion = 0,
-  enforcement = 'none', unitName,
-} = {}) {
-  if (platform !== 'linux' || env.TINA_WORKSPACE_ISOLATE_SCOPE !== '1' || !systemdRunPath) {
-    return { argv, enforcement };
-  }
-  unitName ??= `tina-ws-${randomUUID().slice(0, 8)}`;
-  return {
-    argv: [typeof systemdRunPath === 'string' ? systemdRunPath : 'systemd-run', '--user', '--scope', '--quiet',
-      `--unit=${unitName}`,
-      '-p', `MemoryHigh=${env.TINA_WORKSPACE_MEM_HIGH ?? '4G'}`,
-      '-p', `MemoryMax=${env.TINA_WORKSPACE_MEM_MAX ?? '6G'}`,
-      '-p', `MemorySwapMax=${env.TINA_WORKSPACE_MEM_SWAP_MAX ?? '2G'}`,
-      '-p', 'KillSignal=SIGKILL',
-      ...(systemdVersion >= 253 ? ['-p', 'OOMPolicy=kill'] : []),
-      ...(systemdVersion >= 254 ? ['--expand-environment=no'] : []),
-      '--', '/bin/sh', '-c', scopeLauncher, 'tina-workspace', env.TINA_WORKSPACE_OOM_SCORE_ADJ ?? '400', ...argv],
-    enforcement: 'systemd-user-scope',
-    unitName,
-  };
-}
-
-export function classifyExitDiagnostic({ code, signal, reason = null, scopeResult, memoryOomEvents }) {
-  if (scopeResult === 'oom-kill' || memoryOomEvents > 0) {
-    return { oomKilled: true, diagnostic: 'Process was terminated by the Linux OOM killer inside the isolated workspace memory scope. Reduce memory usage or offload weights.' };
-  }
-  if (reason === 'timeout') {
-    return { diagnostic: 'Process exceeded timeoutMs and was terminated. For heavy or long tasks, pass waitMs=0 to run as a background job with sufficient timeoutMs.' };
-  }
-  if (reason === 'aborted') return { diagnostic: 'Process was cancelled/aborted before completion.' };
-  if (reason === null && signal === 'SIGKILL') return { suspectedOom: true, diagnostic: 'Process received SIGKILL. Its cause is unknown.' };
-  if (reason === null && code === 137) return { diagnostic: 'Exit code 137; the cause is unknown.' };
-  return { diagnostic: null };
-}
-
-function systemdCommand(file, args, env) {
-  return new Promise(resolve => {
-    execFile(file, args, { env, timeout: 800, killSignal: 'SIGKILL', maxBuffer: 8192 }, (error, stdout) => {
-      resolve(error ? null : stdout.trim());
-    });
-  });
-}
-
-let systemdRun;
-async function findSystemdRun() {
-  for (const systemdRunPath of ['/usr/bin/systemd-run', 'systemd-run']) {
-    const version = await systemdCommand(systemdRunPath, ['--version']);
-    if (version !== null) return { systemdRunPath, systemdVersion: Number(/^systemd (\d+)/.exec(version)?.[1] ?? 0) };
-  }
-  return {};
-}
-
-function decodePage(bytes) {
-  for (let trim = 0; trim <= 3 && trim <= bytes.length; trim++) {
-    try {
-      const length = bytes.length - trim;
-      const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, length));
-      if (!bytes.length || length) return { text, length };
-    } catch { /* An incomplete trailing code point may span the next page. */ }
-  }
-  throw new Error('WORKSPACE_INVALID_UTF8_OR_OFFSET');
-}
-
-function applyBatchEdits(original, edits) {
-  const matches = edits.map((edit, index) => {
-    if (typeof edit?.oldString !== 'string' || !edit.oldString || typeof edit.newString !== 'string') {
-      throw new TypeError(`edits[${index}] requires oldString and newString`);
-    }
-    const start = original.indexOf(edit.oldString);
-    if (start < 0) throw new Error(`WORKSPACE_EDIT_NOT_FOUND: edits[${index}]`);
-    if (original.indexOf(edit.oldString, start + 1) >= 0) throw new Error(`WORKSPACE_EDIT_AMBIGUOUS: edits[${index}]`);
-    return { index, start, end: start + edit.oldString.length, text: edit.newString };
-  }).sort((a, b) => a.start - b.start);
-
-  const parts = [];
-  let cursor = 0;
-  for (const match of matches) {
-    if (match.start < cursor) throw new Error(`WORKSPACE_EDIT_OVERLAP: edits[${match.index}]`);
-    parts.push(original.slice(cursor, match.start), match.text);
-    cursor = match.end;
-  }
-  parts.push(original.slice(cursor));
-  return parts.join('');
-}
-
-const writeLocks = new Map();
-async function withPathLock(key, fn) {
-  const prev = writeLocks.get(key) ?? Promise.resolve();
-  let release;
-  const next = new Promise(resolve => { release = resolve; });
-  const tail = prev.then(() => next);
-  writeLocks.set(key, tail);
-  await prev;
-  try {
-    return await fn();
-  } finally {
-    release();
-    if (writeLocks.get(key) === tail) writeLocks.delete(key);
-  }
-}
-
-async function resolveCanonicalPath(rawPath) {
-  const resolved = resolve(rawPath);
-  try {
-    return await realpath(resolved);
-  } catch (error) {
-    if (error?.code !== 'ENOENT') throw error;
-    const suffix = [];
-    let current = resolved;
-    for (;;) {
-      const parent = dirname(current);
-      if (parent === current) return resolved;
-      suffix.unshift(basename(current));
-      current = parent;
-      try {
-        const realParent = await realpath(current);
-        return join(realParent, ...suffix);
-      } catch (err) {
-        if (err?.code !== 'ENOENT') throw err;
-      }
-    }
-  }
-}
-
-function formatStat(st) {
-  return {
-    type: st.isFile() ? 'file' : st.isDirectory() ? 'directory' : 'other',
-    size: Number(st.size),
-    version: `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`,
-  };
-}
-
-async function atomicWriteUtf8(targetPath, text, signal) {
-  const tempPath = join(dirname(targetPath), `.tina-edit-${randomUUID()}`);
-  try {
-    await writeFile(tempPath, text, { encoding: 'utf8', flag: 'wx', signal });
-    await rename(tempPath, targetPath);
-  } catch (error) {
-    try { await unlink(tempPath); } catch { /* ignore cleanup errors */ }
-    throw error;
-  }
-}
-
-function createNativeFs() {
-  return {
-    async resolve(inputPath, { cwd, signal } = {}) {
-      signal?.throwIfAborted();
-      const raw = isAbsolute(inputPath) ? resolve(inputPath) : resolve(cwd, inputPath);
-      const targetKey = await resolveCanonicalPath(raw);
-      return { targetKey, displayPath: inputPath };
-    },
-    async stat(target, signal) {
-      signal?.throwIfAborted();
-      try {
-        const st = await stat(target.targetKey, { bigint: true });
-        return formatStat(st);
-      } catch (error) {
-        if (error?.code === 'ENOENT') return null;
-        throw error;
-      }
-    },
-    async readByteRange(target, { offset, length }, signal) {
-      signal?.throwIfAborted();
-      if (length <= 0) return Buffer.alloc(0);
-      const fh = await open(target.targetKey, 'r');
-      try {
-        const buf = Buffer.allocUnsafe(length);
-        const { bytesRead } = await fh.read(buf, 0, length, offset);
-        return buf.subarray(0, bytesRead);
-      } finally {
-        await fh.close();
-      }
-    },
-    async readBytes(target, signal) {
-      signal?.throwIfAborted();
-      return readFile(target.targetKey, { signal });
-    },
-    async listDir(target, signal) {
-      signal?.throwIfAborted();
-      const dirents = await readdir(target.targetKey, { withFileTypes: true });
-      dirents.sort((a, b) => a.name.localeCompare(b.name));
-      return dirents.map(d => {
-        const full = join(target.targetKey, d.name);
-        return {
-          type: d.isDirectory() ? 'directory' : d.isFile() ? 'file' : 'other',
-          target: { displayPath: full, targetKey: full },
-        };
-      });
-    },
-    async writeText(target, text, { kind, version } = {}, signal) {
-      return withPathLock(target.targetKey, async () => {
-        signal?.throwIfAborted();
-        if (kind === 'createIfAbsent') {
-          await writeFile(target.targetKey, text, { encoding: 'utf8', flag: 'wx', signal });
-        } else if (kind === 'replaceIfVersion') {
-          const before = await this.stat(target, signal);
-          if (!before || before.version !== version) throw new Error('WORKSPACE_REVISION_CONFLICT');
-          await atomicWriteUtf8(target.targetKey, text, signal);
-        } else {
-          await atomicWriteUtf8(target.targetKey, text, signal);
-        }
-        const after = await this.stat(target, signal);
-        return { version: after.version };
-      });
-    },
-    async editText(target, { oldString, newString }, { version }, signal) {
-      return withPathLock(target.targetKey, async () => {
-        signal?.throwIfAborted();
-        const before = await this.stat(target, signal);
-        if (!before || before.version !== version) throw new Error('WORKSPACE_REVISION_CONFLICT');
-        const bytes = await readFile(target.targetKey, { signal });
-        if (bytes.includes(0)) throw new Error('WORKSPACE_BINARY_FILE');
-        const original = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
-        const content = applyBatchEdits(original, [{ oldString, newString }]);
-        await atomicWriteUtf8(target.targetKey, content, signal);
-        const after = await this.stat(target, signal);
-        return { version: after.version };
-      });
-    },
-  };
-}
-
-const nativeSandbox = {
-  confine(argv) {
-    return { argv, enforcement: 'none' };
-  },
-};
+const MAX_TIMEOUT_MS = 2 ** 31 - 1;
+const READ_CONFLICT = 'WORKSPACE_REVISION_CONFLICT: Read this file again at offset 0 without version to get its current version.';
 
 /** Create an owned zero-dependency Node.js workspace runtime. Call dispose() when its World stops. */
-export async function openDshWorkspace({
-  root, sessionId = 'main', authorize = () => true, mode = 'danger-full-access',
-  enableProcess = true, processEnv, enableDownload = false, downloadOptions,
-  jobsDir, onJobComplete, onJobError, maxWaitMs = 600000,
+export async function openWorkspace({
+  root,
+  jobsDir,
+  maxWaitMs = 600000,
+  unrestricted,
+  mode,
+  permissions = new Set(['read', 'write', 'execute']),
+  protectedPaths = [],
+  loginShell = true,
+  isolateScope,
+  envDenylist = [],
+  processEnv,
+  isCurrent = () => true,
+  onJobComplete,
+  onJobError,
 }) {
-  if (typeof sessionId !== 'string' || !sessionId || typeof authorize !== 'function') {
-    throw new TypeError('sessionId and an authorization callback are required');
-  }
-  if (!['workspace-write', 'danger-full-access'].includes(mode)) throw new TypeError('Unsupported workspace mode');
   if (!Number.isSafeInteger(maxWaitMs) || maxWaitMs < 0 || maxWaitMs > 3600000) {
     throw new TypeError('maxWaitMs must be a safe integer between 0 and 3600000');
   }
-  const unrestricted = mode === 'danger-full-access';
-  if (enableDownload) downloadLimits(downloadOptions);
+  const isUnrestricted = unrestricted ?? (mode ? mode === 'danger-full-access' : true);
+  const perms = permissions instanceof Set ? permissions : new Set(permissions);
   const workspace = await realpath(root);
   if (!(await stat(workspace)).isDirectory()) throw new Error('WORKSPACE_NOT_DIRECTORY');
-  const ctx = { fs: createNativeFs(), sandbox: nativeSandbox };
+  const protectedRoots = await resolveProtectedRoots(protectedPaths, processEnv ?? process.env);
+
   const active = new Map();
-  const searchPages = new Map();
-  const jobs = enableProcess && jobsDir ? new CommandJobs(jobsDir, onJobComplete, onJobError, maxWaitMs) : null;
+  const jobs = perms.has('execute') && jobsDir
+    ? new CommandJobs(jobsDir, onJobComplete, onJobError, maxWaitMs)
+    : null;
   let closed = false;
   let disposing;
+
   function dispose() {
     if (disposing) return disposing;
     closed = true;
@@ -290,362 +58,196 @@ export async function openDshWorkspace({
     })();
     return disposing;
   }
-  const policy = { mode, workspaceRoot: workspace, sessionId };
-  async function targetFor(path, operation, context, confined = !unrestricted) {
+
+  function ensureActive(operation, context) {
     if (closed) throw new Error('WORKSPACE_CLOSED');
+    if (!isCurrent()) throw new Error('WORKSPACE_UNAVAILABLE');
+    if (!perms.has(operation)) throw new Error('WORKSPACE_PERMISSION_DENIED');
     context?.signal?.throwIfAborted();
+  }
+
+  async function targetFor(path, operation, context) {
+    ensureActive(operation, context);
     if (typeof path !== 'string' || !path.trim()) throw new TypeError('path is required');
-    const target = await ctx.fs.resolve(path, { cwd: workspace, signal: context?.signal });
-    if (operation === 'write' && isProtectedWritePath(target.targetKey)) {
+    const raw = isAbsolute(path) ? resolve(path) : resolve(workspace, path);
+    const targetKey = await resolveCanonicalPath(raw);
+    if (!isUnrestricted && !isInside(workspace, targetKey)) throw new Error('WORKSPACE_PATH_OUTSIDE');
+    if (operation === 'write' && isProtectedPath(targetKey, protectedRoots)) {
       throw new Error('WORKSPACE_PROTECTED_PATH: path is protected by the host configuration.');
     }
-    if (confined) {
-      const rel = relative(workspace, target.targetKey);
-      if (isAbsolute(rel) || rel === '..' || rel.startsWith('..' + sep)) throw new Error('WORKSPACE_PATH_OUTSIDE');
-    }
-    if (!await authorize({ operation, sessionId, target, context })) throw new Error('WORKSPACE_PERMISSION_DENIED');
     context?.signal?.throwIfAborted();
-    return target;
+    return targetKey;
   }
-  const maxTimeout = unrestricted ? 2 ** 31 - 1 : 60000;
+
   const defaultWaitMs = Math.min(60000, maxWaitMs);
   const shell = resolveWorkspaceShell(processEnv);
-  const readConflict = 'WORKSPACE_REVISION_CONFLICT: Read this file again at offset 0 without version to get its current version.';
-  const handlers = {
-    async workspace_read({ path, offset = 0, limit = 65536, version }, context) {
-      if (!Number.isSafeInteger(offset) || offset < 0) throw new TypeError('offset must be a non-negative safe integer in bytes');
-      if (!Number.isSafeInteger(limit) || limit < 4 || limit > 262144) throw new TypeError('limit must be an integer from 4 to 262144 bytes');
-      if (offset > 0 && (typeof version !== 'string' || !version)) {
-        throw new TypeError('WORKSPACE_READ_VERSION_REQUIRED: Pass version from a previous read of this file. ' +
-          'For the next page, use its nextOffset as offset. If you have no version, read at offset 0 first.');
+
+  const rawHandlers = {
+    async workspace_read({ path, offset = 0, limit = 65536, version } = {}, context) {
+      if (!Number.isSafeInteger(offset) || offset < 0) {
+        throw new TypeError('offset must be a non-negative safe integer in bytes');
       }
-      const target = await targetFor(path, 'read', context);
-      const before = await ctx.fs.stat(target, context?.signal);
-      if (!before || before.type !== 'file') throw new Error('WORKSPACE_NOT_FILE');
-      if (version !== undefined && version !== before.version) throw new Error(readConflict);
+      if (!Number.isSafeInteger(limit) || limit < 4 || limit > 262144) {
+        throw new TypeError('limit must be an integer from 4 to 262144 bytes');
+      }
+      if (version !== undefined && (typeof version !== 'string' || !version)) {
+        throw new TypeError('version must be a non-empty string when provided');
+      }
+      const targetKey = await targetFor(path, 'read', context);
+      const before = await statTarget(targetKey, context?.signal);
+      if (!before) throw new Error(`WORKSPACE_NOT_FOUND: ${path}`);
+      if (before.type === 'directory') {
+        return JSON.stringify(await listDirectory(targetKey, context?.signal));
+      }
+      if (before.type !== 'file') throw new Error('WORKSPACE_NOT_FILE');
+      if (version !== undefined && version !== before.version) throw new Error(READ_CONFLICT);
       if (offset > before.size) throw new RangeError('Read offset exceeds file size');
-      const bytes = await ctx.fs.readByteRange(target, { offset, length: Math.min(limit, before.size - offset) }, context?.signal);
-      const after = await ctx.fs.stat(target, context?.signal);
-      if (!after || before.version !== after.version) throw new Error(readConflict);
+      const bytes = await readByteRange(targetKey, offset, Math.min(limit, before.size - offset), context?.signal);
+      const after = await statTarget(targetKey, context?.signal);
+      if (!after || before.version !== after.version) throw new Error(READ_CONFLICT);
       if (bytes.includes(0)) throw new Error('WORKSPACE_BINARY_FILE');
       const { text, length } = decodePage(bytes);
-      return JSON.stringify({ text, version: after.version, offset, nextOffset: offset + length,
-        complete: offset + length === after.size, size: after.size });
+      return JSON.stringify({
+        text,
+        version: after.version,
+        nextOffset: offset + length,
+        complete: offset + length === after.size,
+      });
     },
-    async workspace_create({ path, text }, context) {
-      if (typeof text !== 'string' || Buffer.byteLength(text) > 1024 * 1024) {
-        throw new TypeError('text must be a UTF-8 string no larger than 1 MiB');
+
+    async workspace_write({ path, text, version } = {}, context) {
+      if (typeof text !== 'string') throw new TypeError('text must be a UTF-8 string');
+      if (version !== undefined && (typeof version !== 'string' || !version)) {
+        throw new TypeError('version must be a non-empty string when provided');
       }
-      const target = await targetFor(path, 'write', context);
-      const result = await ctx.fs.writeText(target, text, { kind: 'createIfAbsent' }, context?.signal, policy);
-      return JSON.stringify({ version: result.version });
-    },
-    async workspace_search({ query, path, cursor }, context) {
-      let page;
-      if (cursor !== undefined) {
-        page = searchPages.get(cursor);
-        if (!page) throw new Error('WORKSPACE_SEARCH_CURSOR_UNKNOWN');
-        if ((query !== undefined && query !== page.state.query) ||
-            (path !== undefined && path !== page.state.startPath)) throw new Error('WORKSPACE_SEARCH_CURSOR_MISMATCH');
-      } else {
-        if (typeof query !== 'string' || !query || query.length > 1000 || /[\r\n]/.test(query)) {
-          throw new TypeError('query must be a non-empty, single-line string of at most 1000 characters');
+      const targetKey = await targetFor(path, 'write', context);
+      return withPathLock(targetKey, async () => {
+        context?.signal?.throwIfAborted();
+        if (version === undefined) {
+          await createExclusive(targetKey, text, context?.signal);
+          const after = await statTarget(targetKey, context?.signal);
+          return JSON.stringify({ version: after.version, created: true });
         }
-        const startPath = path ?? '.';
-        const start = await targetFor(startPath, 'read', context);
-        page = { state: { query, startPath, pending: [start], visited: [], entries: [], entryIndex: 0, file: null } };
-      }
-      await targetFor(page.state.startPath, 'read', context);
-      if (!page.result) {
-        if (!page.pending) page.pending = (async () => {
-          const state = structuredClone(page.state);
-          const matches = [];
-          const skipped = [];
-          let scanned = 0;
-          let chunks = 0;
-          while (matches.length < 100) {
-            context?.signal?.throwIfAborted();
-            if (state.file) {
-              const fileTarget = await targetFor(state.file.path, 'read', context);
-              if (!state.file.buffer && !state.file.eof) {
-                if (chunks >= 64) break;
-                const before = await ctx.fs.stat(fileTarget, context?.signal);
-                if (!before || before.version !== state.file.version) throw new Error('WORKSPACE_REVISION_CONFLICT');
-                const bytes = await ctx.fs.readByteRange(fileTarget,
-                  { offset: state.file.offset, length: Math.min(65536, before.size - state.file.offset) }, context?.signal);
-                const after = await ctx.fs.stat(fileTarget, context?.signal);
-                if (!after || after.version !== before.version) throw new Error('WORKSPACE_REVISION_CONFLICT');
-                if (bytes.includes(0)) {
-                  skipped.push({ path: state.file.path, reason: 'binary' });
-                  state.file = null;
-                  continue;
-                }
-                let decoded;
-                try { decoded = decodePage(bytes); }
-                catch (error) {
-                  if (error.message !== 'WORKSPACE_INVALID_UTF8_OR_OFFSET') throw error;
-                  skipped.push({ path: state.file.path, reason: 'invalid-utf8' });
-                  state.file = null;
-                  continue;
-                }
-                state.file.offset += decoded.length;
-                state.file.buffer = decoded.text;
-                state.file.eof = state.file.offset === before.size;
-                chunks++;
-              }
-              const newline = state.file.buffer.indexOf('\n');
-              const segment = newline < 0 ? state.file.buffer : state.file.buffer.slice(0, newline);
-              const combined = state.file.tail + segment;
-              const matchIndex = combined.indexOf(state.query);
-              if (!state.file.matched && matchIndex >= 0) {
-                state.file.matched = true;
-                state.file.matchSnippet = combined.slice(Math.max(0, matchIndex - 120), matchIndex + state.query.length + 120);
-              }
-              state.file.tail = state.query.length > 1 ? combined.slice(-(state.query.length - 1)) : '';
-              state.file.buffer = newline < 0 ? '' : state.file.buffer.slice(newline + 1);
-              if (newline >= 0 || state.file.eof) {
-                if (state.file.matched) matches.push({ path: state.file.path, line: state.file.line, text: state.file.matchSnippet });
-                state.file.line++;
-                state.file.tail = '';
-                state.file.matchSnippet = '';
-                state.file.matched = false;
-                if (newline < 0 && state.file.eof) state.file = null;
-              }
-              if (matches.length >= 100) break;
-              if (state.file) continue;
-            }
-            if (scanned >= 2000) break;
-            if (state.entryIndex >= state.entries.length) {
-              const directory = state.pending.pop();
-              if (!directory) break;
-              if (state.visited.includes(directory.targetKey)) continue;
-              state.visited.push(directory.targetKey);
-              const checked = await targetFor(directory.displayPath, 'read', context);
-              state.entries = await ctx.fs.listDir(checked, context?.signal);
-              state.entryIndex = 0;
-              continue;
-            }
-            const entry = state.entries[state.entryIndex++];
-            scanned++;
-            let target;
-            try { target = await targetFor(entry.target.displayPath, 'read', context); }
-            catch (error) { if (error.message === 'WORKSPACE_PATH_OUTSIDE') continue; throw error; }
-            if (entry.type === 'directory') state.pending.push(target);
-            else if (entry.type === 'file') {
-              const info = await ctx.fs.stat(target, context?.signal);
-              if (!info || info.type !== 'file') continue;
-              state.file = { path: unrestricted ? target.targetKey : relative(workspace, target.targetKey),
-                version: info.version, offset: 0,
-                line: 1, tail: '', matchSnippet: '', matched: false, buffer: '', eof: false };
-            }
-          }
-          const more = Boolean(state.file || state.entryIndex < state.entries.length || state.pending.length);
-          let nextCursor = null;
-          if (more) {
-            if (searchPages.size >= 128) searchPages.delete(searchPages.keys().next().value);
-            nextCursor = randomUUID();
-            searchPages.set(nextCursor, { state });
-          }
-          return { matches, skipped, truncated: more, nextCursor };
-        })();
-        try { page.result = await page.pending; } finally { page.pending = undefined; }
-      }
-      for (const match of page.result.matches) await targetFor(match.path, 'read', context);
-      return JSON.stringify(page.result);
+        const before = await statTarget(targetKey, context?.signal);
+        if (!before || before.type !== 'file' || before.version !== version) throw new Error(READ_CONFLICT);
+        await atomicReplace(targetKey, text, context?.signal);
+        const after = await statTarget(targetKey, context?.signal);
+        return JSON.stringify({ version: after.version, created: false });
+      });
     },
-    async workspace_edit({ path, version, oldString, newString, edits }, context) {
+
+    async workspace_edit({ path, version, edits, oldString, newString } = {}, context) {
       if (typeof version !== 'string' || !version) throw new TypeError('version is required');
-      const target = await targetFor(path, 'write', context);
+      let normalizedEdits;
       if (edits !== undefined) {
         if (!Array.isArray(edits) || !edits.length || oldString !== undefined || newString !== undefined) {
-          throw new TypeError('provide a non-empty edits array or the single replacement fields');
+          throw new TypeError('provide a non-empty edits array (do not mix with top-level oldString/newString)');
         }
-        const before = await ctx.fs.stat(target, context.signal);
-        if (before?.version !== version) throw new Error('WORKSPACE_REVISION_CONFLICT');
-        const bytes = await ctx.fs.readBytes(target, context.signal);
+        normalizedEdits = edits;
+      } else if (typeof oldString === 'string' && oldString.length > 0 && typeof newString === 'string') {
+        normalizedEdits = [{ oldString, newString }];
+      } else {
+        throw new TypeError('edits must be a non-empty array of { oldString, newString }');
+      }
+      const targetKey = await targetFor(path, 'write', context);
+      return withPathLock(targetKey, async () => {
+        context?.signal?.throwIfAborted();
+        const before = await statTarget(targetKey, context?.signal);
+        if (!before || before.type !== 'file' || before.version !== version) throw new Error(READ_CONFLICT);
+        const bytes = await readFile(targetKey, { signal: context?.signal });
         if (bytes.includes(0)) throw new Error('WORKSPACE_BINARY_FILE');
-        const original = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
-        const content = applyBatchEdits(original, edits);
-        const result = await ctx.fs.writeText(target, content, { kind: 'replaceIfVersion', version }, context.signal, policy);
-        return JSON.stringify({ version: result.version, replacements: edits.length });
-      }
-      if (typeof oldString !== 'string' || !oldString || typeof newString !== 'string') {
-        throw new TypeError('oldString and newString are required');
-      }
-      const result = await ctx.fs.editText(target, { oldString, newString, replaceAll: false }, { version }, context?.signal, policy);
-      return JSON.stringify({ version: result.version });
+        let original;
+        try {
+          original = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+        } catch {
+          throw new Error('WORKSPACE_INVALID_UTF8: file is not valid UTF-8');
+        }
+        const content = applyEdits(original, normalizedEdits);
+        if (content === original) {
+          return JSON.stringify({ version: before.version, replacements: normalizedEdits.length, unchanged: true });
+        }
+        await atomicReplace(targetKey, content, context?.signal);
+        const after = await statTarget(targetKey, context?.signal);
+        return JSON.stringify({ version: after.version, replacements: normalizedEdits.length });
+      });
     },
-    async workspace_run({ script, command, args, cwd, timeoutMs = unrestricted ? undefined : 30000, waitMs = defaultWaitMs }, context) {
+
+    async workspace_run({ script, command, args, cwd, timeoutMs, waitMs = defaultWaitMs } = {}, context) {
+      ensureActive('execute', context);
       const hasScript = script !== undefined;
       const hasCommand = command !== undefined || args !== undefined;
-      const validScript = hasScript && !hasCommand && typeof script === 'string' && script.length > 0;
-      const validCommand = !hasScript && typeof command === 'string' && command.length > 0 &&
-        Array.isArray(args) && args.every(arg => typeof arg === 'string');
-      if ((!validScript && !validCommand) ||
-          (cwd !== undefined && (!unrestricted || typeof cwd !== 'string' || !cwd)) ||
-          (timeoutMs !== undefined && (!Number.isSafeInteger(timeoutMs) ||
-            timeoutMs < 100 || timeoutMs > maxTimeout))) throw new TypeError('Invalid command arguments');
-      if (closed) throw new Error('WORKSPACE_CLOSED');
-      context?.signal?.throwIfAborted();
-      const execCommand = validScript ? shell : command;
-      const execArgs = validScript ? scriptArguments(script) : args;
-      if (!await authorize({ operation: 'execute', sessionId, command: execCommand, args: execArgs, ...(validScript ? { script } : {}), context })) {
-        throw new Error('WORKSPACE_PERMISSION_DENIED');
+      if (hasScript && hasCommand) {
+        throw new TypeError('Pass either script or command (+ optional args), not both');
       }
-      context?.signal?.throwIfAborted();
-      // DSH's confined runner accepts only sandboxed modes.
-      const argv = [execCommand, ...execArgs];
-      const wrapped = unrestricted
-        ? { argv, enforcement: 'none' }
-        : ctx.sandbox.confine(argv, policy);
-      const execute = (signal, onOutputBytes) => executeCommand(wrapped, cwd === undefined ? workspace : resolve(workspace, cwd), processEnv, timeoutMs, signal, onOutputBytes);
+      if (!hasScript && command === undefined) {
+        throw new TypeError('workspace_run requires a non-empty script or command');
+      }
+      if (hasScript && (typeof script !== 'string' || !script.length)) {
+        throw new TypeError('script must be a non-empty string');
+      }
+      const resolvedArgs = hasScript ? undefined : (args ?? []);
+      if (!hasScript && (typeof command !== 'string' || !command.length ||
+          !Array.isArray(resolvedArgs) || !resolvedArgs.every(arg => typeof arg === 'string'))) {
+        throw new TypeError('command must be a non-empty string and args must be an array of strings');
+      }
+      if (timeoutMs !== undefined && (!Number.isSafeInteger(timeoutMs) || timeoutMs < 100 || timeoutMs > MAX_TIMEOUT_MS)) {
+        throw new TypeError(`timeoutMs must be an integer from 100 to ${MAX_TIMEOUT_MS}`);
+      }
+      let execCwd = workspace;
+      if (cwd !== undefined) {
+        if (typeof cwd !== 'string' || !cwd.trim()) throw new TypeError('cwd must be a non-empty string');
+        execCwd = isUnrestricted
+          ? (isAbsolute(cwd) ? resolve(cwd) : resolve(workspace, cwd))
+          : await targetFor(cwd, 'read', context);
+      }
+      const execCommand = hasScript ? shell : command;
+      const execute = async (signal, onOutputBytes) => {
+        const prepared = hasScript ? scriptArguments(script, { loginShell }) : { args: resolvedArgs, cleanup: async () => {} };
+        try {
+          return await executeCommand([execCommand, ...prepared.args], {
+            cwd: execCwd,
+            processEnv,
+            envDenylist,
+            isolateScope,
+            timeoutMs,
+            signal,
+            onChunk: onOutputBytes ? chunk => onOutputBytes(chunk.length) : undefined,
+          });
+        } finally {
+          await prepared.cleanup();
+        }
+      };
       return jobs
         ? jobs.run(execCommand, waitMs, context?.signal, execute)
-        : truncateCommandResultJson(await execute(context?.signal));
+        : execute(context?.signal);
     },
-    async workspace_job(args, context) {
-      if (!await authorize({ operation: 'execute', sessionId, context })) throw new Error('WORKSPACE_PERMISSION_DENIED');
-      return JSON.stringify(jobs.operate(args));
+
+    async workspace_job({ action, id, sinceOutputBytes } = {}, context) {
+      ensureActive('execute', context);
+      if (!jobs) throw new Error('WORKSPACE_JOBS_UNAVAILABLE');
+      return JSON.stringify(jobs.operate({ action, id, ...(sinceOutputBytes !== undefined ? { sinceOutputBytes } : {}) }));
     },
   };
-  const specs = getWorkspaceSpecs({ unrestricted, shell: basename(shell), defaultWaitMs, maxWaitMs,
-    enableProcess, enableJobs: Boolean(jobs) });
-  const tools = specs.map(spec => ({ ...spec, handler: handlers[spec.name] }));
-  if (enableDownload) tools.push(createDownloadTool({
-    sandbox: ctx.sandbox, policy: { ...policy, mode: 'workspace-write' }, workspace, sessionId,
-    authorize, targetFor: (path, operation, context) => targetFor(path, operation, context, true),
-    options: downloadOptions,
-  }));
-  for (const tool of tools) {
-    const handler = tool.handler;
-    tool.handler = async (args, context = {}) => {
+
+  const allowedTools = [
+    ...(perms.has('read') ? ['workspace_read'] : []),
+    ...(perms.has('write') ? ['workspace_write', 'workspace_edit'] : []),
+    ...(perms.has('execute') ? ['workspace_run', 'workspace_job'] : []),
+  ];
+
+  const handlers = new Map();
+  for (const name of allowedTools) {
+    const fn = rawHandlers[name];
+    handlers.set(name, async (args, context = {}) => {
       if (closed) throw new Error('WORKSPACE_CLOSED');
+      if (!isCurrent()) throw new Error('WORKSPACE_UNAVAILABLE');
       const controller = new AbortController();
-      const signal = context.signal ? AbortSignal.any([context.signal, controller.signal]) : controller.signal;
-      const operation = Promise.resolve().then(() => handler(args, { ...context, signal }));
+      const signal = context?.signal ? AbortSignal.any([context.signal, controller.signal]) : controller.signal;
+      const operation = Promise.resolve().then(() => fn(args, { ...context, signal }));
       active.set(operation, controller);
       try { return await operation; } finally { active.delete(operation); }
-    };
-  }
-  return {
-    tools,
-    jobs,
-    dispose,
-    capabilities: {
-      backend: 'node-native-zero-dep@1.0.1',
-      shell: enableProcess ? basename(shell) : null,
-      workspaceWrite: true,
-      filesystemContainment: unrestricted ? 'OS account permissions' : 'canonical-path-check; concurrent replacement requires additional protection',
-      subprocess: !enableProcess ? 'unavailable' : unrestricted ? 'OS account permissions' : 'DSH OS sandbox; enforcement reported per execution',
-      download: enableDownload ? 'authorized HTTP(S), redirects checked, DSH OS sandbox publication' : 'unavailable',
-      tempPolicy: unrestricted ? 'OS account permissions' : 'file tools reject paths outside workspace; subprocess uses DSH session temp; Windows may retain a workspace ACL grant',
-    },
-  };
-}
-
-async function executeCommand(wrapped, cwd, processEnv, timeoutMs, signal, onOutputBytes) {
-  signal?.throwIfAborted();
-  const env = processEnv ?? process.env;
-  const scoped = process.platform === 'linux' && env.TINA_WORKSPACE_ISOLATE_SCOPE === '1'
-    ? buildIsolatedCommand(wrapped.argv, { env, enforcement: wrapped.enforcement, ...await (systemdRun ??= findSystemdRun()) })
-    : wrapped;
-  const startedAt = performance.now();
-  let result = await spawnCommand(scoped, cwd, processEnv, timeoutMs, signal, onOutputBytes);
-  let scopeResult;
-  let enforcement = wrapped.enforcement;
-  if (scoped.unitName) {
-    const unit = `${scoped.unitName}.scope`;
-    if (result.code !== 0 || result.reason) {
-      // Failed units stay loaded without --collect, so Result can be read before cleanup.
-      scopeResult = await systemdCommand('systemctl', ['--user', 'show', unit, '-p', 'Result', '--value'], processEnv);
-      void systemdCommand('systemctl', ['--user', 'reset-failed', unit], processEnv);
-    }
-    if (result.scopeStarted || scopeResult) enforcement = scoped.enforcement;
-    // A regular failure after the startup acknowledgement belongs to the command itself.
-    if (!result.scopeStarted && !result.reason && !result.signal && result.code !== 137 && scopeResult !== 'oom-kill') {
-      const remaining = timeoutMs === undefined ? undefined : Math.ceil(timeoutMs - (performance.now() - startedAt));
-      if (signal?.aborted) result.reason = 'aborted';
-      else if (remaining !== undefined && remaining <= 0) result.reason = 'timeout';
-      else {
-        result = await spawnCommand(wrapped, cwd, processEnv, remaining, signal, onOutputBytes);
-        enforcement = wrapped.enforcement;
-        scopeResult = undefined;
-      }
-    }
-  }
-  const { code, signal: exitSignal, reason, output, truncated } = result;
-  const { diagnostic, ...oom } = classifyExitDiagnostic({ code, signal: exitSignal, reason, scopeResult, output });
-  return JSON.stringify({ code, signal: exitSignal, reason, enforcement, output, truncated, ...oom,
-    ...(diagnostic ? { diagnostic } : {}) });
-}
-
-async function spawnCommand(wrapped, cwd, processEnv, timeoutMs, signal, onOutputBytes) {
-  signal?.throwIfAborted();
-  const unit = wrapped.unitName && `${wrapped.unitName}.scope`;
-  const child = spawn(wrapped.argv[0], wrapped.argv.slice(1), {
-    cwd, stdio: unit ? ['ignore', 'pipe', 'pipe', 'pipe'] : ['ignore', 'pipe', 'pipe'],
-    ...(processEnv ? { env: processEnv } : {}),
-    detached: process.platform !== 'win32', windowsHide: true,
-  });
-  const chunks = [];
-  let length = 0;
-  let truncated = false;
-  let scopeStarted = false;
-  // stdout/stderr can arrive before the FD 3 startup acknowledgement. Count
-  // those bytes only for a successful launch, never for a discarded wrapper.
-  let unconfirmedBytes = 0;
-  child.stdio[3]?.once('data', () => {
-    scopeStarted = true;
-    if (unconfirmedBytes) onOutputBytes?.(unconfirmedBytes);
-  });
-  for (const stream of [child.stdout, child.stderr]) stream.on('data', chunk => {
-    if (unit && !scopeStarted) unconfirmedBytes += chunk.length;
-    else onOutputBytes?.(chunk.length);
-    const allowed = Math.max(0, 65536 - length);
-    if (allowed) {
-      const part = chunk.subarray(0, allowed);
-      chunks.push(part);
-      length += part.length;
-    }
-    if (chunk.length > allowed) truncated = true;
-  });
-  let reason = null;
-  let termination;
-  const stop = why => {
-    if (reason) return;
-    reason = why;
-    const scopeStop = unit && systemdCommand('systemctl', ['--user', 'stop', unit, '--no-block'], processEnv);
-    if (!child.pid) return;
-    if (process.platform === 'win32') {
-      termination = new Promise((resolve) => {
-        const killer = spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
-        killer.once('error', () => { child.kill(); resolve(false); });
-        killer.once('close', code => resolve(code === 0));
-      });
-    } else {
-      try { process.kill(-child.pid, 'SIGKILL'); termination = Promise.resolve(true); }
-      catch {
-        child.kill('SIGKILL');
-        termination = scopeStop ? scopeStop.then(result => result !== null) : Promise.resolve(false);
-      }
-    }
-  };
-  const onAbort = () => stop('aborted');
-  signal?.addEventListener('abort', onAbort, { once: true });
-  if (signal?.aborted) onAbort();
-  const timer = timeoutMs === undefined ? undefined : setTimeout(() => stop('timeout'), timeoutMs);
-  let result;
-  try {
-    result = await new Promise((resolve, reject) => {
-      child.once('error', error => {
-        if (!unit || child.pid || !['ENOENT', 'EACCES'].includes(error.code)) reject(error);
-      });
-      child.once('close', (code, signal) => resolve({ code, signal }));
     });
-    if (termination && !await termination) throw new Error('WORKSPACE_TERMINATION_UNVERIFIED');
-  } finally {
-    clearTimeout(timer);
-    signal?.removeEventListener('abort', onAbort);
   }
-  return { ...result, reason, scopeStarted, output: Buffer.concat(chunks).toString('utf8'), truncated };
+
+  return { handlers, jobs, dispose };
 }
