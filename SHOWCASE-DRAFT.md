@@ -19,7 +19,7 @@
 
 ### What it is and how to use it / 是什么、怎么装、怎么用
 
-让 Cortico / Coopanion 桌宠真正长出手脚、走向 Super Agent 的自我进化底座 World（AGPL-3.0-or-later，兼容 Linux 与 Windows）：默认放开宿主全权限，支持带 `version` 校验的原子批改、SQLite 锁持久化异步后台长任务完工唤醒，并随包附带按需读取的中小模型防呆 `SKILL.md`。在扩展市场搜索 `cortico-world-self-evolution`（「自我进化」）或执行 `pnpm add cortico-world-self-evolution` 安装，在 `config.json` 启用 `worlds.workspace` 后，Bot 即可并发拉起专业编码子代理干重活、跨端接管浏览器/计划任务/备用机，并实现自主查日志排障与无人值守批量生产交付。
+**收起多余的零碎扩展，把注意力还给模型。** 让 Cortico / Coopanion 桌宠真正长出手脚、走向 Super Agent 的自我进化底座 World（AGPL-3.0-or-later，兼容 Linux 与 Windows）：默认放开宿主全权限，支持带 `version` 校验的原子批改、SQLite 锁持久化异步后台长任务完工唤醒，并随包附带按需读取的中小模型防呆 `SKILL.md`。在扩展市场搜索 `cortico-world-self-evolution`（「自我进化」）或执行 `pnpm add cortico-world-self-evolution` 安装，在 `config.json` 启用 `worlds.workspace` 后，Bot 即可并发拉起专业编码子代理干重活、跨端接管浏览器/计划任务/备用机，并实现自主查日志排障与无人值守批量生产交付。
 
 ### Where / 想上哪个
 

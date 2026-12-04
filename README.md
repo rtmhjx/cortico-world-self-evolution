@@ -1,5 +1,7 @@
 # 自我进化 · Self Evolution (`cortico-world-self-evolution`)
 
+> **收起多余的零碎扩展，把注意力还给模型。**
+>
 > **一句话定位**：让普通桌宠长出手脚、走向 **Super Agent** 的自我进化底座 World —— 面向 **Cortico / Coopanion**（兼容 World API 6 宿主，支持 Linux 与 Windows），提供宿主全权限文件/命令执行、版本校验原子批改、SQLite 锁持久化异步后台作业与完工自动唤醒，并内置专为中等与小参数模型打磨的按需实战 `SKILL.md`。
 
 `cortico-world-self-evolution@1.0.0` 正式接棒早期的 `0.1.0-preview.3` 探索分支，将工程内核全面升级为自包含、零外部桥接服务、跨 Linux / Windows 原生运行的 Super Agent 进化底座。
