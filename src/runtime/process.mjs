@@ -23,9 +23,7 @@ export function createCapture(head = 4000, tail = 12000) {
         rest = rest.subarray(part.length);
       }
       if (rest.length) {
-        last = rest.length >= tail
-          ? Buffer.from(rest.subarray(-tail))
-          : Buffer.concat([last.subarray(-(tail - rest.length)), rest]);
+        last = rest.length >= tail ? Buffer.from(rest.subarray(-tail)) : Buffer.concat([last.subarray(-(tail - rest.length)), rest]);
       }
     },
     get bytes() { return total; },
@@ -33,8 +31,7 @@ export function createCapture(head = 4000, tail = 12000) {
       if (!total || n <= 0) return '';
       if (last.length >= n) return last.subarray(-n).toString('utf8');
       const h = Buffer.concat(first);
-      const combined = last.length ? Buffer.concat([h, last]) : h;
-      return combined.subarray(-n).toString('utf8');
+      return (last.length ? Buffer.concat([h, last]) : h).subarray(-n).toString('utf8');
     },
     result() {
       const h = Buffer.concat(first);
@@ -50,18 +47,15 @@ export function killTree(child, { unit, processEnv } = {}) {
   const scopeStop = unit && systemdCommand('systemctl', ['--user', 'stop', unit, '--no-block'], processEnv);
   if (!child.pid) return undefined;
   if (process.platform === 'win32') {
-    const sysRoot = processEnv?.SystemRoot ?? process.env.SystemRoot ?? 'C:\\Windows';
-    const taskkill = join(sysRoot, 'System32', 'taskkill.exe');
+    const taskkill = join(processEnv?.SystemRoot ?? process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'taskkill.exe');
     return new Promise(resolve => {
       const killer = spawn(taskkill, ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
       killer.once('error', () => { child.kill(); resolve(false); });
       killer.once('close', code => resolve(code === 0));
     });
   }
-  try {
-    process.kill(-child.pid, 'SIGKILL');
-    return Promise.resolve(true);
-  } catch {
+  try { process.kill(-child.pid, 'SIGKILL'); return Promise.resolve(true); }
+  catch {
     child.kill('SIGKILL');
     return scopeStop ? scopeStop.then(res => res !== null) : Promise.resolve(false);
   }
@@ -72,9 +66,7 @@ function buildSpawnEnv(processEnv, envDenylist) {
   const base = { ...(processEnv ?? process.env) };
   if (process.platform === 'win32') {
     const blocked = new Set(envDenylist.map(k => k.toUpperCase()));
-    for (const key of Object.keys(base)) {
-      if (blocked.has(key.toUpperCase())) delete base[key];
-    }
+    for (const key of Object.keys(base)) if (blocked.has(key.toUpperCase())) delete base[key];
   } else {
     for (const key of envDenylist) delete base[key];
   }
@@ -83,25 +75,17 @@ function buildSpawnEnv(processEnv, envDenylist) {
 
 export async function spawnCommand(wrapped, { cwd, processEnv, envDenylist, timeoutMs, signal, onChunk } = {}) {
   signal?.throwIfAborted();
-  let cwdStat;
-  try {
-    cwdStat = await stat(cwd);
-  } catch (error) {
-    if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') {
-      throw new Error(`WORKSPACE_CWD_NOT_FOUND: ${cwd}`, { cause: error });
-    }
+  const cwdStat = await stat(cwd).catch(error => {
+    if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') throw new Error(`WORKSPACE_CWD_NOT_FOUND: ${cwd}`, { cause: error });
     throw error;
-  }
+  });
   if (!cwdStat.isDirectory()) throw new Error(`WORKSPACE_CWD_NOT_FOUND: ${cwd}`);
 
   const unit = wrapped.unitName && `${wrapped.unitName}.scope`;
   const env = buildSpawnEnv(processEnv, envDenylist);
   const child = spawn(wrapped.argv[0], wrapped.argv.slice(1), {
-    cwd,
-    stdio: unit ? ['ignore', 'pipe', 'pipe', 'pipe'] : ['ignore', 'pipe', 'pipe'],
-    ...(env ? { env } : {}),
-    detached: process.platform !== 'win32',
-    windowsHide: true,
+    cwd, stdio: unit ? ['ignore', 'pipe', 'pipe', 'pipe'] : ['ignore', 'pipe', 'pipe'],
+    ...(env ? { env } : {}), detached: process.platform !== 'win32', windowsHide: true,
   });
 
   const capture = createCapture();
@@ -138,11 +122,8 @@ export async function spawnCommand(wrapped, { cwd, processEnv, envDenylist, time
       child.once('error', error => {
         if (unit && !child.pid && ['ENOENT', 'EACCES'].includes(error.code)) return;
         if (error?.code === 'ENOENT' || (process.platform === 'win32' && error?.code === 'EINVAL')) {
-          const hint = process.platform === 'win32'
-            ? ' On Windows, npm/npx/yarn/pnpm and *.cmd/*.bat need script mode.'
-            : '';
-          reject(new Error(`WORKSPACE_COMMAND_NOT_FOUND: ${wrapped.argv[0]}.${hint}`, { cause: error }));
-          return;
+          const hint = process.platform === 'win32' ? ' On Windows, npm/npx/yarn/pnpm and *.cmd/*.bat need script mode.' : '';
+          return reject(new Error(`WORKSPACE_COMMAND_NOT_FOUND: ${wrapped.argv[0]}.${hint}`, { cause: error }));
         }
         reject(error);
       });
@@ -153,8 +134,7 @@ export async function spawnCommand(wrapped, { cwd, processEnv, envDenylist, time
     clearTimeout(timer);
     signal?.removeEventListener('abort', onAbort);
   }
-  const { output, truncated } = capture.result();
-  return { ...exit, reason, scopeStarted, output, truncated };
+  return { ...exit, reason, scopeStarted, ...capture.result() };
 }
 
 export async function executeCommand(argv, { cwd, processEnv, envDenylist, isolateScope, timeoutMs, signal, onChunk } = {}) {
@@ -162,9 +142,7 @@ export async function executeCommand(argv, { cwd, processEnv, envDenylist, isola
   const env = processEnv ?? process.env;
   const wantScope = process.platform === 'linux' && (isolateScope ?? (env.TINA_WORKSPACE_ISOLATE_SCOPE === '1'));
   const unscoped = { argv };
-  const scoped = wantScope
-    ? buildIsolatedCommand(argv, { env, isolateScope: true, ...await (systemdRun ??= findSystemdRun()) })
-    : unscoped;
+  const scoped = wantScope ? buildIsolatedCommand(argv, { env, isolateScope: true, ...await (systemdRun ??= findSystemdRun()) }) : unscoped;
 
   const startedAt = performance.now();
   let result = await spawnCommand(scoped, { cwd, processEnv, envDenylist, timeoutMs, signal, onChunk });
@@ -191,13 +169,7 @@ export async function executeCommand(argv, { cwd, processEnv, envDenylist, isola
   const { code, signal: exitSignal, reason, output, truncated } = result;
   const { diagnostic, ...oom } = classifyExitDiagnostic({ code, signal: exitSignal, reason, scopeResult });
   return JSON.stringify({
-    code,
-    signal: exitSignal,
-    reason,
-    ...(enforcement ? { enforcement } : {}),
-    output,
-    truncated,
-    ...oom,
-    ...(diagnostic ? { diagnostic } : {}),
+    code, signal: exitSignal, reason, ...(enforcement ? { enforcement } : {}),
+    output, truncated, ...oom, ...(diagnostic ? { diagnostic } : {}),
   });
 }

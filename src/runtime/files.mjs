@@ -29,23 +29,17 @@ export function renameSyncWithRetry(from, to, { renameFn = renameSync, platform 
 
 export async function resolveCanonicalPath(rawPath) {
   const resolved = resolve(rawPath);
-  try {
-    return await realpath(resolved);
-  } catch (error) {
+  try { return await realpath(resolved); }
+  catch (error) {
     if (error?.code !== 'ENOENT') throw error;
     const suffix = [];
-    let current = resolved;
-    for (;;) {
+    for (let current = resolved; ;) {
       const parent = dirname(current);
       if (parent === current) return resolved;
       suffix.unshift(basename(current));
       current = parent;
-      try {
-        const realParent = await realpath(current);
-        return join(realParent, ...suffix);
-      } catch (err) {
-        if (err?.code !== 'ENOENT') throw err;
-      }
+      try { return join(await realpath(current), ...suffix); }
+      catch (err) { if (err?.code !== 'ENOENT') throw err; }
     }
   }
 }
@@ -59,16 +53,7 @@ export async function resolveProtectedRoots(configuredPaths = [], env = process.
   const envRoots = env.TINA_ALLOW_PROTECTED_WRITES === '1'
     ? []
     : (env.TINA_PROTECTED_WRITE_PATHS?.split(delimiter).map(p => p.trim()).filter(Boolean) ?? []);
-  const combined = [...configuredPaths, ...envRoots];
-  const canonical = [];
-  for (const raw of combined) {
-    try {
-      canonical.push(await resolveCanonicalPath(raw));
-    } catch {
-      canonical.push(resolve(raw));
-    }
-  }
-  return canonical;
+  return Promise.all([...configuredPaths, ...envRoots].map(raw => resolveCanonicalPath(raw).catch(() => resolve(raw))));
 }
 
 export function isProtectedPath(targetPath, protectedRoots) {
@@ -84,9 +69,8 @@ export async function withPathLock(targetKey, fn, platform = process.platform) {
   const tail = prev.then(() => next);
   writeLocks.set(key, tail);
   await prev;
-  try {
-    return await fn();
-  } finally {
+  try { return await fn(); }
+  finally {
     release();
     if (writeLocks.get(key) === tail) writeLocks.delete(key);
   }
@@ -115,9 +99,7 @@ export async function readByteRange(targetKey, offset, length, signal) {
     const buf = Buffer.allocUnsafe(length);
     const { bytesRead } = await fh.read(buf, 0, length, offset);
     return buf.subarray(0, bytesRead);
-  } finally {
-    await fh.close();
-  }
+  } finally { await fh.close(); }
 }
 
 export function decodePage(bytes) {
@@ -126,7 +108,7 @@ export function decodePage(bytes) {
       const length = bytes.length - trim;
       const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, length));
       if (!bytes.length || length) return { text, length };
-    } catch { /* An incomplete trailing code point may span the next page. */ }
+    } catch { /* Trailing multi-byte sequence spans next page. */ }
   }
   throw new Error('WORKSPACE_INVALID_UTF8: invalid UTF-8 byte sequence or mid-character offset');
 }
@@ -135,27 +117,12 @@ export async function listDirectory(dirPath, signal) {
   signal?.throwIfAborted();
   const dirents = await readdir(dirPath, { withFileTypes: true });
   dirents.sort((a, b) => a.name.localeCompare(b.name));
-  const total = dirents.length;
-  const slice = dirents.slice(0, 1000);
   const entries = [];
-  for (const d of slice) {
-    let isDir = d.isDirectory();
-    if (!isDir && d.isSymbolicLink()) {
-      isDir = await stat(join(dirPath, d.name)).then(st => st.isDirectory(), () => false);
-    }
+  for (const d of dirents.slice(0, 1000)) {
+    const isDir = d.isDirectory() || (d.isSymbolicLink() && await stat(join(dirPath, d.name)).then(st => st.isDirectory(), () => false));
     entries.push(isDir ? `${d.name}/` : d.name);
   }
-  return { type: 'directory', entries, truncated: total > 1000 };
-}
-
-function countOccurrences(haystack, needle) {
-  let count = 0;
-  let pos = 0;
-  while ((pos = haystack.indexOf(needle, pos)) >= 0) {
-    count++;
-    pos += 1;
-  }
-  return count;
+  return { type: 'directory', entries, truncated: dirents.length > 1000 };
 }
 
 export function applyEdits(original, edits) {
@@ -176,16 +143,12 @@ export function applyEdits(original, edits) {
       }
     }
     if (start < 0) {
-      throw new Error(
-        `WORKSPACE_EDIT_NOT_FOUND: edits[${index}].oldString does not occur in this version. ` +
-        `Copy it exactly from workspace_read (indentation, tabs, punctuation).`,
-      );
+      throw new Error(`WORKSPACE_EDIT_NOT_FOUND: edits[${index}].oldString does not occur in this version. Copy it exactly from workspace_read (indentation, tabs, punctuation).`);
     }
     if (original.indexOf(needle, start + 1) >= 0) {
-      const count = countOccurrences(original, needle);
-      throw new Error(
-        `WORKSPACE_EDIT_AMBIGUOUS: edits[${index}].oldString occurs ${count} times; add surrounding lines so it is unique.`,
-      );
+      let count = 0;
+      for (let pos = 0; (pos = original.indexOf(needle, pos)) >= 0; pos += 1) count++;
+      throw new Error(`WORKSPACE_EDIT_AMBIGUOUS: edits[${index}].oldString occurs ${count} times; add surrounding lines so it is unique.`);
     }
     return { index, start, end: start + needle.length, text: replacement };
   }).sort((a, b) => a.start - b.start);
@@ -193,9 +156,7 @@ export function applyEdits(original, edits) {
   const parts = [];
   let cursor = 0;
   for (const match of matches) {
-    if (match.start < cursor) {
-      throw new Error(`WORKSPACE_EDIT_OVERLAP: edits[${match.index}] overlaps another edit; merge them into one.`);
-    }
+    if (match.start < cursor) throw new Error(`WORKSPACE_EDIT_OVERLAP: edits[${match.index}] overlaps another edit; merge them into one.`);
     parts.push(original.slice(cursor, match.start), match.text);
     cursor = match.end;
   }
@@ -216,9 +177,7 @@ export async function atomicReplace(target, text, signal) {
       await fh.sync();
       closed = true;
       await fh.close();
-    } finally {
-      if (!closed) await fh.close().catch(() => {});
-    }
+    } finally { if (!closed) await fh.close().catch(() => {}); }
     signal?.throwIfAborted();
     await renameWithRetry(temp, target);
   } catch (error) {
@@ -231,12 +190,9 @@ export async function createExclusive(target, text, signal) {
   signal?.throwIfAborted();
   await mkdir(dirname(target), { recursive: true });
   let fh;
-  try {
-    fh = await open(target, 'wx');
-  } catch (error) {
-    if (error?.code === 'EEXIST') {
-      throw new Error('WORKSPACE_EXISTS: file already exists; read it first, then edit or write with version.');
-    }
+  try { fh = await open(target, 'wx'); }
+  catch (error) {
+    if (error?.code === 'EEXIST') throw new Error('WORKSPACE_EXISTS: file already exists; read it first, then edit or write with version.');
     throw error;
   }
   let closed = false;

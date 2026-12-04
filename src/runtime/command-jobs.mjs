@@ -12,39 +12,20 @@ const maxAllowedWaitMs = 3600000;
 
 export class CommandJobs {
   constructor({
-    directory,
-    notify,
-    onError = console.error,
-    maxWaitMs = defaultMaxWaitMs,
-    maxRetained = defaultMaxRetained,
-    maxAgeMs = defaultMaxAgeMs,
+    directory, notify, onError = console.error, maxWaitMs = defaultMaxWaitMs,
+    maxRetained = defaultMaxRetained, maxAgeMs = defaultMaxAgeMs,
   } = {}) {
-    if (typeof directory !== 'string' || !directory) {
-      throw new TypeError('INVALID_JOBS_DIRECTORY');
-    }
-    if (!Number.isSafeInteger(maxWaitMs) || maxWaitMs < 0 || maxWaitMs > maxAllowedWaitMs) {
-      throw new TypeError('INVALID_MAX_WAIT_MS');
-    }
-    if (!Number.isSafeInteger(maxRetained) || maxRetained < 1) {
-      throw new TypeError('INVALID_MAX_RETAINED');
-    }
-    if (!Number.isFinite(maxAgeMs) || maxAgeMs <= 0) {
-      throw new TypeError('INVALID_MAX_AGE_MS');
-    }
-    this.directory = directory;
-    this.notify = notify;
-    this.onError = onError;
-    this.maxWaitMs = maxWaitMs;
-    this.maxRetained = maxRetained;
-    this.maxAgeMs = maxAgeMs;
+    if (typeof directory !== 'string' || !directory) throw new TypeError('INVALID_JOBS_DIRECTORY');
+    if (!Number.isSafeInteger(maxWaitMs) || maxWaitMs < 0 || maxWaitMs > maxAllowedWaitMs) throw new TypeError('INVALID_MAX_WAIT_MS');
+    if (!Number.isSafeInteger(maxRetained) || maxRetained < 1) throw new TypeError('INVALID_MAX_RETAINED');
+    if (!Number.isFinite(maxAgeMs) || maxAgeMs <= 0) throw new TypeError('INVALID_MAX_AGE_MS');
+    Object.assign(this, { directory, notify, onError, maxWaitMs, maxRetained, maxAgeMs });
     this.entries = new Map();
     this.running = new Map();
     this.closing = false;
     this.closePromise = null;
     this.retryDelay = 1000;
     mkdirSync(directory, { recursive: true, mode: 0o700 });
-    // Hold an OS-backed SQLite lock for this directory's lifetime. A crashed owner
-    // releases it without a timeout, PID check or race between two recovering hosts.
     this.owner = new DatabaseSync(join(directory, '.workspace-jobs-lock.sqlite'));
     try {
       this.owner.exec('BEGIN EXCLUSIVE');
@@ -59,24 +40,14 @@ export class CommandJobs {
 
   restore() {
     for (const name of readdirSync(this.directory)) {
-      if (name.endsWith('.json.tmp')) {
-        rmSync(join(this.directory, name), { force: true });
-        continue;
-      }
+      if (name.endsWith('.json.tmp')) { rmSync(join(this.directory, name), { force: true }); continue; }
       if (!/^[0-9a-f-]{36}\.json$/.test(name)) continue;
       let entry;
       try {
         entry = JSON.parse(readFileSync(join(this.directory, name), 'utf8'));
-        if (name !== entry.id + '.json' || !Number.isFinite(entry.startedAt)) {
-          throw new Error('WORKSPACE_JOB_INVALID_RECORD');
-        }
-      } catch (error) {
-        this.onError(error);
-        continue;
-      }
+        if (name !== entry.id + '.json' || !Number.isFinite(entry.startedAt)) throw new Error('WORKSPACE_JOB_INVALID_RECORD');
+      } catch (error) { this.onError(error); continue; }
       if (entry.state === 'running') {
-        // The process may have outlived its owner. Neither signal a recycled PID
-        // nor repeat a command whose effects cannot be known after a crash.
         entry.state = 'unknown-after-restart';
         entry.endedAt = Date.now();
         if (this.notify) entry.noticeAttempts = 0;
@@ -88,15 +59,12 @@ export class CommandJobs {
     this.prune();
   }
 
-  file(id) {
-    return join(this.directory, id + '.json');
-  }
+  file(id) { return join(this.directory, id + '.json'); }
 
   save(entry) {
     const file = this.file(entry.id);
-    const tmp = file + '.tmp';
-    writeFileSync(tmp, JSON.stringify(entry), { mode: 0o600, flush: true });
-    renameSyncWithRetry(tmp, file);
+    writeFileSync(file + '.tmp', JSON.stringify(entry), { mode: 0o600, flush: true });
+    renameSyncWithRetry(file + '.tmp', file);
   }
 
   forget(entry) {
@@ -105,20 +73,15 @@ export class CommandJobs {
   }
 
   prune(now = Date.now()) {
-    // Hard retention cap across all finished jobs (even if noticeAttempts is still set),
-    // evicting expired entries first and oldest excess entries past maxRetained.
     const finished = [...this.entries.values()]
       .filter(entry => entry.state !== 'running')
       .sort((a, b) => (b.endedAt ?? b.startedAt) - (a.endedAt ?? a.startedAt));
     const kept = [];
     for (const entry of finished) {
-      const age = now - (entry.endedAt ?? entry.startedAt);
-      if (age > this.maxAgeMs) this.forget(entry);
+      if (now - (entry.endedAt ?? entry.startedAt) > this.maxAgeMs) this.forget(entry);
       else kept.push(entry);
     }
-    for (const entry of kept.slice(this.maxRetained)) {
-      this.forget(entry);
-    }
+    for (const entry of kept.slice(this.maxRetained)) this.forget(entry);
   }
 
   view(entry, includeResult = false) {
@@ -170,8 +133,6 @@ export class CommandJobs {
         entry.noticeAttempts = attempts;
         const accepted = await this.notify(this.view(entry), { retry: attempts > 1 });
         if (accepted === false) throw new Error('WORKSPACE_JOB_NOTICE_NOT_ACCEPTED');
-        // Promise resolution acknowledges receipt by the host event queue.
-        // A crash between acceptance and this save can redeliver the same job id.
         this.save({ ...entry, noticeAttempts: undefined });
         delete entry.noticeAttempts;
       } catch (error) {
@@ -185,11 +146,7 @@ export class CommandJobs {
 
   operate({ action, id } = {}) {
     if (action === 'list') {
-      return {
-        jobs: [...this.entries.values()]
-          .sort((a, b) => b.startedAt - a.startedAt)
-          .map(entry => this.view(entry)),
-      };
+      return { jobs: [...this.entries.values()].sort((a, b) => b.startedAt - a.startedAt).map(e => this.view(e)) };
     }
     const entry = this.entries.get(id);
     if (!entry) throw new Error('WORKSPACE_JOB_NOT_FOUND');
@@ -206,17 +163,13 @@ export class CommandJobs {
       if ('error' in outcome) throw outcome.error;
       result = JSON.parse(outcome.raw);
       if (!result || typeof result !== 'object') throw new Error('INVALID_WORKSPACE_COMMAND_RESULT');
-    } catch (error) {
-      result = { error: String(error?.message ?? error) };
-    }
+    } catch (error) { result = { error: String(error?.message ?? error) }; }
     entry.result = result;
     if (Number.isInteger(result.code)) entry.code = result.code;
     entry.state = result.oomKilled === true ? 'oom-killed'
       : result.reason === 'aborted' ? (this.closing ? 'interrupted' : 'cancelled')
       : result.reason === 'timeout' ? 'timed-out' : result.code === 0 ? 'completed' : 'failed';
-    for (const key of ['oomKilled', 'suspectedOom']) {
-      if (result[key] === true) entry[key] = true;
-    }
+    for (const key of ['oomKilled', 'suspectedOom']) if (result[key] === true) entry[key] = true;
     if (typeof result.diagnostic === 'string') entry.diagnostic = result.diagnostic;
     entry.endedAt = Date.now();
     entry.outputBytes = this.running.get(entry.id)?.capture.bytes ?? 0;
@@ -235,8 +188,6 @@ export class CommandJobs {
     const commandName = basename(info.command);
     const preview = (typeof info.preview === 'string' && info.preview ? info.preview : commandName).slice(0, 120);
     const entry = { id: randomUUID(), command: commandName, preview, state: 'running', startedAt: Date.now() };
-    // Journal intent before starting arbitrary code. Successful synchronous calls
-    // remove their provisional record; background calls retain the same id.
     this.save(entry);
     this.entries.set(entry.id, entry);
     const controller = new AbortController();
@@ -246,35 +197,24 @@ export class CommandJobs {
     const work = Promise.resolve()
       .then(() => execute(controller.signal, chunk => { active.capture.push(chunk); }))
       .then(raw => ({ raw }), error => ({ error }));
-    const complete = () => {
-      this.running.delete(entry.id);
-      release();
-    };
+    const complete = () => { this.running.delete(entry.id); release(); };
 
     if (waitMs > 0) {
       const { promise: wait, resolve: detach } = Promise.withResolvers();
-      // The turn being interrupted hands off the command; explicit cancel/close
-      // use the controller to abort it and persist the terminal state.
       const onInterrupt = () => detach();
       const timer = setTimeout(onInterrupt, waitMs);
       signal?.addEventListener('abort', onInterrupt, { once: true });
       if (signal?.aborted) detach();
       let first;
-      try {
-        first = await Promise.race([work, wait]);
-      } finally {
-        clearTimeout(timer);
-        signal?.removeEventListener('abort', onInterrupt);
-      }
+      try { first = await Promise.race([work, wait]); }
+      finally { clearTimeout(timer); signal?.removeEventListener('abort', onInterrupt); }
       if (first !== undefined) {
         try {
           if (this.closing) this.finish(entry, first);
           else this.forget(entry);
           if ('error' in first) throw first.error;
           return first.raw;
-        } finally {
-          complete();
-        }
+        } finally { complete(); }
       }
     }
 
