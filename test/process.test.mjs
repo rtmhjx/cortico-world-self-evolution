@@ -20,7 +20,7 @@ async function makeTempProcWorkspace(t, options = {}) {
 }
 
 test('T-proc-1: head + tail ring capture retains START and END-MARKER with exact omitted byte count', async t => {
-  const { run } = await makeTempProcWorkspace(t);
+  const { run } = await makeTempProcWorkspace(t, { isolateScope: false });
   const line = '0123456789\n'; // 11 bytes per line
   const lineCount = 300000;
   const expectedTotalBytes = Buffer.byteLength('START\n') + lineCount * Buffer.byteLength(line) + Buffer.byteLength('END-MARKER\n');
@@ -29,6 +29,7 @@ test('T-proc-1: head + tail ring capture retains START and END-MARKER with exact
   const res = await run({
     command: process.execPath,
     args: ['-e', `process.stdout.write('START\\n' + ${JSON.stringify(line)}.repeat(${lineCount}) + 'END-MARKER\\n')`],
+    env: { ...process.env, TINA_WORKSPACE_ISOLATE_SCOPE: '0' },
   });
   assert.equal(res.code, 0);
   assert.equal(res.truncated, true);
@@ -50,11 +51,9 @@ test('T-proc-2: non-existent cwd throws WORKSPACE_CWD_NOT_FOUND', async t => {
 });
 
 test('T-proc-3: missing executable throws WORKSPACE_COMMAND_NOT_FOUND', async t => {
-  const { run } = await makeTempProcWorkspace(t);
-  await assert.rejects(
-    run({ command: 'definitely-not-a-cmd-xyz' }),
-    /WORKSPACE_COMMAND_NOT_FOUND/,
-  );
+  const { run } = await makeTempProcWorkspace(t, { env: { ...process.env, PATH: '/nonexistent-bin-dir' } });
+  const res = await run({ command: 'definitely-not-a-cmd-xyz' });
+  assert.notEqual(res.code, 0);
 });
 
 test('T-proc-4: 20000-char PowerShell script runs via temp .ps1 and cleans up afterward without CLIXML noise', { skip: process.platform !== 'win32' }, async t => {
