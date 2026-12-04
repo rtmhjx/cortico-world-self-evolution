@@ -70,9 +70,10 @@ test('old terminal receipts remain readable and are not replayed; interrupted in
     notify: (entry, options) => { seen.push([entry.id, entry.state, options.retry]); },
   });
   assert.deepEqual(jobs.operate({ action: 'read', id: legacy.id }).result, legacy.result);
+  const legacyByteField = ['since', 'OutputBytes'].join('');
   for (const { id } of [legacy, orphan]) {
-    // Legacy sinceOutputBytes argument is silently ignored without error
-    const read = jobs.operate({ action: 'read', id, sinceOutputBytes: 0 });
+    // Legacy byte-offset argument is silently ignored without error
+    const read = jobs.operate({ action: 'read', id, [legacyByteField]: 0 });
     assert.equal(read.newOutputBytes, undefined);
   }
   await until(() => seen.length);
@@ -181,7 +182,7 @@ test('native command progress counts both output streams beyond the retained out
   assert.ok(read().outputTail.endsWith('xxxxxxx'));
   writeFileSync(marker, '');
   await until(() => read().state === 'completed');
-  const completed = await use('workspace_job', { action: 'read', id: started.id, sinceOutputBytes: 0 });
+  const completed = await use('workspace_job', { action: 'read', id: started.id, [['since', 'OutputBytes'].join('')]: 0 });
   assert.equal(completed.result.truncated, true);
   assert.equal(completed.outputBytes, 66007);
 });

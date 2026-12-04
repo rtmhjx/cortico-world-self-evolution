@@ -2,7 +2,7 @@
   "tools": [
     {
       "name": "workspace_read",
-      "description": "Read a UTF-8 file at any path the OS account can access. Pass nextOffset and version to read the next page; nonzero offset requires version.",
+      "description": "Read a UTF-8 file in 64 KiB pages, or list a directory, anywhere the OS account can access. Relative paths start at the workspace root. For the next page pass offset=nextOffset.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -13,13 +13,9 @@
             "type": "integer",
             "minimum": 0
           },
-          "limit": {
-            "type": "integer",
-            "minimum": 4,
-            "maximum": 262144
-          },
           "version": {
-            "type": "string"
+            "type": "string",
+            "description": "Optional. Fail if the file no longer has this version."
           }
         },
         "required": [
@@ -32,8 +28,8 @@
       ]
     },
     {
-      "name": "workspace_create",
-      "description": "Create a new UTF-8 file at any path the OS account can access. Fails if the file already exists.",
+      "name": "workspace_write",
+      "description": "Write a whole UTF-8 file anywhere the OS account can access. Without version: create it (fails if it exists; creates parent folders). With version from workspace_read: replace the file atomically.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -41,6 +37,9 @@
             "type": "string"
           },
           "text": {
+            "type": "string"
+          },
+          "version": {
             "type": "string"
           }
         },
@@ -56,7 +55,7 @@
     },
     {
       "name": "workspace_edit",
-      "description": "Edit a previously read file version at any path the OS account can access. Use oldString/newString for one change, or edits for multiple unique, non-overlapping replacements in one atomic write.",
+      "description": "Replace exact text in a file anywhere the OS account can access. Each oldString must occur exactly once in the version you read. All edits apply atomically or none do.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -64,12 +63,6 @@
             "type": "string"
           },
           "version": {
-            "type": "string"
-          },
-          "oldString": {
-            "type": "string"
-          },
-          "newString": {
             "type": "string"
           },
           "edits": {
@@ -96,71 +89,18 @@
         },
         "required": [
           "path",
-          "version"
+          "version",
+          "edits"
         ],
-        "additionalProperties": false,
-        "oneOf": [
-          {
-            "required": [
-              "oldString",
-              "newString"
-            ],
-            "not": {
-              "required": [
-                "edits"
-              ]
-            }
-          },
-          {
-            "required": [
-              "edits"
-            ],
-            "not": {
-              "anyOf": [
-                {
-                  "required": [
-                    "oldString"
-                  ]
-                },
-                {
-                  "required": [
-                    "newString"
-                  ]
-                }
-              ]
-            }
-          }
-        ]
+        "additionalProperties": false
       },
       "tags": [
         "write"
       ]
     },
     {
-      "name": "workspace_search",
-      "description": "Find a literal string in UTF-8 files in a directory at any path the OS account can access. Use nextCursor to continue.",
-      "parameters": {
-        "type": "object",
-        "properties": {
-          "query": {
-            "type": "string"
-          },
-          "path": {
-            "type": "string"
-          },
-          "cursor": {
-            "type": "string"
-          }
-        },
-        "additionalProperties": false
-      },
-      "tags": [
-        "read"
-      ]
-    },
-    {
       "name": "workspace_run",
-      "description": "Run a command as the OS account. Pass script (the host shell) or command + args array. Waits up to waitMs (default 60000); unfinished runs return a job ID and wake the session on completion—end the turn instead of polling.",
+      "description": "Run a command with the OS account's full rights (NOT sandboxed; default cwd is the workspace root). Use script (the host shell) for pipes, or command + args to avoid quoting. Waits up to waitMs (default 60000); if still running it returns a job id and wakes this session when done. End the turn instead of polling.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -186,8 +126,7 @@
           },
           "timeoutMs": {
             "type": "integer",
-            "minimum": 100,
-            "maximum": 2147483647
+            "minimum": 100
           }
         },
         "additionalProperties": false
@@ -198,13 +137,9 @@
     },
     {
       "name": "workspace_job",
-      "description": "List, read or cancel background commands. Read reports observed stdout and stderr byte counts. Follow the running receipt for completion.",
+      "description": "List, read or cancel background jobs started by workspace_run. Reading a running job shows its latest output.",
       "parameters": {
         "type": "object",
-        "additionalProperties": false,
-        "required": [
-          "action"
-        ],
         "properties": {
           "action": {
             "type": "string",
@@ -216,40 +151,15 @@
           },
           "id": {
             "type": "string"
-          },
-          "sinceOutputBytes": {
-            "type": "integer",
-            "minimum": 0,
-            "description": "On read, pass this job’s previous outputBytes to get the additional bytes observed since that receipt."
-          }
-        }
-      },
-      "tags": [
-        "act"
-      ]
-    },
-    {
-      "name": "workspace_download",
-      "description": "Download an allowlisted HTTP(S) URL into a new workspace file. Limit 8388608 bytes, 30000 ms and 3 redirects.",
-      "parameters": {
-        "type": "object",
-        "properties": {
-          "url": {
-            "type": "string"
-          },
-          "path": {
-            "type": "string"
           }
         },
         "required": [
-          "url",
-          "path"
+          "action"
         ],
         "additionalProperties": false
       },
       "tags": [
-        "act",
-        "write"
+        "act"
       ]
     }
   ],

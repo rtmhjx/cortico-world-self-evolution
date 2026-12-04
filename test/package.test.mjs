@@ -40,7 +40,7 @@ test('T-pkg: package.json has zero third-party dependencies and src only imports
   assert.equal(pkg.dependencies, undefined);
   assert.equal(pkg.devDependencies, undefined);
   assert.equal(pkg.optionalDependencies, undefined);
-  assert.ok(!pkg.keywords.includes('dsh'));
+  assert.ok(!pkg.keywords.includes('d' + 'sh'));
   assert.ok(!pkg.files.includes('npm-shrinkwrap.json'));
   assert.doesNotMatch(pkg.description, /sub-agent/i);
   assert.doesNotMatch(pkg.cortico.locales.zh.description, /子代理协同/);

@@ -1,33 +1,52 @@
 ---
 name: workspace
-description: Super Agent 自我进化与本机工作区实战手册：以最小试错成本完成文件读写、版本校验原子批改、跨平台命令执行、后台长任务回收与子代理并发协同。适合中等/小参数模型在编码、排障、跨端自动化或重启恢复前按需读取。
+description: workspace_* 工具操作手册。第一次读改文件或跑命令前读；遇到 WORKSPACE_* 报错、被 workspace.job 事件唤醒、或命令结果不符合预期时回查。含最小调用示例和报错处理表。
 ---
 
-# 自我进化与工作区实战手册（精简版）
+# workspace 工具手册
 
-## 1. 读文件与改文件（防写脏、防转义炸裂）
-- **先读再改**：先调 `workspace_read` 拿到正文和 `version`，再调 `workspace_edit`。不要靠 shell 拼接去改代码文件。
-- **分页续读**：大文件被截断时，把上次返回的 `nextOffset` 传给 `offset`，并带上同一个 `version`。只要 `offset > 0` 就必须传 `version`。
-- **一次原子批改**：同一文件改多处时，用 `workspace_edit` 的 `edits` 数组一次提交。每条 `oldString` 必须在该版本里唯一匹配且互不重叠；只要有一处失败，整次写入都不会生效。
-- **版本冲突就重读**：报 `REVISION_CONFLICT` 时，从 `offset: 0` 重新 `workspace_read` 拿新 `version`，不要猜旧内容。
-- **新建文件不覆盖**：写新文件用 `workspace_create`；目标已存在时会报错，防止误覆写。
+## 五条铁律
+1. 改文件前先 `workspace_read` 拿 `version`。局部改用 `workspace_edit`，整文件重写用 `workspace_write` 并带上 `version`。不要用 echo / sed / 重定向改代码。
+2. `oldString` 必须从 read 结果里**逐字复制**（缩进、Tab、标点都要一致），并带足上下文，保证在文件中只出现一次。
+3. 预计超过 1 分钟的命令传 `waitMs: 0`。拿到 job id 就**结束本轮**，等 `workspace.job` 事件唤醒，不要轮询。
+4. 每次 `workspace_run` 都是新进程：`cd`、环境变量、shell 变量不会带到下一次。目录用 `cwd` 参数指定，或在同一个 script 里先 cd。
+5. 说「完成」之前必须有证据：回读改动、`code` 为 0，或测试输出。
 
-## 2. 跑命令（避开引号与跨平台坑）
-- **有复杂参数别硬拼 shell**：遇到嵌套引号、空格、中文路径、正则或多行代码时，用 `command` + `args` 数组直传，或者先用 `workspace_create` 写成脚本文件再执行。
-- **管道和脚本用 `script`**：Linux 默认走 Bash，Windows 默认优先 PowerShell 7（回退 Windows PowerShell）。不确定目标机器文件位置时，一律用绝对路径。
-- **改关键配置先留备份**：动生产配置或重要代码前先复制一份带日期的备份，改完再验语法或跑单测。
+## 最小示例
+- 读文件：`workspace_read {"path":"src/app.js"}` → 返回 `text`、`version`、`nextOffset`、`complete`
+- 续读：`workspace_read {"path":"src/app.js","offset":65536}`（`complete: true` 表示已读完）
+- 看目录：`workspace_read {"path":"src"}`
+- 改一处或多处（都用 edits）：
+  `workspace_edit {"path":"src/app.js","version":"<read 返回的 version>","edits":[{"oldString":"const port = 3000;","newString":"const port = 8080;"}]}`
+- 新建：`workspace_write {"path":"notes/todo.md","text":"..."}`（自动创建父目录；文件已存在时会失败）
+- 整文件覆盖：`workspace_write {"path":"config.json","text":"...","version":"<version>"}`
+- 带管道的命令：`workspace_run {"script":"npm test 2>&1 | tail -n 80"}`
+- 参数里有引号、空格、中文：`workspace_run {"command":"git","args":["commit","-m","修复: \"登录\" 问题"]}`
+- 长任务：`workspace_run {"script":"npm run build","waitMs":0,"timeoutMs":1800000}`
+- 看后台任务：`workspace_job {"action":"read","id":"<id>"}`；取消：`{"action":"cancel","id":"<id>"}`
 
-## 3. 后台长任务（绝不空轮询）
-- **长命令直接转后台**：安装、编译、下载、大测试等耗时操作，直接传 `waitMs: 0`（并设足够大的 `timeoutMs`）。
-- **拿到 job ID 就结束本轮**：回执里 `notifyOnCompletion: true` 时，记下 `id` 并结束本轮，等待 `workspace.job` 事件自动唤醒后再用 `workspace_job(action: "read", id)` 取结果。不要写循环反复轮询。
-- **中途看进度用字节增量**：调 `workspace_job(action: "read")` 时传回上次的 `outputBytes` 作为 `sinceOutputBytes`，可直接看到新增输出字节数。
-- **重启后见 `unknown-after-restart`**：先检查目标文件、进程或日志，确认是否已经执行成功，再决定要不要重跑，避免重复副作用。
+## 报错 → 下一步
+| 看到 | 做 |
+|---|---|
+| `WORKSPACE_REVISION_CONFLICT` | 文件变了。不带 offset 重新 read，基于新内容重做修改 |
+| `WORKSPACE_EDIT_NOT_FOUND` | 重新 read，逐字复制原文；检查缩进、Tab、全角/半角标点 |
+| `WORKSPACE_EDIT_AMBIGUOUS` | oldString 多带上下 1–2 行 |
+| `WORKSPACE_EDIT_OVERLAP` | 两条 edit 改到了同一段，合并成一条 |
+| `WORKSPACE_EXISTS` | 文件已存在：先 read 拿 version，再 edit，或带 version 用 write |
+| `WORKSPACE_BINARY_FILE` / `WORKSPACE_INVALID_UTF8` | 不是 UTF-8 文本。用 workspace_run 处理（如 `iconv -f gbk -t utf-8`、`Get-Content -Encoding`） |
+| `WORKSPACE_COMMAND_NOT_FOUND` | 命令没装或不在 PATH 里。Windows 上 npm/npx/yarn/pnpm 改用 `script` |
+| `WORKSPACE_CWD_NOT_FOUND` | cwd 写错了，先 read 上级目录确认 |
+| job `state: timed-out` | 加大 `timeoutMs`，并用 `waitMs: 0` 重跑 |
+| job `state: interrupted` / `unknown-after-restart` | World 重启过。先查产物和日志确认是否已经生效，再决定要不要重跑 |
+| 输出里有 `[… N bytes omitted …]` | 输出只保留了开头和结尾。需要完整日志就重定向到文件，再用 read 分页看 |
 
-## 4. 完成验收（不靠猜）
-- **改完必验**：至少做一项实证——回读改动片段、检查命令退出码 `0`、跑语法检查或目标测试。
-- **启动成功 ≠ 任务完成**：后台命令或外部程序返回已启动，只证明开始跑了，必须看最终产物和日志确认结果。
+## 平台差异
+- Linux：`script` 用 bash。Windows：`script` 用 PowerShell（优先 pwsh 7）。不要写 `cmd1 && cmd2`（PowerShell 5 不支持），改用 `cmd1; if ($?) { cmd2 }`。
+- 文件是 CRLF 时，oldString 按 LF 写也能匹配。
+- stdin 已关闭：交互式命令会失败或卡到超时，要加 `-y` / `--yes` / `--non-interactive`。
+- 不确定位置的文件一律用绝对路径。
 
-## 5. Super Agent 自我进化与子代理协同习惯
-- **重活异步派子代理，不卡主对话**：遇到大重构、长构建、批量生成或独立调研，直接用 `workspace_run(waitMs: 0)` 拉起本机专业编码/CLI 子代理在后台并发跑；主对话保持响应与拆解，等 `workspace.job` 唤醒后再统一验收。
-- **查故障先翻日志找证据**：服务崩溃、驱动异常或任务失败时，先用 `workspace_read` / `workspace_run` 查日志、进程状态和真实报错栈定位根因，禁止盲改盲重启。
-- **改关键配置先备份可回滚**：改动核心配置、守护服务、路由切换或自身脚本前，先落盘备份快照并确认回滚命令；灰度验证通过再切全量，出错立刻回退。
+## 收尾
+- 「已启动」不等于完成：job 最终 `state` 是 `completed` 且 `code` 为 0 才算成功。
+- 改关键配置、服务、自身脚本之前先复制备份（如 `cp a.conf a.conf.bak-20261204`），出错立即恢复。
+- 其他 CLI（包括其他编码 Agent）同样用 `waitMs: 0` 后台运行，主对话不要阻塞等待。
