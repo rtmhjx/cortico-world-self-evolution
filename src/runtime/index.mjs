@@ -1,16 +1,11 @@
-import { realpath, stat } from 'node:fs/promises';
-import { basename, delimiter, isAbsolute, relative, resolve, sep } from 'node:path';
+import { open, readdir, readFile, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { execFile, spawn } from 'node:child_process';
 import { getWorkspaceSpecs } from '../tool-specs.mjs';
 import { CommandJobs, truncateCommandResultJson, truncateOutputText } from './command-jobs.mjs';
 import { resolveWorkspaceShell, scriptArguments } from './shell.mjs';
 export { resolveWorkspaceShell, truncateOutputText };
 import { randomUUID } from 'node:crypto';
-import { Context } from '@deepseek-ai/cordis';
-import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
-import SandboxPolicyService from '@deepseek-ai/dsh-sandbox-policy';
-import SandboxedFileSystem from '@deepseek-ai/dsh-fs-sandbox';
-import LocalSandboxProvider from '@deepseek-ai/dsh-sandbox-local';
 import { createDownloadTool, downloadLimits } from './download.mjs';
 
 export function isProtectedWritePath(targetPath, protectedRoots) {
@@ -118,7 +113,150 @@ function applyBatchEdits(original, edits) {
   return parts.join('');
 }
 
-/** Create an owned Cordis scope. Call dispose() when its World stops. */
+const writeLocks = new Map();
+async function withPathLock(key, fn) {
+  const prev = writeLocks.get(key) ?? Promise.resolve();
+  let release;
+  const next = new Promise(resolve => { release = resolve; });
+  const tail = prev.then(() => next);
+  writeLocks.set(key, tail);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (writeLocks.get(key) === tail) writeLocks.delete(key);
+  }
+}
+
+async function resolveCanonicalPath(rawPath) {
+  const resolved = resolve(rawPath);
+  try {
+    return await realpath(resolved);
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw error;
+    const suffix = [];
+    let current = resolved;
+    for (;;) {
+      const parent = dirname(current);
+      if (parent === current) return resolved;
+      suffix.unshift(basename(current));
+      current = parent;
+      try {
+        const realParent = await realpath(current);
+        return join(realParent, ...suffix);
+      } catch (err) {
+        if (err?.code !== 'ENOENT') throw err;
+      }
+    }
+  }
+}
+
+function formatStat(st) {
+  return {
+    type: st.isFile() ? 'file' : st.isDirectory() ? 'directory' : 'other',
+    size: Number(st.size),
+    version: `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`,
+  };
+}
+
+async function atomicWriteUtf8(targetPath, text, signal) {
+  const tempPath = join(dirname(targetPath), `.tina-edit-${randomUUID()}`);
+  try {
+    await writeFile(tempPath, text, { encoding: 'utf8', flag: 'wx', signal });
+    await rename(tempPath, targetPath);
+  } catch (error) {
+    try { await unlink(tempPath); } catch { /* ignore cleanup errors */ }
+    throw error;
+  }
+}
+
+function createNativeFs() {
+  return {
+    async resolve(inputPath, { cwd, signal } = {}) {
+      signal?.throwIfAborted();
+      const raw = isAbsolute(inputPath) ? resolve(inputPath) : resolve(cwd, inputPath);
+      const targetKey = await resolveCanonicalPath(raw);
+      return { targetKey, displayPath: inputPath };
+    },
+    async stat(target, signal) {
+      signal?.throwIfAborted();
+      try {
+        const st = await stat(target.targetKey, { bigint: true });
+        return formatStat(st);
+      } catch (error) {
+        if (error?.code === 'ENOENT') return null;
+        throw error;
+      }
+    },
+    async readByteRange(target, { offset, length }, signal) {
+      signal?.throwIfAborted();
+      if (length <= 0) return Buffer.alloc(0);
+      const fh = await open(target.targetKey, 'r');
+      try {
+        const buf = Buffer.allocUnsafe(length);
+        const { bytesRead } = await fh.read(buf, 0, length, offset);
+        return buf.subarray(0, bytesRead);
+      } finally {
+        await fh.close();
+      }
+    },
+    async readBytes(target, signal) {
+      signal?.throwIfAborted();
+      return readFile(target.targetKey, { signal });
+    },
+    async listDir(target, signal) {
+      signal?.throwIfAborted();
+      const dirents = await readdir(target.targetKey, { withFileTypes: true });
+      dirents.sort((a, b) => a.name.localeCompare(b.name));
+      return dirents.map(d => {
+        const full = join(target.targetKey, d.name);
+        return {
+          type: d.isDirectory() ? 'directory' : d.isFile() ? 'file' : 'other',
+          target: { displayPath: full, targetKey: full },
+        };
+      });
+    },
+    async writeText(target, text, { kind, version } = {}, signal) {
+      return withPathLock(target.targetKey, async () => {
+        signal?.throwIfAborted();
+        if (kind === 'createIfAbsent') {
+          await writeFile(target.targetKey, text, { encoding: 'utf8', flag: 'wx', signal });
+        } else if (kind === 'replaceIfVersion') {
+          const before = await this.stat(target, signal);
+          if (!before || before.version !== version) throw new Error('WORKSPACE_REVISION_CONFLICT');
+          await atomicWriteUtf8(target.targetKey, text, signal);
+        } else {
+          await atomicWriteUtf8(target.targetKey, text, signal);
+        }
+        const after = await this.stat(target, signal);
+        return { version: after.version };
+      });
+    },
+    async editText(target, { oldString, newString }, { version }, signal) {
+      return withPathLock(target.targetKey, async () => {
+        signal?.throwIfAborted();
+        const before = await this.stat(target, signal);
+        if (!before || before.version !== version) throw new Error('WORKSPACE_REVISION_CONFLICT');
+        const bytes = await readFile(target.targetKey, { signal });
+        if (bytes.includes(0)) throw new Error('WORKSPACE_BINARY_FILE');
+        const original = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+        const content = applyBatchEdits(original, [{ oldString, newString }]);
+        await atomicWriteUtf8(target.targetKey, content, signal);
+        const after = await this.stat(target, signal);
+        return { version: after.version };
+      });
+    },
+  };
+}
+
+const nativeSandbox = {
+  confine(argv) {
+    return { argv, enforcement: 'none' };
+  },
+};
+
+/** Create an owned zero-dependency Node.js workspace runtime. Call dispose() when its World stops. */
 export async function openDshWorkspace({
   root, sessionId = 'main', authorize = () => true, mode = 'danger-full-access',
   enableProcess = true, processEnv, enableDownload = false, downloadOptions,
@@ -135,8 +273,7 @@ export async function openDshWorkspace({
   if (enableDownload) downloadLimits(downloadOptions);
   const workspace = await realpath(root);
   if (!(await stat(workspace)).isDirectory()) throw new Error('WORKSPACE_NOT_DIRECTORY');
-  const ctx = new Context();
-  const fibers = [];
+  const ctx = { fs: createNativeFs(), sandbox: nativeSandbox };
   const active = new Map();
   const searchPages = new Map();
   const jobs = enableProcess && jobsDir ? new CommandJobs(jobsDir, onJobComplete, onJobError, maxWaitMs) : null;
@@ -150,28 +287,8 @@ export async function openDshWorkspace({
       for (const controller of active.values()) controller.abort();
       await jobsClosing;
       await Promise.allSettled([...active.keys()]);
-      const errors = [];
-      for (const fiber of fibers.reverse()) {
-        try { await fiber.dispose(); } catch (error) { errors.push(error); }
-      }
-      if (errors.length) throw new AggregateError(errors, 'Failed to dispose one or more DSH workspace plugins');
     })();
     return disposing;
-  }
-  try {
-    for (const [plugin, config] of [
-      [SessionProjectionRegistry, {}],
-      [SandboxPolicyService, { mode, workspaceRoot: workspace }],
-      [SandboxedFileSystem, { cwd: workspace }],
-      ...(!unrestricted || enableDownload ? [[LocalSandboxProvider, {}]] : []),
-    ]) {
-      const fiber = ctx.plugin(plugin, config);
-      fibers.push(fiber);
-      await fiber;
-    }
-  } catch (error) {
-    await dispose();
-    throw error;
   }
   const policy = { mode, workspaceRoot: workspace, sessionId };
   async function targetFor(path, operation, context, confined = !unrestricted) {
@@ -415,7 +532,7 @@ export async function openDshWorkspace({
     jobs,
     dispose,
     capabilities: {
-      backend: 'dsh-fs-sandbox@0.1.5-rc.2',
+      backend: 'node-native-zero-dep@1.0.1',
       shell: enableProcess ? basename(shell) : null,
       workspaceWrite: true,
       filesystemContainment: unrestricted ? 'OS account permissions' : 'canonical-path-check; concurrent replacement requires additional protection',
