@@ -5,6 +5,39 @@ import { buildIsolatedCommand, classifyExitDiagnostic, findSystemdRun, systemdCo
 
 let systemdRun;
 
+// Work in bytes so counts stay accurate even for non-UTF-8 command output.
+function completeEnd(buf) {
+  const end = buf.length;
+  for (let i = end - 1; i >= Math.max(0, end - 3); i--) {
+    const b = buf[i];
+    if ((b & 0xc0) === 0x80) continue;
+    if (b < 0xc2 || b > 0xf4) break;
+    const width = b < 0xe0 ? 2 : b < 0xf0 ? 3 : 4;
+    if (end - i < width) return i;
+    break;
+  }
+  return end;
+}
+
+function suffix(buf) {
+  let start = 0;
+  while (start < buf.length && (buf[start] & 0xc0) === 0x80) start++;
+  return buf.subarray(start);
+}
+
+// Merge stdout and stderr only after each stream's code points complete.
+// Keep at most three owned bytes per stream and flush raw fragments on close.
+function collectStream(stream, emit) {
+  let pending;
+  stream.on('data', chunk => {
+    const buf = pending ? Buffer.concat([pending, chunk]) : chunk;
+    const end = completeEnd(buf);
+    pending = end < buf.length ? Buffer.from(buf.subarray(end)) : undefined;
+    if (end) emit(buf.subarray(0, end));
+  });
+  stream.once('close', () => { if (pending) emit(pending); });
+}
+
 export function createCapture(head = 4000, tail = 12000) {
   const first = [];
   let firstLen = 0;
@@ -22,23 +55,28 @@ export function createCapture(head = 4000, tail = 12000) {
         firstLen += part.length;
         rest = rest.subarray(part.length);
       }
-      if (rest.length) {
+      if (rest.length && tail > 0) {
         last = rest.length >= tail ? Buffer.from(rest.subarray(-tail)) : Buffer.concat([last.subarray(-(tail - rest.length)), rest]);
       }
     },
     get bytes() { return total; },
     tailText(n = 4000) {
       if (!total || n <= 0) return '';
-      if (last.length >= n) return last.subarray(-n).toString('utf8');
-      const h = Buffer.concat(first);
-      return (last.length ? Buffer.concat([h, last]) : h).subarray(-n).toString('utf8');
+      const gap = total > firstLen + last.length;
+      const recent = gap || last.length >= n ? last : Buffer.concat([...first, last]);
+      const window = recent.subarray(-n);
+      const text = total > window.length ? suffix(window) : window;
+      return text.toString('utf8', 0, completeEnd(text));
     },
     result() {
       const h = Buffer.concat(first);
-      const omitted = total - h.length - last.length;
-      return omitted > 0
-        ? { output: `${h.toString('utf8')}\n[… ${omitted} bytes omitted …]\n${last.toString('utf8')}`, truncated: true }
-        : { output: Buffer.concat([h, last]).toString('utf8'), truncated: false };
+      if (total === h.length + last.length) {
+        return { output: Buffer.concat([h, last]).toString('utf8'), truncated: false };
+      }
+      const prefix = h.subarray(0, completeEnd(h));
+      const rest = suffix(last);
+      const omitted = total - prefix.length - rest.length;
+      return { output: `${prefix.toString('utf8')}\n[… ${omitted} bytes omitted …]\n${rest.toString('utf8')}`, truncated: true };
     },
   };
 }
@@ -84,27 +122,32 @@ export async function spawnCommand(wrapped, { cwd, processEnv, envDenylist, time
   const unit = wrapped.unitName && `${wrapped.unitName}.scope`;
   const env = buildSpawnEnv(processEnv, envDenylist);
   const child = spawn(wrapped.argv[0], wrapped.argv.slice(1), {
-    cwd, stdio: unit ? ['ignore', 'pipe', 'pipe', 'pipe'] : ['ignore', 'pipe', 'pipe'],
+    cwd, stdio: unit ? ['pipe', 'pipe', 'pipe', 'pipe'] : ['ignore', 'pipe', 'pipe'],
     ...(env ? { env } : {}), detached: process.platform !== 'win32', windowsHide: true,
   });
 
   const capture = createCapture();
+  let reason = null;
   let scopeStarted = false;
-  let unconfirmed = [];
-  child.stdio[3]?.once('data', () => {
+  // The launcher cannot exec until we acknowledge readiness. Commit before
+  // writing the acknowledgement so even a lost reply cannot trigger a replay.
+  child.stdin?.on('error', () => {}); // Launcher may exit before the write.
+  child.stdio[3]?.once('close', () => {
+    if (!scopeStarted) child.stdin.destroy();
+  });
+  child.stdio[3]?.once('error', () => child.stdin.destroy());
+  child.stdio[3]?.once('data', chunk => {
+    if (reason || chunk.toString() !== '1') return child.stdin.destroy();
     scopeStarted = true;
-    for (const chunk of unconfirmed) onChunk?.(chunk);
-    unconfirmed = [];
+    child.stdin.end('1\n');
   });
   for (const stream of [child.stdout, child.stderr]) {
-    stream.on('data', chunk => {
+    collectStream(stream, chunk => {
       capture.push(chunk);
-      if (unit && !scopeStarted) unconfirmed.push(chunk);
-      else onChunk?.(chunk);
+      if (!unit || scopeStarted) onChunk?.(chunk);
     });
   }
 
-  let reason = null;
   let termination;
   const stop = why => {
     if (reason) return;
@@ -155,7 +198,7 @@ export async function executeCommand(argv, { cwd, processEnv, envDenylist, isola
       void systemdCommand('systemctl', ['--user', 'reset-failed', unit], processEnv);
     }
     if (result.scopeStarted || scopeResult) enforcement = scoped.enforcement;
-    if (!result.scopeStarted && !result.reason && !result.signal && result.code !== 137 && scopeResult !== 'oom-kill') {
+    if (!result.scopeStarted && !result.reason && !result.signal && result.code !== 0 && result.code !== 137 && scopeResult !== 'oom-kill') {
       const remaining = timeoutMs === undefined ? undefined : Math.ceil(timeoutMs - (performance.now() - startedAt));
       if (signal?.aborted) result.reason = 'aborted';
       else if (remaining !== undefined && remaining <= 0) result.reason = 'timeout';

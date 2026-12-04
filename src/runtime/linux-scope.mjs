@@ -5,7 +5,8 @@ const scopeLauncher = String.raw`
 printf '%s\n' "$1" > /proc/self/oom_score_adj || :
 shift
 printf '1' >&3 || exit 125
-exec "$@" 3>&-
+IFS= read -r cortico_scope_ack && [ "$cortico_scope_ack" = '1' ] || exit 125
+exec "$@" 3>&- </dev/null
 `;
 
 export function buildIsolatedCommand(argv, {

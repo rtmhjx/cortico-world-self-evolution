@@ -143,7 +143,7 @@ export function applyEdits(original, edits) {
       }
     }
     if (start < 0) {
-      throw new Error(`WORKSPACE_EDIT_NOT_FOUND: edits[${index}].oldString does not occur in this version. Copy it exactly from workspace_read (indentation, tabs, punctuation).`);
+      throw new Error(`WORKSPACE_EDIT_NOT_FOUND: edits[${index}].oldString does not occur in this version (${Buffer.byteLength(original)} UTF-8 bytes). Copy it exactly from workspace_read (indentation, tabs, punctuation).`);
     }
     if (original.indexOf(needle, start + 1) >= 0) {
       let count = 0;

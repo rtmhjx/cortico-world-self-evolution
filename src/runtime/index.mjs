@@ -12,7 +12,7 @@ import { resolveWorkspaceShell, scriptArguments } from './shell.mjs';
 export { resolveWorkspaceShell };
 
 const MAX_TIMEOUT_MS = 2 ** 31 - 1;
-const READ_CONFLICT = 'WORKSPACE_REVISION_CONFLICT: Read this file again at offset 0 without version to get its current version.';
+const READ_CONFLICT = 'WORKSPACE_REVISION_CONFLICT: Read the affected range (offset 0 if unsure) without version. Review current text before retrying with its version.';
 
 export async function openWorkspace({
   root, jobsDir, maxWaitMs = 600000, unrestricted, mode,
@@ -169,10 +169,10 @@ export async function openWorkspace({
       return jobs ? jobs.run({ command: execCommand, preview }, waitMs, context?.signal, execute) : execute(context?.signal);
     },
 
-    async workspace_job({ action, id } = {}, context) {
+    async workspace_job(request = {}, context) {
       ensureActive('execute', context);
       if (!jobs) throw new Error('WORKSPACE_JOBS_UNAVAILABLE');
-      return JSON.stringify(jobs.operate({ action, id }));
+      return JSON.stringify(jobs.operate(request));
     },
   };
 

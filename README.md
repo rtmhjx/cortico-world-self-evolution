@@ -1,5 +1,10 @@
 # 自我进化 · Self Evolution (`cortico-world-self-evolution`)
 
+本地候选版 2.0.3-rc.2 基于服务器 2.0.2 的 4d85f49。五个工具沿用原名。分页可选 limit，续页同时传 nextOffset 和 version 保持版本一致。作业读取可选 sinceOutputBytes，返回 newOutputBytes。运行中计数未变时 outputTail 为空。有变化时它仍是有界快照。终态仍返回原 result，旧记录缺少计数时不推算增量。
+
+Linux scope 启动器在执行前等待父进程确认。确认前启动失败时仍可能回退到普通进程，确认后不自动重试。确认通道断开可能返回 125。通知受原有保留期限与容量限制。项目经验和可选对照见 skills/workspace/SKILL.md。
+
+
 > **收起多余的零碎扩展，把注意力还给模型。**
 >
 > **一句话定位**：让普通桌宠长出手脚、走向 **Super Agent** 的零第三方依赖底座 World —— 面向 **Cortico / Coopanion**（兼容 World API 6 宿主，支持 Linux 与 Windows），仅使用 Node.js 24+ 内置模块，提供宿主文件/目录读写、版本校验原子写改、SQLite 锁持久化异步后台作业与完工自动唤醒，并内置专为中小参数模型打磨的按需实战 `SKILL.md`。
@@ -10,7 +15,7 @@
 
 ## 核心特性对比
 
-| 维度 | 常见轻量文件 / Shell 插件 | `cortico-world-self-evolution` v2.0.0 |
+| 维度 | 常见轻量文件 / Shell 插件 | `cortico-world-self-evolution` v2.0.3-rc.2 |
 | --- | --- | --- |
 | **依赖体积** | 依赖大量打包器或原生插件，跨平台安装易卡在编译环节 | **零第三方依赖**（仅 `node:*` 内置模块），免编译即装即用 |
 | **工具面密度** | 工具繁多、含顶层 `oneOf` 等复杂组合 Schema，拒收率高 | 精简为 **5 个正交工具**（`read / write / edit / run / job`），跨模型严格兼容 |
@@ -92,10 +97,16 @@ pnpm add cortico-world-self-evolution
 | `unconfinedExecute` | `boolean`（默认 `false`） | 当 `mode: "workspace-write"` 且最终启用了 `"execute"` 权限时，必须显式设为 `true` |
 | `protectedPaths` | `string[]`（默认 `[]`） | 禁止文件工具写入/编辑的宿主机绝对路径列表（兼容旧环境变量 `TINA_PROTECTED_WRITE_PATHS` / `TINA_ALLOW_PROTECTED_WRITES`，环境变量已标记 deprecated） |
 | `loginShell` | `boolean`（默认 `true`） | POSIX 下 `script` 模式是否使用 `-lc` 登录 Shell（设为 `false` 改用 `-c`） |
-| `isolateScope` | `boolean`（可选） | Linux 下启用 `systemd-run --user --scope` 内存隔离（兼容 `TINA_WORKSPACE_ISOLATE_SCOPE=1`） |
+| `isolateScope` | `boolean`（可选，不在 `defaults()` 中） | Linux 下启用 `systemd-run --user --scope` 内存隔离（兼容 `TINA_WORKSPACE_ISOLATE_SCOPE=1`） |
 | `envDenylist` | `string[]`（默认 `[]`） | 启动子进程前从环境变量中剔除的变量名列表 |
 
 > **旧配置兼容说明**：v1 的 `search`、`download` 与 `permissions` 中的 `"network"` 在 v2 中仍可通过 `preflight` 校验并在启动时打印 `workspace.config` 废弃警告后忽略。若部署场景确需「禁止 `execute` 但允许受控白名单 HTTP 下载」，建议拆分为独立的专用下载 World 插件实现。
+
+### Windows 运行与测试说明
+
+- **宿主 Shell 与命令模式**：Windows 下 `workspace_run` 的 `script` 模式优先选用 `PATH` 中的 `pwsh.exe`，未找到时回退系统 `powershell.exe`（Windows PowerShell 5.1）。执行前自动注入 UTF-8 输出编码与 `$ProgressPreference = 'SilentlyContinue'`，避免首次加载模块等进度记录以 CLIXML 污染输出；PowerShell 5.1 不支持 `&&`，多步串联请使用 `; if ($?) { ... }`。
+- **`.cmd` / `.bat` 与包管理器**：在 Windows 上 `npm`、`npx`、`yarn`、`pnpm` 及 `*.cmd` / `*.bat` 不能通过 `command` + `args` 直接拉起（`spawn` 会报 `EINVAL` 并提示 `WORKSPACE_COMMAND_NOT_FOUND`），请改用 `script` 模式调用。
+- **自测套件**：在包根目录执行 `node --test`（Linux 下如需禁用 systemd scope 探测可传 `TINA_WORKSPACE_ISOLATE_SCOPE=0 node --test`）。依赖 POSIX 权限位或软链接语义的用例（`T-files-1`、`T-files-10`）在 Windows 上自动跳过，`T-proc-4`（20000 字符 PowerShell 临时脚本执行与清理）仅在 Windows 上运行。
 
 ---
 

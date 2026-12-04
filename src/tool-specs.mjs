@@ -16,8 +16,8 @@ export function getWorkspaceSpecs({
   if (perms.has('read')) specs.push({
     name: 'workspace_read', tags: ['read'],
     description: `Read a UTF-8 file in 64 KiB pages, or list a directory, ${scope}. Relative paths start at the workspace root. ` +
-      `For the next page pass offset=nextOffset.` + (skillPath ? ` Before your first edit or command, read ${skillPath}.` : ''),
-    parameters: obj({ path: str, offset: { type: 'integer', minimum: 0 },
+      `offset, limit and nextOffset count UTF-8 bytes. Seek at a character boundary without version, or reuse version for consistent pages.` + (skillPath ? ` For examples and troubleshooting, see ${skillPath}.` : ''),
+    parameters: obj({ path: str, limit: { type: 'integer', minimum: 4, maximum: 262144 }, offset: { type: 'integer', minimum: 0 },
       version: { type: 'string', description: 'Optional. Fail if the file no longer has this version.' } }, ['path']),
   });
   if (perms.has('write')) specs.push({
@@ -34,15 +34,17 @@ export function getWorkspaceSpecs({
   });
   if (perms.has('execute')) specs.push({
     name: 'workspace_run', tags: ['act'], interruptible: true,
-    description: `Run a command with the OS account's full rights (NOT sandboxed; default cwd is the workspace root). ` +
-      `Use script (${shell}) for pipes, or command + args to avoid quoting. Waits up to waitMs (default ${defaultWaitMs}); ` +
-      `if still running it returns a job id and wakes this session when done. End the turn instead of polling.`,
+    description: `Run with full OS account rights and no sandbox. cwd defaults to the workspace root. ` +
+      `Use script (${shell}) for pipes or command + args to avoid quoting. timeoutMs limits runtime. ` +
+      `After waitMs (default ${defaultWaitMs}, 0 for background), a running command returns a job id. ` +
+      `See notifyOnCompletion on the job receipt. Independent work can continue.`,
     parameters: obj({ script: str, command: str, args: { type: 'array', items: str }, cwd: str,
       waitMs: { type: 'integer', minimum: 0, maximum: maxWaitMs }, timeoutMs: { type: 'integer', minimum: 100 } }),
   }, {
     name: 'workspace_job', tags: ['act'],
     description: 'List, read or cancel background jobs started by workspace_run. Reading a running job shows its latest output.',
-    parameters: obj({ action: { type: 'string', enum: ['list', 'read', 'cancel'] }, id: str }, ['action']),
+    parameters: obj({ action: { type: 'string', enum: ['list', 'read', 'cancel'] }, id: str,
+      sinceOutputBytes: { type: 'integer', minimum: 0, description: 'On read, pass prior outputBytes for newOutputBytes. Running tail is empty if unchanged.' } }, ['action']),
   });
   return specs;
 }

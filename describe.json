@@ -2,12 +2,17 @@
   "tools": [
     {
       "name": "workspace_read",
-      "description": "Read a UTF-8 file in 64 KiB pages, or list a directory, anywhere the OS account can access. Relative paths start at the workspace root. For the next page pass offset=nextOffset.",
+      "description": "Read a UTF-8 file in 64 KiB pages, or list a directory, anywhere the OS account can access. Relative paths start at the workspace root. offset, limit and nextOffset count UTF-8 bytes. Seek at a character boundary without version, or reuse version for consistent pages.",
       "parameters": {
         "type": "object",
         "properties": {
           "path": {
             "type": "string"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 4,
+            "maximum": 262144
           },
           "offset": {
             "type": "integer",
@@ -112,7 +117,7 @@
     },
     {
       "name": "workspace_run",
-      "description": "Run a command with the OS account's full rights (NOT sandboxed; default cwd is the workspace root). Use script (the host shell) for pipes, or command + args to avoid quoting. Waits up to waitMs (default 60000); if still running it returns a job id and wakes this session when done. End the turn instead of polling.",
+      "description": "Run with full OS account rights and no sandbox. cwd defaults to the workspace root. Use script (the host shell) for pipes or command + args to avoid quoting. timeoutMs limits runtime. After waitMs (default 60000, 0 for background), a running command returns a job id. See notifyOnCompletion on the job receipt. Independent work can continue.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -147,8 +152,8 @@
         "act"
       ],
       "summary": {
-        "zh": "以宿主账户权限执行本机命令或脚本，超时或 waitMs=0 自动转后台作业并完工唤醒。",
-        "en": "Run a host command or script; backgrounds on waitMs/timeout and wakes on completion."
+        "zh": "以宿主账户权限执行本机命令或脚本，达到 waitMs 仍在运行就转后台，结束时唤醒会话。",
+        "en": "Run a host command or script. Jobs still running after waitMs continue in the background and wake the session on completion."
       }
     },
     {
@@ -167,6 +172,11 @@
           },
           "id": {
             "type": "string"
+          },
+          "sinceOutputBytes": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "On read, pass prior outputBytes for newOutputBytes. Running tail is empty if unchanged."
           }
         },
         "required": [
@@ -198,7 +208,7 @@
       "key": "worlds.workspace.envPrompt",
       "title": "自我进化 · 环境提示词",
       "role": "envPrompt",
-      "content": "你已挂载本机「自我进化」（Self Evolution，World ID：`workspace`）工作区底座（模式：`{{workspace.mode}}`，访问范围：{{workspace.scope}}，默认工作目录：`{{workspace.root}}`，宿主 Shell：`{{workspace.shell}}`）。\n当用户提及「自我进化」「Self Evolution」，或需要读写本机真实文件、运行终端命令与后台任务时，使用以下已启用的 `workspace_*` 工具（注意与操作 Persona 记忆文件的工具区分）：\n\n{{workspace.tools}}\n\n{{workspace.skillNote}}\n"
+      "content": "「自我进化」（Self Evolution，`workspace`）操作本机文件和命令。Persona 记忆有独立工具。\n当前模式 `{{workspace.mode}}`，访问范围 {{workspace.scope}}，默认目录 `{{workspace.root}}`，Shell `{{workspace.shell}}`。JSON 中的 Windows 路径用 `\\\\` 或 `/`。\n\n{{workspace.tools}}\n\n{{workspace.skillNote}}\n"
     }
   ]
 }

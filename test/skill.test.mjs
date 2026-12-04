@@ -30,11 +30,12 @@ test('T-skill: SKILL.md has valid frontmatter, covers all 5 v2 tools, excludes r
   for (const toolName of ['workspace_read', 'workspace_write', 'workspace_edit', 'workspace_run', 'workspace_job']) {
     assert.ok(body.includes(toolName), `SKILL.md body must mention ${toolName}`);
   }
+  assert.match(body, /sinceOutputBytes/);
+  assert.match(body, /newOutputBytes/);
   const removedIdentifiers = [
     ['workspace', 'create'].join('_'),
     ['workspace', 'search'].join('_'),
     ['workspace', 'download'].join('_'),
-    ['since', 'OutputBytes'].join(''),
   ];
   for (const removed of removedIdentifiers) {
     assert.ok(!body.includes(removed), `SKILL.md body must not mention removed identifier ${removed}`);

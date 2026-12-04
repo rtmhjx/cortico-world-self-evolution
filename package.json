@@ -1,6 +1,6 @@
 {
   "name": "cortico-world-self-evolution",
-  "version": "2.0.2",
+  "version": "2.0.3-rc.2",
   "type": "module",
   "description": "Super Agent self-evolution base World for Cortico / Coopanion (Linux & Windows): unrestricted host-account file editing & shell execution, versioned atomic batch edits, durable async background jobs with wake-on-completion, declarative WebUI settings, running any CLI (including other agents) as background jobs, and a built-in SKILL.md tuned for small/medium models.",
   "author": "rtmhjx (https://github.com/rtmhjx)",

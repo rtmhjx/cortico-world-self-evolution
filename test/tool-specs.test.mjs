@@ -57,7 +57,7 @@ test('T-spec-4: unrestricted:false still states workspace_run is NOT sandboxed',
   const specs = getWorkspaceSpecs({ unrestricted: false });
   const run = specs.find(spec => spec.name === 'workspace_run');
   assert.ok(run);
-  assert.match(run.description, /NOT sandboxed/);
+  assert.match(run.description, /NOT sandboxed|no sandbox/i);
   const read = specs.find(spec => spec.name === 'workspace_read');
   assert.match(read.description, /inside the workspace root/);
 });

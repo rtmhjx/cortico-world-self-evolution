@@ -22,8 +22,8 @@ const TOOL_SUMMARIES = {
     en: 'Atomically replace exact text in a file checked against its read version.',
   },
   workspace_run: {
-    zh: '以宿主账户权限执行本机命令或脚本，超时或 waitMs=0 自动转后台作业并完工唤醒。',
-    en: 'Run a host command or script; backgrounds on waitMs/timeout and wakes on completion.',
+    zh: '以宿主账户权限执行本机命令或脚本，达到 waitMs 仍在运行就转后台，结束时唤醒会话。',
+    en: 'Run a host command or script. Jobs still running after waitMs continue in the background and wake the session on completion.',
   },
   workspace_job: {
     zh: '列出、读取实时输出尾部或取消后台命令作业。',
@@ -32,12 +32,19 @@ const TOOL_SUMMARIES = {
 };
 
 const ENV_TOOL_LINES = {
-  workspace_read: '- `workspace_read`：读取本机文件或目录；修改已有文件前必须先读以获取 `version`。',
-  workspace_write: '- `workspace_write`：新建本机文件，或持已读 `version` 整份原子替换（勿用 Shell 重定向写代码）。',
-  workspace_edit: '- `workspace_edit`：持已读 `version` 做单处或多处原子精确替换（勿用 `sed`）。',
-  workspace_run: '- `workspace_run`：以宿主账户权限运行本机命令或外部 CLI；耗时任务传 `waitMs: 0` 后立即结束本轮等待 `workspace.job` 事件唤醒，严禁轮询。',
-  workspace_job: '- `workspace_job`：在收到 `workspace.job` 事件或需核查进度时查看、读取输出或取消后台作业。',
+  workspace_read: '- `workspace_read` 读取本机文件或目录。修改前先读以获取 `version`。',
+  workspace_write: '- `workspace_write` 新建本机文件，或持已读 `version` 整份原子替换。',
+  workspace_edit: '- `workspace_edit` 持已读 `version` 做单处或多处原子精确替换。',
+  workspace_job: '- `workspace_job` 在收到 `workspace.job` 事件或需核查进度时查看、读取输出或取消后台作业。',
 };
+
+function envToolLine(name, shellName) {
+  if (name !== 'workspace_run') return ENV_TOOL_LINES[name];
+  const scriptHint = /^pwsh(?:\.exe)?$|^powershell\.exe$/i.test(shellName)
+    ? `\`script\` 直接运行 \`${shellName}\`（串联用 \`; if ($?) { ... }\`，PowerShell 5 不支持 \`&&\`）。`
+    : `\`script\` 直接运行 \`${shellName}\`。`;
+  return `- \`workspace_run\` 以宿主账户权限运行命令，无 OS 沙箱。${scriptHint}传参优先用 \`command\` + \`args\`。耗时任务传 \`waitMs: 0\`，继续推进独立工作。回执启用通知时由 \`workspace.job\` 唤醒，无需反复轮询。`;
+}
 
 function declaredTools(cfg) {
   return getWorkspaceSpecs({
@@ -100,11 +107,11 @@ function create(ctx) {
       const scope = cfg.unrestricted
         ? '宿主 OS 账户可访问的任意本机路径'
         : cfg.permissions.has('execute')
-          ? '文件读写仅限工作区根目录内（注意：workspace_run 子进程无 OS 沙箱）'
+          ? '文件读写仅限工作区根目录内（workspace_run 子进程无 OS 沙箱）'
           : '仅限工作区根目录内';
-      const tools = specs.map(spec => ENV_TOOL_LINES[spec.name]).filter(Boolean).join('\n');
+      const tools = specs.map(spec => envToolLine(spec.name, shellName)).filter(Boolean).join('\n');
       const skillNote = canReadSkill(cfg)
-        ? `首次修改本机文件或执行复杂命令前，建议先用 \`workspace_read\` 读取内置实战手册 \`${skillPath}\`。`
+        ? `需要调用示例、排错或复用经验时，可用 \`workspace_read\` 查阅 \`${skillPath}\`。`
         : '';
       return {
         'workspace.mode': cfg.mode,

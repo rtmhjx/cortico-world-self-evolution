@@ -93,18 +93,23 @@ export class CommandJobs {
     };
   }
 
-  readReceipt(entry) {
+  readReceipt(entry, sinceOutputBytes) {
     const receipt = this.view(entry, true);
+    const capture = this.running.get(entry.id)?.capture;
+    const bytes = entry.state === 'running' ? capture?.bytes : entry.outputBytes;
+    if (bytes !== undefined) {
+      receipt.outputBytes = bytes;
+      if (sinceOutputBytes !== undefined) {
+        if (sinceOutputBytes > bytes) throw new RangeError('sinceOutputBytes exceeds outputBytes for this job.');
+        receipt.newOutputBytes = bytes - sinceOutputBytes;
+      }
+    }
     if (entry.state === 'running') {
-      const active = this.running.get(entry.id);
-      receipt.outputBytes = active ? active.capture.bytes : 0;
-      receipt.outputTail = active ? active.capture.tailText(4000) : '';
+      receipt.outputTail = receipt.newOutputBytes === 0 ? '' : capture?.tailText(4000) ?? '';
       receipt.notifyOnCompletion = typeof this.notify === 'function';
       receipt.hint = receipt.notifyOnCompletion
-        ? 'End this turn to await the workspace.job completion event.'
+        ? 'Completion arrives via workspace.job. Independent work can continue.'
         : 'Completion notifications are disabled. Read this job later for its result.';
-    } else if (entry.outputBytes !== undefined) {
-      receipt.outputBytes = entry.outputBytes;
     }
     return receipt;
   }
@@ -126,12 +131,14 @@ export class CommandJobs {
     let failed = false;
     for (const entry of [...this.entries.values()]) {
       if (this.closing) break;
-      if (entry.noticeAttempts === undefined) continue;
+      if (entry.noticeAttempts === undefined || !this.entries.has(entry.id)) continue;
       try {
         const attempts = entry.noticeAttempts + 1;
         this.save({ ...entry, noticeAttempts: attempts });
         entry.noticeAttempts = attempts;
         const accepted = await this.notify(this.view(entry), { retry: attempts > 1 });
+        // Retention may evict a record while the host acknowledges it.
+        if (!this.entries.has(entry.id)) continue;
         if (accepted === false) throw new Error('WORKSPACE_JOB_NOTICE_NOT_ACCEPTED');
         this.save({ ...entry, noticeAttempts: undefined });
         delete entry.noticeAttempts;
@@ -144,13 +151,16 @@ export class CommandJobs {
     this.prune();
   }
 
-  operate({ action, id } = {}) {
+  operate({ action, id, sinceOutputBytes } = {}) {
+    if (sinceOutputBytes !== undefined && (action !== 'read' || !Number.isSafeInteger(sinceOutputBytes) || sinceOutputBytes < 0)) {
+      throw new TypeError('sinceOutputBytes must be a non-negative integer on a job read.');
+    }
     if (action === 'list') {
       return { jobs: [...this.entries.values()].sort((a, b) => b.startedAt - a.startedAt).map(e => this.view(e)) };
     }
     const entry = this.entries.get(id);
     if (!entry) throw new Error('WORKSPACE_JOB_NOT_FOUND');
-    if (action === 'read') return this.readReceipt(entry);
+    if (action === 'read') return this.readReceipt(entry, sinceOutputBytes);
     if (action !== 'cancel') throw new Error('WORKSPACE_JOB_INVALID_ACTION');
     const active = this.running.get(id);
     active?.controller.abort();
