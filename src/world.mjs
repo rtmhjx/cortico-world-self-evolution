@@ -5,6 +5,7 @@ import { getWorkspaceSpecs } from './tool-specs.mjs';
 
 const ID = 'workspace';
 const skillPath = fileURLToPath(new URL('../skills/workspace/SKILL.md', import.meta.url));
+const envPromptPath = fileURLToPath(new URL('../ENV_PROMPT.md', import.meta.url));
 const PERMS = ['read', 'write', 'execute'];
 const LEGACY_PERMS = ['network'];
 
@@ -100,9 +101,37 @@ function create(ctx) {
     if (previous) await previous.runtime.dispose();
   }
 
+  const shellName = basename(resolveWorkspaceShell());
+
   return {
     id: ID,
-    envPromptVars() { return null; },
+    envPromptVars() {
+      return {
+        'workspace.mode': cfg.mode,
+        'workspace.root': cfg.root,
+        'workspace.shell': shellName,
+        'workspace.skillPath': skillPath,
+      };
+    },
+    webUi(language = 'zh') {
+      const zh = language === 'zh' || language === 'zh-Hant';
+      return {
+        label: zh ? '自我进化' : 'Self Evolution',
+        badges: [
+          { label: zh ? '模式' : 'Mode', value: cfg.mode, tone: cfg.unrestricted ? 'on' : 'plain' },
+          { label: zh ? '工具' : 'Tools', value: String(specs.length), tone: 'plain' },
+        ],
+        promptDocs: [{
+          key: 'worlds.workspace.envPrompt',
+          title: zh ? '自我进化环境提示词' : 'Self Evolution Environment Prompt',
+          description: zh
+            ? '注入系统提示词，向模型说明「自我进化」底座的 5 个工作区工具与内置 SKILL.md 路径。'
+            : 'Injected into the system prompt to describe the 5 workspace tools and built-in SKILL.md path.',
+          path: envPromptPath,
+          role: 'envPrompt',
+        }],
+      };
+    },
     tools() {
       const snapshot = active;
       return specs.map(spec => ({

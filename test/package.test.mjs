@@ -36,7 +36,8 @@ function extractImportSpecifiers(source) {
 
 test('T-pkg: package.json has zero third-party dependencies and src only imports node:/relative modules', async () => {
   const pkg = JSON.parse(await readFile(join(repoRoot, 'package.json'), 'utf8'));
-  assert.equal(pkg.version, '2.0.0');
+  assert.match(pkg.version, /^2\.0\.\d+$/);
+  assert.ok(pkg.files.includes('ENV_PROMPT.md'));
   assert.equal(pkg.dependencies, undefined);
   assert.equal(pkg.devDependencies, undefined);
   assert.equal(pkg.optionalDependencies, undefined);
