@@ -1,19 +1,13 @@
-import { AGENTS, DEFAULT_WAIT_LIMIT, defaultWait, MAX_TIMEOUT_MS, PERMS, subagentEnabled } from './config.mjs';
+import { AGENTS, DEFAULT_WAIT_LIMIT, defaultWait, MAX_TIMEOUT_MS, PERMS, permits, subagentEnabled } from './config.mjs';
 
 const str = { type: 'string' };
 const obj = (properties, required = []) =>
   ({ type: 'object', properties, ...(required.length ? { required } : {}), additionalProperties: false });
 
-export function getWorkspaceSpecs({
-  unrestricted = true,
-  shell = 'the host shell',
-  maxWaitMs = DEFAULT_WAIT_LIMIT,
-  defaultWaitMs = defaultWait(maxWaitMs),
-  permissions = PERMS,
-  allowSubagent = false,
-  skillPath,
-} = {}) {
-  const perms = permissions instanceof Set ? permissions : new Set(permissions);
+export function getWorkspaceSpecs(cfg = {}) {
+  const { unrestricted = true, shell = 'the host shell', maxWaitMs = DEFAULT_WAIT_LIMIT,
+    defaultWaitMs = defaultWait(maxWaitMs), skillPath } = cfg;
+  const perms = new Set(PERMS.filter(p => permits(cfg, p)));
   const scope = unrestricted ? 'anywhere the OS account can access' : 'inside the workspace root';
   const specs = [];
   if (perms.has('read')) specs.push({
@@ -47,7 +41,7 @@ export function getWorkspaceSpecs({
     description: 'List, read or cancel background jobs started by workspace_run. Reading a running job shows its latest output.',
     parameters: obj({ action: { type: 'string', enum: ['list', 'read', 'cancel'] }, id: str }, ['action']),
   });
-  if (subagentEnabled({ allowSubagent, permissions: perms })) specs.push({
+  if (subagentEnabled(cfg)) specs.push({
     name: 'workspace_subagent', tags: ['act'],
     description: 'Detect coding CLIs or spawn a background task (agent, prompt). End the turn and await workspace.subagent. ' +
       'Use id to read its handoff, cancel or clean up a finished worktree. Isolation defaults on in Git.',

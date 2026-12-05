@@ -32,7 +32,7 @@ export class CommandJobs {
   }
 
   view(entry, includeResult = false) {
-    const { result, noticeAttempts, outputBytes, ...meta } = entry;
+    const { result, noticeAttempts, outputBytes, outputTail, ...meta } = entry;
     return {
       ...meta,
       elapsedMs: (entry.endedAt ?? Date.now()) - entry.startedAt,
@@ -52,6 +52,7 @@ export class CommandJobs {
         : 'Completion notifications are disabled. Read this job later for its result.';
     } else if (entry.outputBytes !== undefined) {
       receipt.outputBytes = entry.outputBytes;
+      if (entry.outputTail !== undefined) receipt.outputTail = entry.outputTail;
     }
     return receipt;
   }
@@ -129,6 +130,7 @@ export class CommandJobs {
     if (typeof result.diagnostic === 'string') entry.diagnostic = result.diagnostic;
     entry.endedAt = Date.now();
     entry.outputBytes = capture.bytes;
+    if (entry.subagent) entry.outputTail = capture.tailText();
     if (this.notify || this.closing) entry.noticeAttempts = 0;
     this.store.save(entry);
     this.store.prune();

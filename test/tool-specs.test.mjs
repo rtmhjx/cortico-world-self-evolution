@@ -35,6 +35,8 @@ test('T-spec-2: parameters contain no combinators and every object node sets add
 test('T-spec-3: permissions filtering works and total description length < 1800', () => {
   const readOnly = getWorkspaceSpecs({ permissions: new Set(['read']) });
   assert.deepEqual(readOnly.map(spec => spec.name), ['workspace_read']);
+  const noExecute = getWorkspaceSpecs({ allowSubagent: true, allowExecute: false });
+  assert.deepEqual(noExecute.map(spec => spec.name), ['workspace_read', 'workspace_write', 'workspace_edit']);
 
   const all = getWorkspaceSpecs({ skillPath: '/path/to/skills/workspace/SKILL.md' });
   const totalDescLength = all.reduce((sum, spec) => sum + spec.description.length, 0);

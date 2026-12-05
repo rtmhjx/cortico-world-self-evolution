@@ -2,17 +2,17 @@
 
 > **收起多余的零碎扩展，把注意力还给模型。**
 >
-> **一句话定位**：让普通桌宠长出手脚、走向 **Super Agent** 的零第三方依赖底座 World —— 面向 **Cortico / Coopanion**（兼容 World API 6 宿主，支持 Linux 与 Windows），仅使用 Node.js 24+ 内置模块，提供宿主文件/目录读写、版本校验原子写改、SQLite 锁持久化异步后台作业与完工自动唤醒，并内置专为中小参数模型打磨的按需实战 `SKILL.md`。
+> **一句话定位**：让普通桌宠长出手脚、走向 **Super Agent** 的零第三方依赖底座 World —— 面向 **Cortico / Coopanion**（兼容 World API 6 宿主，支持 Linux 与 Windows），基于 Node.js 24+，提供宿主文件/目录读写、版本校验原子写改、SQLite 锁持久化异步后台作业与完工自动唤醒，并内置专为中小参数模型打磨的按需实战 `SKILL.md`。
 
-`cortico-world-self-evolution@2.0.0` 完成纯净零依赖重构与工具面收敛（7 → 5）：彻底移除全部第三方运行时与原生编译依赖，补齐输出头尾环形采集、原子替换权限保留、Windows 重命名重试与长 PowerShell 脚本落盘，并如实厘清权限与安全边界。
+`2.1.0` 默认提供五个工作区工具。开启 `workspace_subagent` 后可以异步派发编码任务，在独立 Git worktree 中验收修改，并在任务结束后回收进程和工作目录。
 
 ---
 
 ## 核心特性对比
 
-| 维度 | 常见轻量文件 / Shell 插件 | `cortico-world-self-evolution` v2.0.0 |
+| 维度 | 常见轻量文件 / Shell 插件 | `cortico-world-self-evolution` v2.1.0 |
 | --- | --- | --- |
-| **依赖体积** | 依赖大量打包器或原生插件，跨平台安装易卡在编译环节 | **零第三方依赖**（仅 `node:*` 内置模块），免编译即装即用 |
+| **依赖体积** | 依赖大量打包器或原生插件，跨平台安装易卡在编译环节 | **零第三方 npm 依赖**，安装包直接加载 |
 | **工具面密度** | 工具繁多、含顶层 `oneOf` 等复杂组合 Schema，拒收率高 | 默认 5 个工具（`read / write / edit / run / job`），开启编码子代理后共 6 个 |
 | **任务模型** | 同步阻塞超时或靠模型死循环空轮询烧光上下文 | `workspace_run` 超时或 `waitMs: 0` 自动转持久化后台作业，完工由 `workspace.job` 唤醒原会话 |
 | **外部 CLI 调度** | 主对话干重活时聊天卡死 | 可显式开启 `workspace_subagent` 调度编码 CLI，按任务隔离 Git worktree，完工后回读交接摘要 |
@@ -134,7 +134,11 @@ pnpm add cortico-world-self-evolution
 
 子代理白名单只约束此工具。启用 `workspace_run` 仍允许执行宿主命令。建议将 `jobsDir` 放在源码仓库外，避免共享目录出现作业文件。CLI 自身的目录信任和认证要求仍然有效。
 
-内置适配器通过标准输入发送完整任务。OpenCode 使用 [`run --standalone`](https://opencode.ai/docs/cli/commands/) 启动私有服务，需要支持该选项的 CLI 版本。Windows 支持原生程序和 PATH 上的 `.cmd` / `.bat` 包装器。自定义命令栏可填 `["node","/absolute/path/to/agent.mjs"]` 读取标准输入，也可在原生程序参数中放入单独一项 `"{prompt}"`。批处理模板仅支持标准输入与不含 Shell 元字符的固定参数。工具调用方无法更换命令或追加 CLI 参数。扩展协议时，在 `src/config.mjs` 登记适配器名称，并在 `src/runtime/subagent-adapters.mjs` 实现 `detect(env)` 与 `run(path, task)`，即可复用作业、取消与交接流程。
+内置适配器通过标准输入发送完整任务。派发 OpenCode 时检查本机 `run --help`，支持 `--standalone` 时启动私有服务，旧版 1.x 使用进程内的 `run`。Windows 支持原生程序和 PATH 上的 `.cmd` / `.bat` 包装器。自定义命令栏可填 `["node","/absolute/path/to/agent.mjs"]` 读取标准输入，也可在原生程序参数中放入单独一项 `"{prompt}"`。批处理模板仅支持标准输入与不含 Shell 元字符的固定参数。[OpenCode CLI](https://opencode.ai/docs/cli/)
+
+命令和参数模板由宿主配置。扩展协议时，在 `src/config.mjs` 登记适配器名称，并在 `src/runtime/subagent-adapters.mjs` 实现 `detect(env)` 与 `run(path, task)`，即可复用作业、取消与交接流程。
+
+Windows 首次派发时用系统 .NET Framework 自带的 `csc.exe` 在临时目录编译进程管理器，同一宿主进程复用它。每个任务单独使用 Windows Job Object，CLI 退出或任务被取消时一并回收后代进程。Linux 对任务进程组执行回收。
 
 ---
 

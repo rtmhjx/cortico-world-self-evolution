@@ -1,29 +1,40 @@
 export function createCapture(head = 4000, tail = 12000) {
   const first = Buffer.allocUnsafe(head);
-  let last = Buffer.alloc(0);
+  let firstLength = 0;
+  const last = Buffer.allocUnsafe(tail);
+  let lastLength = 0;
   let total = 0;
+  function tailBytes(n = 4000) {
+    if (n <= 0) return Buffer.alloc(0);
+    const end = last.subarray(0, lastLength);
+    const bytes = lastLength >= n ? end : Buffer.concat([first.subarray(0, firstLength), end]);
+    return bytes.subarray(-n);
+  }
   return {
-    push(chunk) {
+    push(chunk, skipped = 0) {
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
-      const copied = buf.copy(first, Math.min(total, head));
-      total += buf.length;
-      const rest = buf.subarray(copied);
-      if (tail && rest.length) {
-        last = rest.length >= tail ? Buffer.from(rest.subarray(-tail)) : Buffer.concat([last.subarray(rest.length - tail), rest]);
+      const copied = buf.copy(first, firstLength);
+      firstLength += copied;
+      total += skipped + buf.length;
+      const start = Math.max(copied, buf.length - tail);
+      const added = buf.length - start;
+      if (added) {
+        const keep = Math.min(lastLength, tail - added);
+        if (keep && keep < lastLength) last.copyWithin(0, lastLength - keep, lastLength);
+        buf.copy(last, keep, start);
+        lastLength = keep + added;
       }
     },
     get bytes() { return total; },
-    tailText(n = 4000) {
-      if (n <= 0) return '';
-      const bytes = last.length >= n ? last : Buffer.concat([first.subarray(0, total), last]);
-      return bytes.subarray(-n).toString('utf8');
-    },
+    tailBytes,
+    tailText(n) { return tailBytes(n).toString('utf8'); },
     result() {
-      const start = first.subarray(0, total);
-      const omitted = total - start.length - last.length;
+      const start = first.subarray(0, firstLength);
+      const end = last.subarray(0, lastLength);
+      const omitted = total - start.length - lastLength;
       return omitted > 0
-        ? { output: `${start.toString('utf8')}\n[… ${omitted} bytes omitted …]\n${last.toString('utf8')}`, truncated: true }
-        : { output: Buffer.concat([start, last]).toString('utf8'), truncated: false };
+        ? { output: `${start.toString('utf8')}\n[… ${omitted} bytes omitted …]\n${end.toString('utf8')}`, truncated: true }
+        : { output: Buffer.concat([start, end]).toString('utf8'), truncated: false };
     },
   };
 }

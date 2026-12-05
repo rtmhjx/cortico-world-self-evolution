@@ -7,6 +7,22 @@ import test from 'node:test';
 import { makeWorkspace, tempArea } from '../test-support/workspace.mjs';
 import { buildIsolatedCommand, classifyExitDiagnostic } from '../src/runtime/linux-scope.mjs';
 import { scriptArguments } from '../src/runtime/shell.mjs';
+import { spawnCommand } from '../src/runtime/process.mjs';
+import { createCapture } from '../src/runtime/output.mjs';
+
+test('capture keeps exact head and tail across partial fills, shifts and oversized chunks', () => {
+  const capture = createCapture(3, 5);
+  let full = '';
+  for (const chunk of ['12', '3456', '7', '89', 'abcdefghi', 'j', '', 'kl']) {
+    full += chunk;
+    capture.push(Buffer.from(chunk));
+    const omitted = full.length - 8;
+    assert.equal(capture.bytes, full.length);
+    assert.equal(capture.tailText(5), full.slice(-5));
+    assert.equal(capture.result().output, omitted > 0
+      ? full.slice(0, 3) + '\n[… ' + omitted + ' bytes omitted …]\n' + full.slice(-5) : full);
+  }
+});
 
 test('T-proc-1: head + tail ring capture retains START and END-MARKER with exact omitted byte count', async t => {
   const { run } = await makeWorkspace(t, { isolateScope: false });
@@ -119,6 +135,23 @@ test('Linux scope selection retains argv boundaries and distinguishes confirmed 
   assert.equal(classifyExitDiagnostic({ scopeResult: 'oom-kill' }).oomKilled, true);
   assert.equal(classifyExitDiagnostic({ signal: 'SIGKILL' }).suspectedOom, true);
   assert.equal(classifyExitDiagnostic({ code: 137 }).oomKilled, undefined);
+});
+
+test('scope startup replays only a bounded tail and accounts for every pre-confirmation byte', { skip: process.platform !== 'linux' }, async t => {
+  const { root } = tempArea(t);
+  const size = 8 * 1024 * 1024;
+  const script = 'process.stdout.write(Buffer.alloc(' + size + ', 120), () => setTimeout(() => {' +
+    'require("node:fs").writeSync(3, "1"); process.stdout.write("end") }, 100))';
+  const live = createCapture(0, 4000);
+  let forwarded = 0;
+  const result = await spawnCommand({ argv: [process.execPath, '-e', script], unitName: 'fixture' }, {
+    cwd: root, onChunk: (buf, skipped) => { forwarded += buf.length; live.push(buf, skipped); },
+  });
+  assert.equal(result.scopeStarted, true);
+  assert.equal(result.truncated, true);
+  assert.ok(forwarded < size / 2);
+  assert.equal(live.bytes, size + 3);
+  assert.equal(live.tailText(), 'x'.repeat(3997) + 'end');
 });
 
 test('cancelling a job closes the inherited output pipes of its descendants', async t => {

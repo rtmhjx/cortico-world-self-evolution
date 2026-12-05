@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { EventEmitter, once } from 'node:events';
 import { existsSync } from 'node:fs';
-import { mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { devNull } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -76,13 +76,25 @@ test('the two switches gate discovery, cached handlers, low-level dispatch, prom
   await instance.start(host);
   area.after(() => instance.stop());
   const cached = find().handler;
+  const cachedRun = instance.tools().find(s => s.name === 'workspace_run').handler;
+  const cachedJobs = instance.tools().find(s => s.name === 'workspace_job').handler;
   assert.equal(instance.envPromptVars()['workspace.subagent'], '已开启');
   assert.match(instance.envPromptVars()['workspace.tools'], /workspace_subagent/);
   for (const patch of [{ allowSubagent: false }, { allowExecute: false }, { permissions: ['write'] }]) {
     Object.assign(ctx.cfg, world.defaults(), { allowSubagent: true }, patch);
     off();
-    await assert.rejects(cached({ action: 'list' }), /WORKSPACE_SUBAGENT_DISABLED/);
+    for (const action of ['detect', 'spawn', 'list', 'read', 'cancel', 'cleanup']) {
+      await assert.rejects(cached({ action }), /WORKSPACE_SUBAGENT_DISABLED/);
+    }
+    if (patch.allowSubagent === false) continue;
+    assert.doesNotMatch(instance.envPromptVars()['workspace.tools'], /workspace_run|workspace_job/);
+    await assert.rejects(cachedRun({ command: process.execPath, args: ['--version'] }), /PERMISSION_DENIED/);
+    await assert.rejects(cachedJobs({ action: 'list' }), /PERMISSION_DENIED/);
   }
+  Object.assign(ctx.cfg, world.defaults(), { allowSubagent: true });
+  const detecting = cached({ action: 'detect' });
+  ctx.cfg.allowSubagent = false;
+  await assert.rejects(detecting, /WORKSPACE_SUBAGENT_DISABLED/);
   await instance.stop();
   Object.assign(ctx.cfg, world.defaults(), { allowSubagent: true });
   await instance.start(host);
@@ -136,7 +148,65 @@ test('detect and run all four PATH adapters with literal multi-line stdin (inclu
     assert.equal(done.state, 'completed', JSON.stringify(done));
     assert.deepEqual(JSON.parse(done.outputTail), { agent, args: flags[i], task: prompt, denied: null });
   }
+  const older = await harness(t, { processEnv: { ...env, PATH: bin, WORKSPACE_TEST_OPENCODE_VERSION: '1.19.6' } });
+  const v1 = await older.finish((await older.call(launch(prompt, { agent: 'opencode', isolateWorktree: false }))).jobId);
+  assert.deepEqual(JSON.parse(v1.outputTail).args, ['run']);
   await assert.rejects(call(launch('x')), /SUBAGENT_NOT_ALLOWED/);
+});
+
+test('batch shims accept fixed literal argv and keep the full task on stdin', { skip: process.platform !== 'win32' }, async t => {
+  const { root } = tempArea(t);
+  const shim = join(root, 'agent wrapper.bat');
+  await writeFile(shim, '@"' + process.execPath + '" "' + mock + '" custom %*\r\n');
+  const fixed = ['目录 with space\\', '', '(note)'];
+  const task = 'Résumé "笔记"\r\n第二行 %PATH% !literal! ^ & | < >';
+  const h = await harness(t, { subagentCustomCommand: JSON.stringify([shim, ...fixed]) });
+  const receipt = await h.finish((await h.call(launch(task))).jobId);
+  assert.deepEqual(JSON.parse(receipt.outputTail), { agent: 'custom', args: fixed, task, denied: null });
+  for (const literal of ['{prompt}', 'notes%1', 'two\nlines', 'a"b', 'A&B']) {
+    const off = await harness(t, { subagentAllowedAgents: ['custom'], subagentCustomCommand: JSON.stringify([shim, literal]) });
+    assert.deepEqual((await off.call({ action: 'detect' })).agents, []);
+    await assert.rejects(off.call(launch('note')), /SUBAGENT_UNAVAILABLE/);
+  }
+});
+
+test('revocation after admission stops the CLI before launch', async t => {
+  let enabled = true;
+  const { ws, root, call, finish } = await harness(t, { subagentGate: () => enabled });
+  const save = ws.jobs.store.save.bind(ws.jobs.store);
+  ws.jobs.store.save = entry => {
+    save(entry);
+    if (entry.state === 'running') enabled = false;
+  };
+  const id = (await call(launch('edit'))).jobId;
+  await assert.rejects(call({ action: 'read', id }), /SUBAGENT_DISABLED/);
+  enabled = true;
+  const done = await finish(id);
+  assert.equal(done.state, 'failed');
+  assert.match(done.error, /SUBAGENT_DISABLED/);
+  assert.deepEqual(await readdir(root), []);
+});
+
+test('completion retries render the tool hint after the host history lookup', async t => {
+  const { root, after } = tempArea(t);
+  const jobsDir = join(root, 'jobs');
+  await mkdir(jobsDir);
+  const id = 'aa130157-bbf4-4bc7-a484-e1b668aec173';
+  const ctx = { botDir: root, cfg: { jobsDir, allowSubagent: true } };
+  await writeFile(join(jobsDir, id + '.json'), JSON.stringify({ id, state: 'completed', startedAt: Date.now(),
+    endedAt: Date.now(), noticeAttempts: 1, subagent: { agent: 'custom' } }));
+  const instance = world.create(ctx);
+  after(() => instance.stop());
+  const events = notices();
+  const history = Promise.withResolvers();
+  await instance.start({ store: { range: () => { events.send('lookup', true); return history.promise; } },
+    pushEvent(e) { events.send(id, e); return { cursor: 1 }; } });
+  await events.wait('lookup');
+  ctx.cfg.permissions = ['read'];
+  history.resolve([]);
+  const event = await events.wait(id);
+  assert.equal(event.type, 'workspace.subagent');
+  assert.doesNotMatch(event.text, /workspace_subagent|handoff|detect|spawn/i);
 });
 
 test('atomic admission, cancellation, timeout, explicit empty whitelist and separate job namespaces', async t => {
@@ -321,4 +391,120 @@ test('handoff includes committed changes and shared mode reports the directory a
   assert.equal(shared.diffShortstat, '');
   await call({ action: 'cleanup', id: shared.jobId });
   assert.equal(await readFile(join(root, 'preexisting.txt'), 'utf8'), 'owned by the parent\n');
+});
+
+test('worktree ownership survives junctions, overlapping users and simultaneous cleanup', async t => {
+  let enabled = true;
+  const { root, jobsDir, call, finish } = await harness(t, { subagentGate: () => enabled });
+  git(root, 'init', '-q', '-b', 'main');
+  git(root, 'commit', '--allow-empty', '-qm', 'base');
+  const parent = join(jobsDir, 'worktrees');
+  const other = await mkdir(join(root, 'other'), { recursive: true });
+  const link = (target, path) => symlink(target, path, process.platform === 'win32' ? 'junction' : 'dir');
+  await link(other, parent);
+  const blocked = await finish((await call(launch('edit'))).jobId);
+  assert.match(blocked.error, /WORKTREE_OWNERSHIP/);
+  assert.deepEqual(await readdir(other), []);
+  await rm(parent);
+
+  const owned = await finish((await call(launch('unchanged'))).jobId);
+  const cleanup = () => call({ action: 'cleanup', id: owned.jobId });
+  await assert.rejects(call({ action: 'cleanup', id: '../other' }), /JOB_NOT_FOUND/);
+  const moved = join(jobsDir, 'saved');
+  await rename(owned.worktree, moved);
+  await link(other, owned.worktree);
+  await assert.rejects(cleanup(), /WORKTREE_OWNERSHIP/);
+  assert.deepEqual(await readdir(other), []);
+  await rm(owned.worktree);
+  await rename(moved, owned.worktree);
+
+  const sibling = await finish((await call(launch('unchanged'))).jobId);
+  const gitFile = join(owned.worktree, '.git');
+  const registration = join(jobsDir, 'original-gitfile');
+  await rename(gitFile, registration);
+  try {
+    await writeFile(gitFile, await readFile(join(sibling.worktree, '.git')), { flag: 'wx' });
+    await assert.rejects(cleanup(), /WORKTREE_OWNERSHIP/);
+  } finally {
+    await rm(gitFile, { force: true });
+    await rename(registration, gitFile);
+  }
+  const pending = cleanup();
+  enabled = false;
+  await assert.rejects(pending, /SUBAGENT_DISABLED/);
+  assert.ok(existsSync(owned.worktree));
+  enabled = true;
+
+  const using = await call(launch('hold', { cwd: owned.worktree, isolateWorktree: false }));
+  await assert.rejects(cleanup(), /WORKTREE_BUSY/);
+  await call({ action: 'cancel', id: using.jobId });
+  await finish(using.jobId);
+  await rm(join(owned.worktree, 'running.pid'), { force: true });
+  const [first, second] = await Promise.allSettled([cleanup(), cleanup()]);
+  assert.equal(first.value.cleaned, true);
+  assert.match(second.reason.message, /WORKTREE_BUSY/);
+  assert.equal((await cleanup()).cleaned, true);
+});
+
+test('receipt replacement leaves a pre-existing temporary file and the saved handoff intact', async t => {
+  const { ws, jobsDir, call, finish } = await harness(t);
+  const id = (await call(launch('unchanged'))).jobId;
+  await finish(id);
+  const entry = ws.jobs.store.records.get(id);
+  const saved = join(jobsDir, id + '.json');
+  const original = await readFile(saved, 'utf8');
+  await writeFile(saved + '.tmp', 'another writer');
+  assert.throws(() => ws.jobs.store.save({ ...entry, state: 'changed' }), { code: 'EEXIST' });
+  assert.equal(await readFile(saved + '.tmp', 'utf8'), 'another writer');
+  assert.equal(await readFile(saved, 'utf8'), original);
+});
+
+test('isolated cwd resolves inside the checkout of HEAD', { skip: process.platform === 'win32' }, async t => {
+  const { root, jobsDir, call, finish } = await harness(t);
+  git(root, 'init', '-q', '-b', 'main');
+  const outside = await mkdir(join(jobsDir, 'other'), { recursive: true });
+  const module = join(root, 'module');
+  await symlink(outside, module, 'dir');
+  git(root, 'add', '.'); git(root, 'commit', '-qm', 'fixture');
+  await rm(module);
+  await mkdir(module);
+  const receipt = await finish((await call(launch('edit', { cwd: 'module' }))).jobId);
+  assert.match(receipt.error, /WORKTREE_OWNERSHIP/);
+  assert.deepEqual(await readdir(outside), []);
+  assert.equal((await call({ action: 'cleanup', id: receipt.jobId })).cleaned, true);
+});
+
+test('CLI exit and cancellation reap background helpers with independent stdio', async t => {
+  const { root, call, finish } = await harness(t);
+  const marker = join(root, 'helper.pid');
+  for (const task of ['leave-helper', 'hold-helper']) {
+    const { jobId } = await call(launch(task, { isolateWorktree: false }));
+    let pid;
+    await t.waitFor(async () => assert.ok((pid = Number(await readFile(marker, 'utf8'))) > 1), { timeout: 15000 });
+    if (task === 'hold-helper') await call({ action: 'cancel', id: jobId });
+    const receipt = await finish(jobId);
+    assert.equal(receipt.state, task === 'hold-helper' ? 'cancelled' : 'completed', JSON.stringify(receipt));
+    await t.waitFor(async () => {
+      try { process.kill(pid, 0); }
+      catch (error) { assert.equal(error.code, 'ESRCH'); return; }
+      // A minimal Linux PID 1 can leave a terminated orphan waiting to be reaped.
+      if (process.platform === 'linux') assert.match(await readFile('/proc/' + pid + '/stat', 'utf8'), /\) Z /);
+      else assert.fail('helper is still running');
+    }, { timeout: 5000 });
+    await rm(marker);
+  }
+});
+
+test('large agent output preserves its exact byte count and a bounded durable tail', async t => {
+  const { call, finish, jobsDir, events } = await harness(t);
+  const id = (await call(launch('long-output'))).jobId;
+  const done = await finish(id);
+  const suffix = JSON.stringify({ agent: 'custom', args: [], task: 'long-output', denied: null });
+  assert.equal(done.outputBytes, 8 * 1024 * 1024 + Buffer.byteLength(suffix));
+  assert.equal(done.outputTail.length, 4000);
+  assert.ok(done.outputTail.endsWith(suffix));
+  assert.equal((await events.wait(id)).outputTail, undefined);
+  const saved = await readFile(join(jobsDir, id + '.json'), 'utf8');
+  assert.ok(saved.length < 24000);
+  assert.equal(JSON.parse(saved).result.truncated, true);
 });

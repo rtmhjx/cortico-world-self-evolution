@@ -1,4 +1,4 @@
-import { DEFAULT_WAIT_LIMIT, defaultWait, MAX_TIMEOUT_MS, PERMS, subagentSettings, validTimeout, validWaitLimit } from '../config.mjs';
+import { DEFAULT_WAIT_LIMIT, defaultWait, MAX_TIMEOUT_MS, PERMS, permits, subagentEnabled, subagentSettings, validTimeout, validWaitLimit } from '../config.mjs';
 import { getWorkspaceSpecs } from '../tool-specs.mjs';
 import { CommandJobs } from './command-jobs.mjs';
 import { fileTools } from './files.mjs';
@@ -7,8 +7,9 @@ import { executeCommand } from './process.mjs';
 import { resolveWorkspaceShell, scriptArguments } from './shell.mjs';
 import { subagentTool } from './subagents.mjs';
 
-function commandTools(jobs, cwdFor, { maxWaitMs, processEnv, envDenylist, isolateScope, loginShell }) {
+function commandTools(jobs, cwdFor, { maxWaitMs, processEnv, envDenylist, isolateScope, loginShell, executeGate }) {
   const shell = resolveWorkspaceShell(processEnv);
+  const gate = () => { if (executeGate?.() === false) throw new Error('WORKSPACE_PERMISSION_DENIED'); };
   return {
     async workspace_run({ script, command, args, cwd, timeoutMs, waitMs = defaultWait(maxWaitMs) }, signal) {
       const scripted = script !== undefined;
@@ -24,19 +25,21 @@ function commandTools(jobs, cwdFor, { maxWaitMs, processEnv, envDenylist, isolat
         throw new TypeError(`timeoutMs must be an integer from 100 to ${MAX_TIMEOUT_MS}`);
       }
       const directory = await cwdFor(cwd);
+      gate();
       const preview = (scripted ? script : [command, ...args].join(' ')).replace(/\s+/g, ' ').trim().slice(0, 120);
       const executable = scripted ? shell : command;
       async function execute(runSignal, onChunk) {
         const prepared = scripted ? scriptArguments(script, { loginShell }) : { args };
         try {
           return await executeCommand([executable, ...prepared.args], {
-            cwd: directory, processEnv, envDenylist, isolateScope, timeoutMs, signal: runSignal, onChunk,
+            cwd: directory, processEnv, envDenylist, isolateScope, timeoutMs, signal: runSignal, onChunk, beforeSpawn: gate,
           });
         } finally { await prepared.cleanup?.(); }
       }
       return jobs ? jobs.run({ command: executable, preview }, waitMs, signal, execute) : execute(signal);
     },
     workspace_job(args) {
+      gate();
       if (!jobs) throw new Error('WORKSPACE_JOBS_UNAVAILABLE');
       return jobs.operate(args);
     },
@@ -47,7 +50,7 @@ export async function openWorkspace(options) {
   const { mode, unrestricted = !mode || mode === 'danger-full-access', maxWaitMs = DEFAULT_WAIT_LIMIT,
     jobsDir, isCurrent = () => true, onJobComplete, onJobError } = options;
   if (!validWaitLimit(maxWaitMs)) throw new TypeError('maxWaitMs must be a safe integer between 0 and 3600000');
-  const permissions = new Set(options.permissions ?? PERMS);
+  const permissions = new Set(PERMS.filter(p => permits(options, p)));
   const subagents = subagentSettings(options);
   const paths = await workspacePaths({ ...options, unrestricted });
   function cwdFor(cwd) {
@@ -60,8 +63,10 @@ export async function openWorkspace(options) {
   const jobs = permissions.has('execute') && jobsDir
     ? new CommandJobs({ directory: jobsDir, notify: onJobComplete, onError: onJobError, maxWaitMs })
     : null;
-  const tools = { ...fileTools(paths.target), ...commandTools(jobs, cwdFor, { ...options, maxWaitMs }),
-    workspace_subagent: subagentTool(jobs, cwdFor, { ...options, ...subagents, permissions }) };
+  const executeGate = () => isCurrent() && permits(options, 'execute') && options.executeGate?.() !== false;
+  const tools = { ...fileTools(paths.target), ...commandTools(jobs, cwdFor, { ...options, maxWaitMs, executeGate }),
+    workspace_subagent: subagentTool(jobs, cwdFor, { ...options, ...subagents, permissions,
+      subagentGate: () => executeGate() && subagentEnabled(options) && options.subagentGate?.() !== false }) };
   const shutdown = new AbortController();
   const pending = new Set();
   let closing;

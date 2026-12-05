@@ -1,6 +1,6 @@
 import { basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { defaults, ID, settings, subagentEnabled } from './config.mjs';
+import { defaults, ID, permits, settings, subagentEnabled } from './config.mjs';
 import { isInside } from './runtime/paths.mjs';
 import { resolveWorkspaceShell } from './runtime/shell.mjs';
 import { getWorkspaceSpecs } from './tool-specs.mjs';
@@ -51,7 +51,7 @@ function envToolLine(name, shellName) {
   return `- \`workspace_run\`：以宿主账户权限运行本机命令或外部 CLI（${scriptHint}无管道或含引号中文参数优先用 \`command\` + \`args\`）；耗时任务传 \`waitMs: 0\` 后立即结束本轮等待 \`workspace.job\` 事件唤醒，严禁轮询。`;
 }
 
-async function deliverCompletion(host, job, { retry = false } = {}, enabled) {
+async function deliverCompletion(host, job, { retry = false } = {}, toolEnabled) {
   const type = job.subagent ? 'workspace.subagent' : 'workspace.job';
   const senderKey = `${type}:${job.id}`;
   if (retry) {
@@ -60,12 +60,12 @@ async function deliverCompletion(host, job, { retry = false } = {}, enabled) {
   }
   const codeSuffix = Number.isInteger(job.code) ? ` (code ${job.code})` : '';
   const previewSuffix = job.preview ? `: ${job.preview}` : '';
+  const hint = toolEnabled() ? (job.subagent ? ' Read its handoff with workspace_subagent.' : ' Read its result with workspace_job.') : '';
   const event = await host.pushEvent({
     source: ID, type, senderKey, origin: 'external',
     ts: new Date(job.endedAt ?? Date.now()).toISOString(),
-    text: job.subagent ? `Coding agent ${job.subagent.agent} (${job.id}) ${job.state}${codeSuffix}. ` +
-      (enabled ? 'Read its handoff with workspace_subagent.' : 'The coding agent tool is disabled.') :
-      `Workspace job ${job.id} ${job.state}${codeSuffix}${previewSuffix}. Read its result with workspace_job.`,
+    text: (job.subagent ? `Coding agent ${job.subagent.agent} (${job.id}) ${job.state}${codeSuffix}.` :
+      `Workspace job ${job.id} ${job.state}${codeSuffix}${previewSuffix}.`) + hint,
     meta: { jobId: job.id, state: job.state, ...(job.subagent && { subagentId: job.id, agent: job.subagent.agent }),
       ...(Number.isInteger(job.code) ? { code: job.code } : {}) },
   }, { trigger: 'flush' });
@@ -78,6 +78,7 @@ function create(ctx) {
   let lifecycle = Promise.resolve();
   const shellName = basename(resolveWorkspaceShell());
   const subagentGate = () => subagentEnabled(ctx?.cfg);
+  const executeGate = () => permits(ctx?.cfg, 'execute');
 
   function enqueue(work) {
     const result = lifecycle.then(work);
@@ -90,8 +91,11 @@ function create(ctx) {
     if (previous) await previous.runtime.dispose();
   }
   function currentState() {
-    if (active) return subagentGate() ? active :
-      { ...active, specs: active.specs.filter(spec => spec.name !== 'workspace_subagent') };
+    if (active) {
+      const permissions = new Set([...active.cfg.permissions].filter(p => permits(ctx?.cfg, p)));
+      const cfg = { ...active.cfg, permissions, allowSubagent: active.cfg.allowSubagent && subagentGate() };
+      return { cfg, specs: getWorkspaceSpecs(cfg) };
+    }
     try {
       const cfg = settings(ctx);
       return { cfg, specs: getWorkspaceSpecs(cfg) };
@@ -139,6 +143,7 @@ function create(ctx) {
           if (spec.name === 'workspace_subagent' && !subagentGate()) throw new Error('WORKSPACE_SUBAGENT_DISABLED');
           const current = snapshot ?? active;
           if (!current || current.owner !== owner) throw new Error('WORKSPACE_UNAVAILABLE');
+          if (!currentState().specs.some(s => s.name === spec.name)) throw new Error('WORKSPACE_PERMISSION_DENIED');
           const fn = current.runtime.handlers.get(spec.name);
           if (!fn) throw new Error('WORKSPACE_UNAVAILABLE');
           return fn(args, context);
@@ -154,18 +159,18 @@ function create(ctx) {
           await disposeActive();
           if (owner !== lease) return;
           const runCfg = settings(ctx);
-          const runSpecs = getWorkspaceSpecs(runCfg);
           if (runCfg.deprecated.length) host?.log?.warn('workspace.config', { deprecated: runCfg.deprecated });
           const { openWorkspace } = await import('./runtime/index.mjs');
           if (owner !== lease) return;
           const runtime = await openWorkspace({
-            ...runCfg, isCurrent: () => owner === lease, subagentGate,
+            ...runCfg, isCurrent: () => owner === lease, subagentGate, executeGate,
             onJobComplete: (job, attempt) => owner === lease ?
-              deliverCompletion(host, job, attempt, runCfg.allowSubagent && subagentGate()) : false,
+              deliverCompletion(host, job, attempt, () => owner === lease &&
+                (job.subagent ? runCfg.allowSubagent && subagentGate() : executeGate())) : false,
             onJobError: error => host?.log?.warn('workspace.job', { error: String(error) }),
           });
           if (owner !== lease) { await runtime.dispose(); return; }
-          active = { runtime, owner: lease, cfg: runCfg, specs: runSpecs };
+          active = { runtime, owner: lease, cfg: runCfg };
         } catch (error) {
           if (owner === lease) owner = undefined;
           throw error;

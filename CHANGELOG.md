@@ -2,12 +2,15 @@
 
 All notable changes to `cortico-world-self-evolution` are documented in this file.
 
-## [Unreleased]
+## [2.1.0] - 2026-12-05
 
 - Added opt-in `workspace_subagent` for bounded, asynchronous coding tasks. The five default tools are unchanged. Operators can select adapters, configure a custom executable, and set concurrency and timeouts in the bilingual WebUI.
 - Agent jobs use the durable completion queue and emit `workspace.subagent`. Git tasks can run in separate worktrees with saved handoffs and cleanup that preserves uncommitted files and branches with new commits.
 - File pages reject malformed UTF-8 at EOF and preserve embedded BOM characters. Byte offsets, version checks and atomic batch edits keep the existing tool contract.
 - Job notification acknowledgements respect receipt retention during delivery. Shutdown also records commands interrupted before spawn.
+- Permission changes take effect for cached handlers, pending launches and completion hints. OpenCode 1.x uses its in-process runner and 2.x uses a private server.
+- Isolated tasks validate the checked-out working directory. Cleanup checks Git's worktree registration, excludes active users and preserves a branch whose tip changes during cleanup.
+- Windows agent tasks share a per-task Job Object with their descendants. Linux reaps the agent process group when its leader exits. Scope startup and durable output tails retain bounded buffers with exact byte counts.
 
 ## [2.0.2] - 2026-12-04
 

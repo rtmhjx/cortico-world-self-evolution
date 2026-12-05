@@ -10,9 +10,15 @@ export const AGENTS = ['codex', 'claude', 'opencode', 'gemini', 'custom'];
 export const MAX_TIMEOUT_MS = 2 ** 31 - 1;
 export const validTimeout = ms => Number.isSafeInteger(ms) && ms >= 100 && ms <= MAX_TIMEOUT_MS;
 
-export function subagentEnabled({ allowSubagent, allowExecute = true, permissions = PERMS } = {}) {
-  return allowSubagent === true && allowExecute === true &&
-    (permissions instanceof Set ? permissions.has('execute') : Array.isArray(permissions) && permissions.includes('execute'));
+export function permits(cfg, permission) {
+  const { permissions = PERMS } = cfg ?? {};
+  const toggle = cfg?.[toggles[permission]];
+  return (toggle === undefined || toggle === true) &&
+    (permissions instanceof Set ? permissions.has(permission) : Array.isArray(permissions) && permissions.includes(permission));
+}
+
+export function subagentEnabled(cfg) {
+  return cfg?.allowSubagent === true && permits(cfg, 'execute');
 }
 
 // The API 6 generic config editor supports text and numeric pairs, but no
@@ -77,7 +83,7 @@ export function settings(ctx) {
   if (!Array.isArray(cfg.permissions) || cfg.permissions.some(p => p !== 'network' && !PERMS.includes(p))) {
     throw new Error('permissions must be a subset of read, write, execute');
   }
-  const permissions = new Set(PERMS.filter(p => cfg.permissions.includes(p) && cfg[toggles[p]]));
+  const permissions = new Set(PERMS.filter(p => permits(cfg, p)));
   const unrestricted = mode === 'danger-full-access';
   if (!unrestricted && permissions.has('execute') && !cfg.unconfinedExecute) {
     throw new Error(

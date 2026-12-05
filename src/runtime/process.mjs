@@ -35,23 +35,25 @@ export function buildSpawnEnv(processEnv, envDenylist) {
 function captureOutput(child, unit, onChunk) {
   const capture = createCapture();
   let scopeStarted = false;
-  let unconfirmed = [];
   child.stdio[3]?.once('data', () => {
     scopeStarted = true;
-    for (const chunk of unconfirmed) onChunk?.(chunk);
-    unconfirmed = [];
+    // Only confirmed attempts contribute to the job's byte count and live tail.
+    if (onChunk && capture.bytes) {
+      const tail = Buffer.from(capture.tailBytes());
+      onChunk(tail, capture.bytes - tail.length);
+    }
   });
   for (const stream of [child.stdout, child.stderr]) {
     stream.on('data', chunk => {
       capture.push(chunk);
-      if (onChunk && unit && !scopeStarted) unconfirmed.push(chunk);
-      else onChunk?.(chunk);
+      if (!unit || scopeStarted) onChunk?.(chunk);
     });
   }
   return () => ({ scopeStarted, ...capture.result() });
 }
 
-export async function spawnCommand(wrapped, { cwd, processEnv, envDenylist, timeoutMs, signal, onChunk, stdin, windowsVerbatimArguments } = {}) {
+export async function spawnCommand(wrapped, { cwd, processEnv, envDenylist, timeoutMs, signal, onChunk, stdin,
+  windowsVerbatimArguments, ownProcessTree, beforeSpawn } = {}) {
   signal?.throwIfAborted();
   const cwdStat = await stat(cwd).catch(error => {
     if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') throw new Error(`WORKSPACE_CWD_NOT_FOUND: ${cwd}`, { cause: error });
@@ -61,9 +63,19 @@ export async function spawnCommand(wrapped, { cwd, processEnv, envDenylist, time
 
   const unit = wrapped.unitName && `${wrapped.unitName}.scope`;
   const env = buildSpawnEnv(processEnv, envDenylist);
-  const child = spawn(wrapped.argv[0], wrapped.argv.slice(1), {
+  let [file, ...args] = wrapped.argv;
+  let argv0;
+  const windowsJob = ownProcessTree && process.platform === 'win32';
+  if (windowsJob) {
+    const { windowsAgentCommand } = await import('./windows-agent.mjs');
+    beforeSpawn?.();
+    ({ file, args, argv0 } = await windowsAgentCommand(wrapped.argv, signal));
+  }
+  signal?.throwIfAborted();
+  beforeSpawn?.();
+  const child = spawn(file, args, {
     cwd, stdio: [stdin === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe', ...(unit ? ['pipe'] : [])],
-    env, detached: process.platform !== 'win32', windowsHide: true, windowsVerbatimArguments,
+    env, argv0, detached: process.platform !== 'win32', windowsHide: true, windowsVerbatimArguments,
   });
   if (child.stdin) {
     // A CLI may exit (e.g. missing credentials) before consuming its input.
@@ -72,13 +84,25 @@ export async function spawnCommand(wrapped, { cwd, processEnv, envDenylist, time
   }
 
   const output = captureOutput(child, unit, onChunk);
-
   let reason = null;
   let termination;
+  let scopeExitResult;
+  // A CLI can exit while its children still own its pipes. Reap the group on exit, before waiting for close.
+  if (ownProcessTree && !windowsJob) {
+    child.once('exit', code => {
+      if (unit && !reason) {
+        scopeExitResult = code === 0 ? Promise.resolve(null) :
+          systemdCommand('systemctl', ['--user', 'show', unit, '-p', 'Result', '--value'], processEnv);
+        void scopeExitResult.then(() => systemdCommand('systemctl', ['--user', 'stop', unit, '--no-block'], processEnv));
+      }
+      try { process.kill(-child.pid, 'SIGKILL'); } catch (error) { if (error.code !== 'ESRCH') termination = false; }
+    });
+  }
+
   const stop = why => {
     if (reason) return;
     reason = why;
-    termination = killTree(child, { unit, processEnv });
+    termination = windowsJob ? (child.exitCode !== null || child.signalCode !== null || child.kill()) : killTree(child, { unit, processEnv });
   };
   const onAbort = () => stop('aborted');
   signal?.addEventListener('abort', onAbort, { once: true });
@@ -95,12 +119,12 @@ export async function spawnCommand(wrapped, { cwd, processEnv, envDenylist, time
       }
       throw error;
     });
-    if (termination && !await termination) throw new Error('WORKSPACE_TERMINATION_UNVERIFIED');
+    if (termination !== undefined && !await termination) throw new Error('WORKSPACE_TERMINATION_UNVERIFIED');
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener('abort', onAbort);
   }
-  return { code, signal: exitSignal, reason, ...output() };
+  return { code, signal: exitSignal, reason, scopeResult: await scopeExitResult, ...output() };
 }
 
 export async function executeCommand(argv, options = {}) {
@@ -118,7 +142,7 @@ export async function executeCommand(argv, options = {}) {
   if (scoped.unitName) {
     const unit = `${scoped.unitName}.scope`;
     if (result.code !== 0 || result.reason) {
-      scopeResult = await systemdCommand('systemctl', ['--user', 'show', unit, '-p', 'Result', '--value'], processEnv);
+      scopeResult = result.scopeResult ?? await systemdCommand('systemctl', ['--user', 'show', unit, '-p', 'Result', '--value'], processEnv);
       void systemdCommand('systemctl', ['--user', 'reset-failed', unit], processEnv);
     }
     if (result.scopeStarted || scopeResult) enforcement = scoped.enforcement;

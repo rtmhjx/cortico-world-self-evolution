@@ -1,6 +1,7 @@
 import { realpath } from 'node:fs/promises';
 import { customCommandArgs, subagentEnabled, validTimeout } from '../config.mjs';
 import { buildSpawnEnv } from './process.mjs';
+import { isInside } from './paths.mjs';
 import { agentAdapters, findExecutable } from './subagent-adapters.mjs';
 import { worktreeTools } from './subagent-worktrees.mjs';
 
@@ -30,13 +31,14 @@ export function subagentTool(jobs, cwdFor, config) {
     if (!validTimeout(timeoutMs)) throw new TypeError('Invalid subagent timeoutMs');
     const adapter = adapters.get(agent);
     const [path, git, requestedCwd] = await Promise.all([
-      adapter.detect(env), findExecutable('git', env), Promise.resolve(cwdFor(cwd)).then(realpath),
+      adapter.detect(env), findExecutable('git', env, false), Promise.resolve(cwdFor(cwd)).then(realpath),
     ]);
     if (!path) throw new Error('WORKSPACE_SUBAGENT_UNAVAILABLE: ' + agent);
-    const trees = worktreeTools(git, env, jobsDir);
+    const trees = worktreeTools(git, env, jobsDir, gate);
     const subagent = { agent, requestedCwd, cwd: requestedCwd, worktree: null, branch: null, base: null, timeoutMs };
     // No await between admission and CommandJobs recording its running entry.
     gate();
+    if ([...cleaning].some(tree => isInside(tree, requestedCwd))) throw new Error('WORKSPACE_SUBAGENT_WORKTREE_BUSY');
     if (jobs.activeSubagents >= subagentMaxConcurrent) throw new Error('WORKSPACE_SUBAGENT_LIMIT');
     const receipt = await jobs.run({ command: path, preview: agent, subagent }, 0, signal, async (jobSignal, onChunk, id) => {
       const deadline = AbortSignal.timeout(timeoutMs);
@@ -44,11 +46,14 @@ export function subagentTool(jobs, cwdFor, config) {
       let result;
       let prepared = false;
       try {
+        stop.throwIfAborted();
+        gate();
         await trees.prepare(id, requestedCwd, isolateWorktree, stop, fields => jobs.updateSubagent(id, fields));
         prepared = true;
         stop.throwIfAborted();
+        gate();
         result = await adapter.run(path, { prompt, cwd: subagent.cwd, processEnv: env, isolateScope: config.isolateScope,
-          signal: stop, onChunk });
+          signal: stop, onChunk, beforeSpawn: gate });
       } catch (error) {
         result = { error: error.message.slice(0, 1000) };
         if (stop.aborted && (error === stop.reason || error.name === 'AbortError')) result.reason = 'aborted';
@@ -71,6 +76,7 @@ export function subagentTool(jobs, cwdFor, config) {
     const { action, id } = args;
     if (action === 'detect') {
       const agents = await Promise.all(allowed.map(async agent => ({ agent, path: await adapters.get(agent).detect(env) })));
+      gate();
       return { agents: agents.filter(a => a.path) };
     }
     if (!jobs) throw new Error('WORKSPACE_JOBS_UNAVAILABLE');
@@ -92,14 +98,17 @@ export function subagentTool(jobs, cwdFor, config) {
       outputTail: entry.outputTail ?? (result.output ?? '').slice(-4000), outputBytes: entry.outputBytes ?? 0,
       ...(result.error && { error: result.error }), ...(result.changesError && { changesError: result.changesError }),
       ...(result.diagnostic && { diagnostic: result.diagnostic }) };
-    if (entry.state === 'running' || entry.state === 'unknown-after-restart' ||
-        result.error === 'WORKSPACE_TERMINATION_UNVERIFIED' || cleaning.has(id)) throw new Error('WORKSPACE_SUBAGENT_WORKTREE_BUSY');
+    const busy = e => e.state === 'running' || e.state === 'unknown-after-restart' || e.result?.error === 'WORKSPACE_TERMINATION_UNVERIFIED';
+    if (busy(entry) || cleaning.has(subagent.worktree)) throw new Error('WORKSPACE_SUBAGENT_WORKTREE_BUSY');
     if (!subagent.worktree || subagent.cleaned) return { ...summary(entry), cleaned: Boolean(subagent.cleaned) };
-    cleaning.add(id);
+    if ([...jobs.store.records.values()].some(e => e.subagent && busy(e) &&
+        isInside(subagent.worktree, e.subagent.requestedCwd))) throw new Error('WORKSPACE_SUBAGENT_WORKTREE_BUSY');
+    cleaning.add(subagent.worktree);
     try {
-      const trees = worktreeTools(await findExecutable('git', env), env, jobsDir);
+      const trees = worktreeTools(await findExecutable('git', env, false), env, jobsDir, gate);
+      gate();
       jobs.updateSubagent(id, await trees.cleanup(id, subagent));
       return summary(entry);
-    } finally { cleaning.delete(id); }
+    } finally { cleaning.delete(subagent.worktree); }
   };
 }

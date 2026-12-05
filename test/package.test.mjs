@@ -18,7 +18,7 @@ function extractImportSpecifiers(source) {
 
 test('T-pkg: package.json aligns with Cortina spec, has zero third-party deps, and src only imports node:/relative modules', async () => {
   const pkg = JSON.parse(await readFile(join(repoRoot, 'package.json'), 'utf8'));
-  assert.match(pkg.version, /^2\.0\.\d+$/);
+  assert.match(pkg.version, /^2\.\d+\.\d+$/);
   for (const requiredFile of ['src', 'assets', 'skills', 'ENV_PROMPT.md', 'describe.json', 'CHANGELOG.md', 'README.md', 'LICENSE']) {
     assert.ok(pkg.files.includes(requiredFile), `package.json files missing ${requiredFile}`);
   }

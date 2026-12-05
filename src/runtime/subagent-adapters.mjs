@@ -1,20 +1,24 @@
 import { constants } from 'node:fs';
 import { access, stat } from 'node:fs/promises';
-import { extname, isAbsolute, join } from 'node:path';
+import { extname, isAbsolute, join, resolve } from 'node:path';
 import { executeCommand } from './process.mjs';
 import { pathDirectories } from './shell.mjs';
 
 const windows = process.platform === 'win32';
 const extensions = ['.exe', '.com', '.cmd', '.bat'];
+const batch = path => windows && /\.(cmd|bat)$/i.test(path);
+const batchLiterals = (path, args) => !args.includes('{prompt}') &&
+  [path, ...args].every(value => !/["%!^&|<>\x00-\x1f]/.test(value));
 
-export async function findExecutable(command, env) {
+export async function findExecutable(command, env, allowBatch = true) {
   const absolute = isAbsolute(command);
   if (!absolute && /[/\\:]/.test(command)) return null;
   const suffix = extname(command).toLowerCase();
   if (windows && suffix && !extensions.includes(suffix)) return null;
   for (const dir of absolute ? [''] : pathDirectories(env)) {
     for (const ext of windows && !suffix ? extensions : ['']) {
-      const path = (absolute ? command : join(dir, command)) + ext;
+      const path = resolve(dir, command + ext);
+      if (!allowBatch && batch(path)) continue;
       try {
         if ((await stat(path)).isFile()) {
           await access(path, constants.X_OK);
@@ -30,36 +34,48 @@ export async function findExecutable(command, env) {
 
 // The scheduler only needs detect(env) and run(path, task). A protocol adapter
 // can implement both without exposing any CLI flags or messages to the World.
-function cli([command, ...args]) {
-  const batch = path => windows && /\.(cmd|bat)$/i.test(path);
-  const safeBatchArg = value => !/["%!\^&|<>\r\n]/.test(value);
+function cli([command, ...args], selectArgs) {
   return {
     async detect(env) {
       if (!command) return null;
       const path = await findExecutable(command, env);
-      if (path && batch(path) && (args.includes('{prompt}') || ![path, ...args].every(safeBatchArg))) return null;
+      if (path && batch(path) && !batchLiterals(path, args)) return null;
       return path;
     },
-    run(path, { prompt, ...options }) {
-      if (batch(path)) {
-        // Only host-configured, checked literals enter cmd.exe. The entire task
-        // (including quotes, newlines and %variables%) travels through stdin.
-        const cmd = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'cmd.exe');
-        const line = '"' + [path, ...args].map(arg => '"' + arg + '"').join(' ') + '"';
-        return executeCommand([cmd, '/d', '/v:off', '/s', '/c', line],
-          { ...options, stdin: prompt, windowsVerbatimArguments: true });
+    async run(path, { prompt, onChunk, ...options }) {
+      function invoke(argv, input, progress) {
+        let command = [path, ...argv];
+        if (batch(path)) {
+          if (!batchLiterals(path, argv)) throw new Error('WORKSPACE_SUBAGENT_UNSAFE_BATCH_ARGUMENT');
+          const cmd = join(process.env.SystemRoot, 'System32', 'cmd.exe');
+          // npm-style shims forward %* to native argv. Double any backslashes next to the closing quote.
+          const line = '"' + command.map(arg => '"' + arg.replace(/\\+$/, slashes => slashes + slashes) + '"').join(' ') + '"';
+          command = [cmd, '/d', '/v:off', '/s', '/c', line];
+        } else command = [path, ...argv.map(arg => arg === '{prompt}' ? prompt : arg)];
+        return executeCommand(command, { ...options, onChunk: progress, stdin: input,
+          ownProcessTree: true, windowsVerbatimArguments: batch(path) });
       }
-      return executeCommand([path, ...args.map(arg => arg === '{prompt}' ? prompt : arg)],
-        { ...options, stdin: args.includes('{prompt}') ? undefined : prompt });
+      const argv = selectArgs ? await selectArgs(invoke, options.signal) : args;
+      return invoke(argv, argv.includes('{prompt}') ? undefined : prompt, onChunk);
     },
   };
+}
+
+async function openCodeArgs(invoke, signal) {
+  const help = await invoke(['run', '--help']);
+  signal?.throwIfAborted();
+  if (help.code === 0 && /(?:^|\s)--standalone(?:\s|,|$)/m.test(help.output)) return ['run', '--standalone'];
+  const version = await invoke(['--version']);
+  signal?.throwIfAborted();
+  if (version.code === 0 && /^(?:opencode\s+)?v?1\.\d+\.\d+/im.test(version.output)) return ['run'];
+  throw new Error('WORKSPACE_SUBAGENT_OPENCODE_VERSION: cannot confirm a private runner');
 }
 
 export function agentAdapters(custom) {
   return new Map(Object.entries({
     codex: cli(['codex', 'exec', '--sandbox', 'workspace-write', '-']),
     claude: cli(['claude', '--print']),
-    opencode: cli(['opencode', 'run', '--standalone']),
+    opencode: cli(['opencode'], openCodeArgs),
     gemini: cli(['gemini', '--prompt', 'Read the task from standard input.']),
     custom: cli(custom),
   }));

@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { renameSyncWithRetry } from './rename.mjs';
@@ -24,9 +24,10 @@ export class JobStore {
   }
 
   restore(notify, onError) {
-    for (const name of readdirSync(this.directory)) {
+    for (const item of readdirSync(this.directory, { withFileTypes: true })) {
+      const { name } = item;
       if (name.endsWith('.json.tmp')) { rmSync(join(this.directory, name), { force: true }); continue; }
-      if (!/^[0-9a-f-]{36}\.json$/.test(name)) continue;
+      if (!item.isFile() || !/^[0-9a-f-]{36}\.json$/.test(name)) continue;
       let entry;
       try {
         entry = JSON.parse(readFileSync(join(this.directory, name), 'utf8'));
@@ -47,8 +48,18 @@ export class JobStore {
 
   save(entry) {
     const file = this.file(entry.id);
-    writeFileSync(file + '.tmp', JSON.stringify(entry), { mode: 0o600, flush: true });
-    renameSyncWithRetry(file + '.tmp', file);
+    const temp = file + '.tmp';
+    const fd = openSync(temp, 'wx', 0o600);
+    try {
+      try {
+        writeFileSync(fd, JSON.stringify(entry));
+        fsyncSync(fd);
+      } finally { closeSync(fd); }
+      renameSyncWithRetry(temp, file);
+    } catch (error) {
+      rmSync(temp, { force: true });
+      throw error;
+    }
     this.records.set(entry.id, entry);
   }
 
