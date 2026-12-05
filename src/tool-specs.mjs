@@ -45,7 +45,7 @@ export function getWorkspaceSpecs(cfg = {}) {
     name: 'workspace_subagent', tags: ['act'],
     description: 'Delegate coding tasks to local CLIs (detect, spawn, list, read, cancel, cleanup). ' +
       'Spawn takes agent + prompt (defaults to an isolated Git worktree from HEAD); end the turn and wait for workspace.subagent, ' +
-      'then read handoff and cleanup after committing or moving changes.',
+      'then read (id=subagentId) and cleanup after committing or moving changes.',
     parameters: obj({ action: { type: 'string', enum: ['detect', 'spawn', 'list', 'read', 'cancel', 'cleanup'] },
       agent: { type: 'string', enum: AGENTS }, prompt: str, cwd: str, isolateWorktree: { type: 'boolean' },
       timeoutMs: { type: 'integer', minimum: LIMITS.timeoutMs.min, maximum: LIMITS.timeoutMs.max }, id: str,

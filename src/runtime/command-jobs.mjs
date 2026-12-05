@@ -27,6 +27,8 @@ export class CommandJobs {
   running = new Map();
   retryDelay = 1000;
 
+  freshNotice = false;
+
   constructor({ directory, notify, onError = console.error, maxWaitMs = DEFAULT_WAIT_LIMIT, isPinned = defaultPinned, ...retention } = {}) {
     if (!validWaitLimit(maxWaitMs)) throw new TypeError('INVALID_MAX_WAIT_MS');
     Object.assign(this, { notify, onError, maxWaitMs });
@@ -65,11 +67,10 @@ export class CommandJobs {
     if (![...this.store.records.values()].some(entry => entry.noticeAttempts !== undefined)) return;
     this.timer = setTimeout(() => {
       this.timer = undefined;
+      this.freshNotice = false;
       this.sending = this.deliver().catch(this.onError).finally(() => {
         this.sending = undefined;
-        // Dispatch newly completed receipts immediately without inheriting backoff from older failures.
-        const hasFresh = [...this.store.records.values()].some(entry => entry.noticeAttempts === 0);
-        this.scheduleDelivery(hasFresh ? 0 : this.retryDelay);
+        this.scheduleDelivery(this.freshNotice ? 0 : this.retryDelay);
       });
     }, delay);
     this.timer.unref();
@@ -101,7 +102,12 @@ export class CommandJobs {
 
   getEntry(id, kind = 'job') {
     const entry = this.store.records.get(id);
-    if (!entry || entryKind(entry) !== kind) throw new Error('WORKSPACE_JOB_NOT_FOUND');
+    if (!entry) throw new Error('WORKSPACE_JOB_NOT_FOUND');
+    const actualKind = entryKind(entry);
+    if (actualKind !== kind) {
+      const hintTool = actualKind === 'subagent' ? 'workspace_subagent' : 'workspace_job';
+      throw new Error(`WORKSPACE_JOB_NOT_FOUND: use ${hintTool}`);
+    }
     return entry;
   }
 
@@ -162,6 +168,7 @@ export class CommandJobs {
       ...((this.notify || this.closing) && { noticeAttempts: 0 }),
     };
     this.store.save(next);
+    if (next.noticeAttempts === 0) this.freshNotice = true;
     this.store.prune();
     this.scheduleDelivery();
   }

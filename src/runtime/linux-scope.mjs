@@ -47,9 +47,9 @@ export function classifyExitDiagnostic({ code, signal, reason = null, scopeResul
   return { diagnostic: null };
 }
 
-export async function systemdCommand(file, args, env) {
+export async function systemdCommand(file, args, env, timeout = 5000) {
   try {
-    const { stdout } = await exec(file, args, { env, timeout: 800, killSignal: 'SIGKILL', maxBuffer: 8192 });
+    const { stdout } = await exec(file, args, { env, timeout, killSignal: 'SIGKILL', maxBuffer: 8192 });
     return stdout.trim();
   } catch { return null; }
 }

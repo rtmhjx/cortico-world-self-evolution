@@ -49,7 +49,8 @@ async function harness(t, options = {}) {
   area.after(() => ws.dispose());
   const call = use(ws);
   const finish = async id => { await events.wait(id); return call({ action: 'read', id }); };
-  return { root, jobsDir, events, config, ws, call, finish, close: () => ws.dispose() };
+  const dispose = () => ws.dispose();
+  return { root, jobsDir, events, config, ws, call, finish, dispose, close: dispose };
 }
 
 test('the two switches gate discovery, cached handlers, low-level dispatch, prompts and badges', async t => {
@@ -712,4 +713,43 @@ test('opencode probe timeout exits fast instead of hanging for default 30m task 
       else assert.fail('hanging opencode probe child is still alive');
     }, { timeout: 5000 });
   }
+});
+
+test('cleanup recovers worktrees left locked=initializing by SIGKILL during prepare (with and without .git)', async t => {
+  const { root, jobsDir, call, dispose } = await harness(t);
+  git(root, 'init', '-q', '-b', 'main');
+  await writeFile(join(root, 'a.txt'), 'v1\n');
+  git(root, 'add', 'a.txt');
+  git(root, 'commit', '-qm', 'base');
+  const base = git(root, 'rev-parse', 'HEAD');
+  const worktreesRoot = join(jobsDir, 'worktrees');
+  await mkdir(worktreesRoot, { recursive: true });
+  await dispose();
+
+  for (const dropGitFile of [false, true]) {
+    const id = randomUUID();
+    const branch = 'workspace/subagent-' + id;
+    const tree = join(worktreesRoot, id);
+    git(root, 'worktree', 'add', '-b', branch, '--', tree, base);
+    await writeFile(join(root, '.git', 'worktrees', id, 'locked'), 'initializing\n');
+    if (dropGitFile) await rm(join(tree, '.git'), { force: true });
+    await writeFile(join(jobsDir, `${id}.json`), JSON.stringify({
+      id, command: 'custom', preview: 'custom', state: 'cancelled',
+      startedAt: Date.now() - 1000, endedAt: Date.now(),
+      subagent: {
+        agent: 'custom', repo: root, requestedCwd: root, cwd: tree, worktree: tree,
+        branch, base, worktreePrepared: false,
+      },
+    }));
+
+    const h2 = await harness(t, { root, jobsDir });
+    const res = await h2.call({ action: 'cleanup', id });
+    assert.equal(res.cleaned, true);
+    assert.equal(res.branchRetained, false);
+    assert.equal(existsSync(tree), false);
+    assert.equal(git(root, 'branch', '--list', branch), '');
+    assert.doesNotMatch(git(root, 'worktree', 'list', '--porcelain'), new RegExp(id));
+    await h2.dispose();
+  }
+  assert.ok(call);
 });

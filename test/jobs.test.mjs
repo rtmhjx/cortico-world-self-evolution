@@ -563,3 +563,28 @@ test('store save failure leaves in-memory job record unmutated', async t => {
   await until(t, () => !jobs.running.has(started.id));
   assert.equal(jobs.store.records.get(started.id).state, 'running');
 });
+
+test('persistent store save failure backs off instead of hot-looping notice delivery', async t => {
+  const { root: dir, after } = tempArea(t);
+  const id = randomUUID();
+  const now = Date.now();
+  writeFileSync(join(dir, `${id}.json`), JSON.stringify({
+    id, command: 'node', preview: 'stuck-save', state: 'completed',
+    startedAt: now - 1000, endedAt: now, code: 0, noticeAttempts: 0,
+    result: { code: 0, output: 'ok', truncated: false },
+  }));
+  let errors = 0;
+  let notifies = 0;
+  const jobs = new CommandJobs({
+    directory: dir,
+    onError: () => { errors++; },
+    notify: () => { notifies++; return true; },
+  });
+  after(() => jobs.close());
+  writeFileSync(join(dir, `${id}.json.tmp`), 'conflict');
+
+  await sleep(1200);
+  await jobs.close();
+  assert.ok(errors >= 1 && errors <= 2, `expected 1-2 backed-off save errors in 1.2s, got ${errors}`);
+  assert.equal(notifies, 0);
+});

@@ -32,7 +32,7 @@ export function worktreeTools(git, env, jobsDir, gate) {
 
   async function changeWorktree(cwd, args, signal, checkGate = gate) {
     const result = await executeCommand([git, ...gitArgs, 'worktree', ...args], {
-      cwd, processEnv: gitEnv, beforeSpawn: checkGate, ownProcessTree: true, isolateScope: false,
+      cwd, processEnv: gitEnv, beforeSpawn: checkGate ?? undefined, ownProcessTree: true, isolateScope: false,
       timeoutMs: signal ? undefined : 15000, signal,
     });
     signal?.throwIfAborted();
@@ -84,7 +84,18 @@ export function worktreeTools(git, env, jobsDir, gate) {
     if (!samePath(await canonical(expected), expected)) refuse();
   }
 
-  async function removeIncompleteDir(repo, expected, worktreePrepared, signal) {
+  async function unlockInitializing(repo, id, signal) {
+    const lockFile = join(await commonGitDir(repo, signal), 'worktrees', id, 'locked');
+    const content = await readFile(lockFile, 'utf8').catch(error => {
+      if (error.code === 'ENOENT') return null;
+      throw error;
+    });
+    if (content !== null && content.trim() === 'initializing') {
+      await rm(lockFile, { force: true });
+    }
+  }
+
+  async function removeIncompleteDir(repo, expected, worktreePrepared, signal, id) {
     const gitEntry = await statEntry(join(expected, '.git'));
     if (gitEntry) {
       if (!gitEntry.isFile() || worktreePrepared !== false) refuse();
@@ -96,6 +107,7 @@ export function worktreeTools(git, env, jobsDir, gate) {
     } else if (worktreePrepared !== false && (await readdir(expected)).length > 0) {
       refuse();
     }
+    if (worktreePrepared === false && id) await unlockInitializing(repo, id, signal);
     await run(repo, ['worktree', 'prune'], signal);
     await rm(expected, { recursive: true, force: true });
   }
@@ -111,7 +123,7 @@ export function worktreeTools(git, env, jobsDir, gate) {
     return !removed;
   }
 
-  async function rollbackPrepared(repo, worktree, refBranch, base) {
+  async function rollbackPrepared(repo, worktree, refBranch, base, id) {
     const ref = 'refs/heads/' + refBranch;
     const st = await statEntry(worktree);
     if (st && (st.isSymbolicLink() || !st.isDirectory() || !samePath(await canonical(worktree), worktree))) return false;
@@ -119,12 +131,17 @@ export function worktreeTools(git, env, jobsDir, gate) {
       if (st) {
         const fields = await findWorktree(repo, worktree);
         if (fields) {
-          await assertOwnedWorktree(worktree, repo, ref, { fields, skipDirtyCheck: true, allowUnbound: true });
-          await changeWorktree(repo, ['remove', '--force', '--', worktree], undefined, undefined);
+          if (!(await statEntry(join(worktree, '.git')))) {
+            await removeIncompleteDir(repo, worktree, false, undefined, id);
+          } else {
+            await assertOwnedWorktree(worktree, repo, ref, { fields, skipDirtyCheck: true, allowUnbound: true });
+            await changeWorktree(repo, ['remove', '--force', '--force', '--', worktree], undefined, null);
+          }
         } else {
-          await removeIncompleteDir(repo, worktree, false);
+          await removeIncompleteDir(repo, worktree, false, undefined, id);
         }
       } else {
+        if (id) await unlockInitializing(repo, id).catch(() => {});
         await run(repo, ['worktree', 'prune']).catch(() => {});
       }
       await retainOrDeleteBranch(repo, ref, base);
@@ -180,7 +197,7 @@ export function worktreeTools(git, env, jobsDir, gate) {
       if (!samePath(worktree, await realpath(worktree)) || !isInside(worktree, actualCwd)) refuse();
       update({ worktreePrepared: true, ...(!samePath(actualCwd, agentCwd) && { cwd: actualCwd }) });
     } catch (error) {
-      if (await rollbackPrepared(repo, worktree, refBranch, base)) {
+      if (await rollbackPrepared(repo, worktree, refBranch, base, id)) {
         update({ worktree: null, branch: null, cwd, worktreePrepared: false, cleaned: true });
       }
       throw error;
@@ -225,23 +242,25 @@ export function worktreeTools(git, env, jobsDir, gate) {
       refuse();
     }
     if (fields && dirStat) {
-      await assertOwnedWorktree(expected, realRepo, ref, {
-        fields, skipDirtyCheck: worktreePrepared === false, allowUnbound: worktreePrepared === false, signal,
-      });
-      await changeWorktree(realRepo, ['remove', ...(worktreePrepared === false ? ['--force'] : []), '--', expected], signal);
+      const missingGitFile = worktreePrepared === false && !(await statEntry(join(expected, '.git')));
+      if (missingGitFile) {
+        gate();
+        await removeIncompleteDir(realRepo, expected, worktreePrepared, signal, id);
+      } else {
+        await assertOwnedWorktree(expected, realRepo, ref, {
+          fields, skipDirtyCheck: worktreePrepared === false, allowUnbound: worktreePrepared === false, signal,
+        });
+        await changeWorktree(realRepo, ['remove', ...(worktreePrepared === false ? ['--force', '--force'] : []), '--', expected], signal);
+      }
     } else if (fields) {
       gate();
+      if (worktreePrepared === false) await unlockInitializing(realRepo, id, signal);
       await run(realRepo, ['worktree', 'prune'], signal);
     } else if (dirStat) {
       gate();
-      await removeIncompleteDir(realRepo, expected, worktreePrepared, signal);
+      await removeIncompleteDir(realRepo, expected, worktreePrepared, signal, id);
     }
-    if (!fields || !dirStat) {
-      return { cleaned: true, branchRetained: await retainOrDeleteBranch(realRepo, ref, base).catch(() => true) };
-    }
-    // Worktree directory is already removed; finish branch cleanup and receipt persistence best-effort.
-    const branchRetained = await retainOrDeleteBranch(realRepo, ref, base).catch(() => true);
-    return { cleaned: true, branchRetained };
+    return { cleaned: true, branchRetained: await retainOrDeleteBranch(realRepo, ref, base).catch(() => true) };
   }
 
   return { prepare, changes, cleanup };

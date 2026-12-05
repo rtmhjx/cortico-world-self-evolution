@@ -27,10 +27,11 @@ description: workspace_* 工具操作手册。第一次读改文件或跑命令�
 ## 可选的编码子代理
 仅当当前工具表包含 `workspace_subagent` 时使用；关闭时由主对话处理编码任务。
 1. 先执行 `workspace_subagent {"action":"detect"}` 查看已安装且获准的适配器。
-2. 派发：`workspace_subagent {"action":"spawn","agent":"codex","prompt":"修复解析错误并添加测试"}`。已有至少一个提交的 Git 仓库默认从 `HEAD` 创建隔离 worktree（未提交文件不会带入）；无提交或非 Git 目录如需共享目录运行，须显式传 `"isolateWorktree":false`。
+2. 派发：`workspace_subagent {"action":"spawn","agent":"codex","prompt":"修复解析错误并添加测试"}`。已有至少一个提交的 Git 仓库默认从 `HEAD` 创建隔离 worktree（未提交文件不会带入）；无提交的仓库或宿主无 Git 时如需共享目录运行，须显式传 `"isolateWorktree":false`。
 3. 保存 `subagentId`，结束本轮等 `workspace.subagent` 唤醒，不要轮询；取消用 `{"action":"cancel","id":"<subagentId>"}`。
 4. 唤醒后用 `{"action":"read","id":"<subagentId>"}` 核对 `state`、`code`、分支、文件变更与输出尾部，在交接目录验收成果。
 5. 先在 worktree 提交或迁出改动再调用 `{"action":"cleanup","id":"<subagentId>"}`；若报 `WORKTREE_DIRTY`，检查未提交、未跟踪与忽略文件。
+- 常见子代理报错：`SUBAGENT_UNAVAILABLE/NOT_ALLOWED` 先 `detect` 再换 `agent`；`WORKTREE_BUSY` 等终态；`WORKTREE_OWNERSHIP` 勿重试并报告用户。
 
 ## 报错 → 下一步
 | 看到 | 做 |
