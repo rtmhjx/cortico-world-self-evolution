@@ -4,13 +4,20 @@ All notable changes to `cortico-world-self-evolution` are documented in this fil
 
 ## [2.1.0] - 2026-12-05
 
-- Added opt-in `workspace_subagent` for bounded, asynchronous coding tasks. The five default tools are unchanged. Operators can select adapters, configure a custom executable, and set concurrency and timeouts in the bilingual WebUI.
-- Agent jobs use the durable completion queue and emit `workspace.subagent`. Git tasks can run in separate worktrees with saved handoffs and cleanup that preserves uncommitted files and branches with new commits.
-- File pages reject malformed UTF-8 at EOF and preserve embedded BOM characters. Byte offsets, version checks and atomic batch edits keep the existing tool contract.
-- Job notification acknowledgements respect receipt retention during delivery. Shutdown also records commands interrupted before spawn.
-- Permission changes take effect for cached handlers, pending launches and completion hints. OpenCode 1.x uses its in-process runner and 2.x uses a private server.
-- Isolated tasks validate the checked-out working directory. Cleanup checks Git's worktree registration, excludes active users and preserves a branch whose tip changes during cleanup.
-- Windows agent tasks share a per-task Job Object with their descendants. Linux reaps the agent process group when its leader exits. Scope startup and durable output tails retain bounded buffers with exact byte counts.
+### Added
+- **Opt-in asynchronous coding agents (`workspace_subagent` & `workspace.subagent`)**: Added `workspace_subagent` (`detect / spawn / list / read / cancel / cleanup`) behind dual `allowSubagent` and `execute` gates. Operators can enable adapters (`codex`, `claude`, `opencode`, `gemini`, `custom`), set concurrency (`1–16`) and timeouts, or configure a custom command JSON array in the bilingual WebUI.
+- **Git worktree isolation & completion handoffs**: Git repositories with a `HEAD` commit default to isolated worktrees under `<jobsDir>/worktrees/<id>` on `workspace/subagent-<id>`, capturing changed/untracked files, `diffShortstat`, branch/commit pointers, and bounded output tails for review before safe cleanup.
+- **Cross-platform process-tree supervision**: Windows agent tasks run under a per-task Job Object (`WindowsAgent.cs` compiled via `csc.exe`) to reap descendants on exit or cancellation; Linux reaps agent process groups and coordinates optional `systemd` user scopes.
+
+### Changed
+- **OpenCode runner detection & single-source subagent tails**: Added short-timeout probing to select OpenCode `--standalone` vs 1.x `run`, and eliminated duplicate 16 KiB output buffers/persistence on agent receipts while preserving exact `outputBytes`, `outputTail`, and `result.truncated`.
+- **Unified configuration limits & decoupled job persistence**: Consolidated parameter and schema bounds into a single `LIMITS` table (including `workspace_run.timeoutMs` maximum) and generalized `JobStore` / `CommandJobs` namespaces with injectable pinning and immutable receipt updates.
+- **Streamlined `ENV_PROMPT.md` and `SKILL.md`**: Folded coding agent status into the header line of `ENV_PROMPT.md` and updated `skills/workspace/SKILL.md` with subagent workflows and error codes within 80 lines.
+
+### Fixed
+- **Windows path, environment, and supervisor hardening**: Unified `SystemRoot` fallbacks, deduplicated Windows environment keys case-insensitively, normalized Git/worktree paths with `realpath`/`canonical` for 8.3 short-path compatibility, guarded `WindowsAgent.cs` command-line prefix slicing and handle cleanup, fixed cached supervisor `exe` recovery, and eliminated false `WORKSPACE_TERMINATION_UNVERIFIED` races on exit.
+- **Worktree lifecycle recovery & probe resilience**: Rolled back incomplete `prepare` worktrees and allowed safe cleanup of unregistered partial directories without leaking `WORKTREE_OWNERSHIP` deadlocks; added clear `WORKSPACE_CWD_NOT_FOUND` and `WORKSPACE_SUBAGENT_CWD_NOT_IN_HEAD` diagnostics; prevented `findExecutable` crashes on `ELOOP`/`ENAMETOOLONG`/`EINVAL`; and ensured non-worktree agent notices remain bounded by `JobStore.prune`.
+- **Linux scope signal & file paging edge cases**: Prevented `exit` cleanup from clobbering active `killTree` termination or racing `systemctl reset-failed`, suppressed `/proc/self/oom_score_adj` permission errors in containers, rejected malformed trailing UTF-8 sequences cleanly, preserved embedded BOM characters, and prevented immediate delivery delays for newly completed jobs behind retrying notices.
 
 ## [2.0.2] - 2026-12-04
 

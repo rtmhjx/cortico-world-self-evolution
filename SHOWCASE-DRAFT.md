@@ -6,7 +6,7 @@
 
 ### Project name / 作品名称
 
-`自我进化 / Self Evolution（cortico-world-self-evolution v1.0.0）`
+`自我进化 / Self Evolution（cortico-world-self-evolution v2.1.0）`
 
 ### Link / 链接
 
@@ -19,7 +19,9 @@
 
 ### What it is and how to use it / 是什么、怎么装、怎么用
 
-**收起多余的零碎扩展，把注意力还给模型。** 让 Cortico / Coopanion 桌宠真正长出手脚、走向 Super Agent 的自我进化底座 World（AGPL-3.0-or-later，兼容 Linux 与 Windows）：默认放开宿主全权限，支持带 `version` 校验的原子批改、SQLite 锁持久化异步后台长任务完工唤醒，并随包附带按需读取的中小模型防呆 `SKILL.md`。在扩展市场搜索 `cortico-world-self-evolution`（「自我进化」）或执行 `pnpm add cortico-world-self-evolution` 安装，在 `config.json` 启用 `worlds.workspace` 后，Bot 即可并发拉起专业编码子代理干重活、跨端接管浏览器/计划任务/备用机，并实现自主查日志排障与无人值守批量生产交付。
+**收起多余的零碎扩展，把注意力还给模型。** 让 Cortico / Coopanion 桌宠真正长出手脚、走向 Super Agent 的纯零依赖自我进化底座 World（AGPL-3.0-or-later，兼容 Linux 与 Windows）：默认提供 5 个工具（`workspace_read` / `workspace_write` / `workspace_edit` / `workspace_run` / `workspace_job`），支持带 `version` 校验的原子批改、SQLite 锁持久化异步后台作业与 `workspace.job` 完工自动唤醒，并随包附带按需读取的中小模型防呆 `SKILL.md`；开启 `allowSubagent` 后，还可通过 `workspace_subagent` 在独立 Git worktree 中异步调度本机编码 CLI（Codex / Claude Code / OpenCode / Gemini CLI / 自定义命令），完工由 `workspace.subagent` 唤醒主会话验收交接并安全清理 worktree。
+
+在扩展市场搜索 `cortico-world-self-evolution`（「自我进化」）或执行 `pnpm add cortico-world-self-evolution` 安装，在 WebUI「World → 自我进化」或 `config.json` 启用 `worlds.workspace` 即可使用。
 
 ### Where / 想上哪个
 
@@ -28,9 +30,10 @@
 ### Screenshots or video (optional) / 截图或视频(选填)
 
 <!-- 提交 Issue 时可按需拖入以下脱敏素材（非必填）：
-1. 扩展市场搜索「自我进化 / Self Evolution」卡片截图
-2. 主对话通过 workspace_run(waitMs: 0) 并发调度子代理并在 workspace.job 唤醒验收的实录截图
-3. 后台流水线实测通过与测试全绿截图
+1. 扩展市场搜索「自我进化 / Self Evolution」卡片及 WebUI 声明式配置页截图
+2. 主对话通过 workspace_run(waitMs: 0) 与 workspace.job 完工唤醒的后台任务实录截图
+3. 开启 workspace_subagent 后在独立 Git worktree 派发编码任务、回读交接摘要并清理的实录截图
+4. Linux 与 Windows 双平台 node --test 全绿截图
 -->
 
 ### Permission / 授权
