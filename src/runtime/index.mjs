@@ -1,195 +1,86 @@
-import { readFile, realpath, stat } from 'node:fs/promises';
-import { isAbsolute, resolve } from 'node:path';
+import { DEFAULT_WAIT_LIMIT, defaultWait, PERMS, validWaitLimit } from '../config.mjs';
+import { getWorkspaceSpecs } from '../tool-specs.mjs';
 import { CommandJobs } from './command-jobs.mjs';
-import {
-  applyEdits, atomicReplace, createExclusive, decodePage, isInside,
-  isProtectedPath, listDirectory, readByteRange, resolveCanonicalPath,
-  resolveProtectedRoots, statTarget, withPathLock,
-} from './files.mjs';
+import { fileTools } from './files.mjs';
+import { resolveFromRoot, workspacePaths } from './paths.mjs';
 import { executeCommand } from './process.mjs';
 import { resolveWorkspaceShell, scriptArguments } from './shell.mjs';
 
-export { resolveWorkspaceShell };
-
 const MAX_TIMEOUT_MS = 2 ** 31 - 1;
-const READ_CONFLICT = 'WORKSPACE_REVISION_CONFLICT: Read this file again at offset 0 without version to get its current version.';
 
-export async function openWorkspace({
-  root, jobsDir, maxWaitMs = 600000, unrestricted, mode,
-  permissions = new Set(['read', 'write', 'execute']), protectedPaths = [],
-  loginShell = true, isolateScope, envDenylist = [], processEnv,
-  isCurrent = () => true, onJobComplete, onJobError,
-}) {
-  if (!Number.isSafeInteger(maxWaitMs) || maxWaitMs < 0 || maxWaitMs > 3600000) {
-    throw new TypeError('maxWaitMs must be a safe integer between 0 and 3600000');
-  }
-  const isUnrestricted = unrestricted ?? (mode ? mode === 'danger-full-access' : true);
-  const perms = permissions instanceof Set ? permissions : new Set(permissions);
-  const workspace = await realpath(root);
-  if (!(await stat(workspace)).isDirectory()) throw new Error('WORKSPACE_NOT_DIRECTORY');
-  const protectedRoots = await resolveProtectedRoots(protectedPaths, processEnv ?? process.env);
-
-  const active = new Map();
-  const jobs = perms.has('execute') && jobsDir
-    ? new CommandJobs({ directory: jobsDir, notify: onJobComplete, onError: onJobError, maxWaitMs })
-    : null;
-  let closed = false;
-  let disposing;
-
-  function dispose() {
-    if (disposing) return disposing;
-    closed = true;
-    return (disposing = (async () => {
-      const jobsClosing = jobs?.close();
-      for (const controller of active.values()) controller.abort();
-      await jobsClosing;
-      await Promise.allSettled([...active.keys()]);
-    })());
-  }
-
-  function ensureActive(operation, context) {
-    if (closed) throw new Error('WORKSPACE_CLOSED');
-    if (!isCurrent()) throw new Error('WORKSPACE_UNAVAILABLE');
-    if (!perms.has(operation)) throw new Error('WORKSPACE_PERMISSION_DENIED');
-    context?.signal?.throwIfAborted();
-  }
-
-  async function targetFor(path, operation, context) {
-    ensureActive(operation, context);
-    if (typeof path !== 'string' || !path.trim()) throw new TypeError('path is required');
-    const raw = isAbsolute(path) ? resolve(path) : resolve(workspace, path);
-    const targetKey = await resolveCanonicalPath(raw);
-    if (!isUnrestricted && !isInside(workspace, targetKey)) throw new Error('WORKSPACE_PATH_OUTSIDE');
-    if (operation === 'write' && isProtectedPath(targetKey, protectedRoots)) {
-      throw new Error('WORKSPACE_PROTECTED_PATH: path is protected by the host configuration.');
-    }
-    context?.signal?.throwIfAborted();
-    return targetKey;
-  }
-
-  const defaultWaitMs = Math.min(60000, maxWaitMs);
+function commandTools(jobs, cwdFor, { maxWaitMs, processEnv, envDenylist, isolateScope, loginShell }) {
   const shell = resolveWorkspaceShell(processEnv);
-
-  const rawHandlers = {
-    async workspace_read({ path, offset = 0, limit = 65536, version } = {}, context) {
-      if (!Number.isSafeInteger(offset) || offset < 0) throw new TypeError('offset must be a non-negative safe integer in bytes');
-      if (!Number.isSafeInteger(limit) || limit < 4 || limit > 262144) throw new TypeError('limit must be an integer from 4 to 262144 bytes');
-      if (version !== undefined && (typeof version !== 'string' || !version)) throw new TypeError('version must be a non-empty string');
-      const targetKey = await targetFor(path, 'read', context);
-      const before = await statTarget(targetKey, context?.signal);
-      if (!before) throw new Error(`WORKSPACE_NOT_FOUND: ${path}`);
-      if (before.type === 'directory') return JSON.stringify(await listDirectory(targetKey, context?.signal));
-      if (before.type !== 'file') throw new Error('WORKSPACE_NOT_FILE');
-      if (version !== undefined && version !== before.version) throw new Error(READ_CONFLICT);
-      if (offset > before.size) throw new RangeError('Read offset exceeds file size');
-      const bytes = await readByteRange(targetKey, offset, Math.min(limit, before.size - offset), context?.signal);
-      const after = await statTarget(targetKey, context?.signal);
-      if (!after || before.version !== after.version) throw new Error(READ_CONFLICT);
-      if (bytes.includes(0)) throw new Error('WORKSPACE_BINARY_FILE');
-      const { text, length } = decodePage(bytes);
-      return JSON.stringify({ text, version: after.version, nextOffset: offset + length, complete: offset + length === after.size });
-    },
-
-    async workspace_write({ path, text, version } = {}, context) {
-      if (typeof text !== 'string') throw new TypeError('text must be a UTF-8 string');
-      if (version !== undefined && (typeof version !== 'string' || !version)) throw new TypeError('version must be a non-empty string');
-      const targetKey = await targetFor(path, 'write', context);
-      return withPathLock(targetKey, async () => {
-        context?.signal?.throwIfAborted();
-        if (version === undefined) {
-          await createExclusive(targetKey, text, context?.signal);
-          return JSON.stringify({ version: (await statTarget(targetKey, context?.signal)).version, created: true });
-        }
-        const before = await statTarget(targetKey, context?.signal);
-        if (!before || before.type !== 'file' || before.version !== version) throw new Error(READ_CONFLICT);
-        await atomicReplace(targetKey, text, context?.signal);
-        return JSON.stringify({ version: (await statTarget(targetKey, context?.signal)).version, created: false });
-      });
-    },
-
-    async workspace_edit({ path, version, edits, oldString, newString } = {}, context) {
-      if (typeof version !== 'string' || !version) throw new TypeError('version is required');
-      let list = edits;
-      if (list !== undefined) {
-        if (!Array.isArray(list) || !list.length || oldString !== undefined || newString !== undefined) {
-          throw new TypeError('provide a non-empty edits array (do not mix with oldString/newString)');
-        }
-      } else if (typeof oldString === 'string' && oldString.length > 0 && typeof newString === 'string') {
-        list = [{ oldString, newString }];
-      } else {
-        throw new TypeError('edits must be a non-empty array of { oldString, newString }');
-      }
-      const targetKey = await targetFor(path, 'write', context);
-      return withPathLock(targetKey, async () => {
-        context?.signal?.throwIfAborted();
-        const before = await statTarget(targetKey, context?.signal);
-        if (!before || before.type !== 'file' || before.version !== version) throw new Error(READ_CONFLICT);
-        const bytes = await readFile(targetKey, { signal: context?.signal });
-        if (bytes.includes(0)) throw new Error('WORKSPACE_BINARY_FILE');
-        let original;
-        try { original = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes); }
-        catch { throw new Error('WORKSPACE_INVALID_UTF8: file is not valid UTF-8'); }
-        const content = applyEdits(original, list);
-        if (content === original) return JSON.stringify({ version: before.version, replacements: list.length, unchanged: true });
-        await atomicReplace(targetKey, content, context?.signal);
-        return JSON.stringify({ version: (await statTarget(targetKey, context?.signal)).version, replacements: list.length });
-      });
-    },
-
-    async workspace_run({ script, command, args, cwd, timeoutMs, waitMs = defaultWaitMs } = {}, context) {
-      ensureActive('execute', context);
-      const hasScript = script !== undefined;
-      if (hasScript === (command !== undefined || args !== undefined)) {
+  return {
+    async workspace_run({ script, command, args, cwd, timeoutMs, waitMs = defaultWait(maxWaitMs) }, signal) {
+      const scripted = script !== undefined;
+      if (scripted === (command !== undefined || args !== undefined)) {
         throw new TypeError('Pass either script or command (+ optional args), not both');
       }
-      if (hasScript && (typeof script !== 'string' || !script.length)) throw new TypeError('script must be a non-empty string');
-      const resolvedArgs = hasScript ? undefined : (args ?? []);
-      if (!hasScript && (typeof command !== 'string' || !command.length ||
-          !Array.isArray(resolvedArgs) || !resolvedArgs.every(arg => typeof arg === 'string'))) {
+      if (scripted && (typeof script !== 'string' || !script)) throw new TypeError('script must be a non-empty string');
+      args ??= [];
+      if (!scripted && (typeof command !== 'string' || !command || !Array.isArray(args) || !args.every(a => typeof a === 'string'))) {
         throw new TypeError('command must be a non-empty string and args must be an array of strings');
       }
       if (timeoutMs !== undefined && (!Number.isSafeInteger(timeoutMs) || timeoutMs < 100 || timeoutMs > MAX_TIMEOUT_MS)) {
         throw new TypeError(`timeoutMs must be an integer from 100 to ${MAX_TIMEOUT_MS}`);
       }
-      let execCwd = workspace;
-      if (cwd !== undefined) {
-        if (typeof cwd !== 'string' || !cwd.trim()) throw new TypeError('cwd must be a non-empty string');
-        execCwd = isUnrestricted ? (isAbsolute(cwd) ? resolve(cwd) : resolve(workspace, cwd)) : await targetFor(cwd, 'read', context);
-      }
-      const execCommand = hasScript ? shell : command;
-      const preview = (hasScript ? script : [command, ...resolvedArgs].join(' ')).replace(/\s+/g, ' ').trim().slice(0, 120);
-      const execute = async (signal, onChunk) => {
-        const prepared = hasScript ? scriptArguments(script, { loginShell }) : { args: resolvedArgs, cleanup: async () => {} };
+      const directory = await cwdFor(cwd);
+      const preview = (scripted ? script : [command, ...args].join(' ')).replace(/\s+/g, ' ').trim().slice(0, 120);
+      const executable = scripted ? shell : command;
+      async function execute(runSignal, onChunk) {
+        const prepared = scripted ? scriptArguments(script, { loginShell }) : { args };
         try {
-          return await executeCommand([execCommand, ...prepared.args], {
-            cwd: execCwd, processEnv, envDenylist, isolateScope, timeoutMs, signal, onChunk,
+          return await executeCommand([executable, ...prepared.args], {
+            cwd: directory, processEnv, envDenylist, isolateScope, timeoutMs, signal: runSignal, onChunk,
           });
-        } finally { await prepared.cleanup(); }
-      };
-      return jobs ? jobs.run({ command: execCommand, preview }, waitMs, context?.signal, execute) : execute(context?.signal);
+        } finally { await prepared.cleanup?.(); }
+      }
+      return jobs ? jobs.run({ command: executable, preview }, waitMs, signal, execute) : execute(signal);
     },
-
-    async workspace_job({ action, id } = {}, context) {
-      ensureActive('execute', context);
+    workspace_job(args) {
       if (!jobs) throw new Error('WORKSPACE_JOBS_UNAVAILABLE');
-      return JSON.stringify(jobs.operate({ action, id }));
+      return jobs.operate(args);
     },
   };
+}
 
-  const allowed = [
-    ...(perms.has('read') ? ['workspace_read'] : []),
-    ...(perms.has('write') ? ['workspace_write', 'workspace_edit'] : []),
-    ...(perms.has('execute') ? ['workspace_run', 'workspace_job'] : []),
-  ];
-  const handlers = new Map(allowed.map(name => [name, async (args, context = {}) => {
-    if (closed) throw new Error('WORKSPACE_CLOSED');
+export async function openWorkspace(options) {
+  const { mode, unrestricted = !mode || mode === 'danger-full-access', maxWaitMs = DEFAULT_WAIT_LIMIT,
+    jobsDir, isCurrent = () => true, onJobComplete, onJobError } = options;
+  if (!validWaitLimit(maxWaitMs)) throw new TypeError('maxWaitMs must be a safe integer between 0 and 3600000');
+  const permissions = new Set(options.permissions ?? PERMS);
+  const paths = await workspacePaths({ ...options, unrestricted });
+  function cwdFor(cwd) {
+    if (cwd === undefined) return paths.root;
+    if (typeof cwd !== 'string' || !cwd.trim()) throw new TypeError('cwd must be a non-empty string');
+    if (unrestricted) return resolveFromRoot(paths.root, cwd);
+    if (!permissions.has('read')) throw new Error('WORKSPACE_PERMISSION_DENIED');
+    return paths.target(cwd);
+  }
+  const jobs = permissions.has('execute') && jobsDir
+    ? new CommandJobs({ directory: jobsDir, notify: onJobComplete, onError: onJobError, maxWaitMs })
+    : null;
+  const tools = { ...fileTools(paths.target), ...commandTools(jobs, cwdFor, { ...options, maxWaitMs }) };
+  const shutdown = new AbortController();
+  const pending = new Set();
+  let closing;
+
+  const handlers = new Map(getWorkspaceSpecs({ permissions }).map(({ name }) => [name, async (args = {}, context) => {
+    if (shutdown.signal.aborted) throw new Error('WORKSPACE_CLOSED');
     if (!isCurrent()) throw new Error('WORKSPACE_UNAVAILABLE');
-    const controller = new AbortController();
-    const signal = context?.signal ? AbortSignal.any([context.signal, controller.signal]) : controller.signal;
-    const op = Promise.resolve().then(() => rawHandlers[name](args, { ...context, signal }));
-    active.set(op, controller);
-    try { return await op; } finally { active.delete(op); }
+    const signal = context?.signal ? AbortSignal.any([shutdown.signal, context.signal]) : shutdown.signal;
+    signal.throwIfAborted();
+    const op = tools[name](args, signal);
+    pending.add(op);
+    try { return JSON.stringify(await op); } finally { pending.delete(op); }
   }]));
-
+  function dispose() {
+    if (!closing) {
+      const jobsClosing = jobs?.close();
+      shutdown.abort();
+      closing = Promise.all([jobsClosing, Promise.allSettled(pending)]).then(() => {});
+    }
+    return closing;
+  }
   return { handlers, jobs, dispose };
 }

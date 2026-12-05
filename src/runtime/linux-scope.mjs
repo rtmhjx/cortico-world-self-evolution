@@ -1,5 +1,8 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { promisify } from 'node:util';
+
+const exec = promisify(execFile);
 
 const scopeLauncher = String.raw`
 printf '%s\n' "$1" > /proc/self/oom_score_adj || :
@@ -44,12 +47,11 @@ export function classifyExitDiagnostic({ code, signal, reason = null, scopeResul
   return { diagnostic: null };
 }
 
-export function systemdCommand(file, args, env) {
-  return new Promise(resolve => {
-    execFile(file, args, { env, timeout: 800, killSignal: 'SIGKILL', maxBuffer: 8192 }, (error, stdout) => {
-      resolve(error ? null : stdout.trim());
-    });
-  });
+export async function systemdCommand(file, args, env) {
+  try {
+    const { stdout } = await exec(file, args, { env, timeout: 800, killSignal: 'SIGKILL', maxBuffer: 8192 });
+    return stdout.trim();
+  } catch { return null; }
 }
 
 export async function findSystemdRun() {

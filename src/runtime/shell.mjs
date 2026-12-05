@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, writeFileSync } from 'node:fs';
-import { unlink } from 'node:fs/promises';
+import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, isAbsolute, join } from 'node:path';
 
@@ -24,7 +24,7 @@ export function resolveWorkspaceShell(env = process.env) {
 }
 
 export function scriptArguments(script, { platform = process.platform, loginShell = true, tmpDir = tmpdir() } = {}) {
-  if (platform !== 'win32') return { args: [loginShell ? '-lc' : '-c', script], cleanup: async () => {} };
+  if (platform !== 'win32') return { args: [loginShell ? '-lc' : '-c', script] };
   const source = [
     '$ProgressPreference = \'SilentlyContinue\'',
     '[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)',
@@ -32,14 +32,15 @@ export function scriptArguments(script, { platform = process.platform, loginShel
     script,
     'if (-not $?) { if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1 }',
   ].join('\n');
+  const flags = ['-NoLogo', '-NoProfile', '-NonInteractive'];
   const encoded = Buffer.from(source, 'utf16le').toString('base64');
   if (encoded.length <= 30000) {
-    return { args: ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], cleanup: async () => {} };
+    return { args: [...flags, '-EncodedCommand', encoded] };
   }
   const ps1Path = join(tmpDir, `cortico-ws-${randomUUID()}.ps1`);
-  writeFileSync(ps1Path, '\ufeff' + source, { encoding: 'utf8', mode: 0o600 });
+  writeFileSync(ps1Path, '\ufeff' + source, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
   return {
-    args: ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', ps1Path],
-    cleanup: async () => { await unlink(ps1Path).catch(() => {}); },
+    args: [...flags, '-ExecutionPolicy', 'Bypass', '-File', ps1Path],
+    cleanup: () => rm(ps1Path, { force: true }),
   };
 }

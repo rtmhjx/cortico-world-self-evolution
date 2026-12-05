@@ -1,47 +1,11 @@
 import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { stat } from 'node:fs/promises';
 import { join } from 'node:path';
+import { createCapture } from './output.mjs';
 import { buildIsolatedCommand, classifyExitDiagnostic, findSystemdRun, systemdCommand } from './linux-scope.mjs';
 
 let systemdRun;
-
-export function createCapture(head = 4000, tail = 12000) {
-  const first = [];
-  let firstLen = 0;
-  let last = Buffer.alloc(0);
-  let total = 0;
-  return {
-    push(chunk) {
-      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
-      if (!buf.length) return;
-      total += buf.length;
-      let rest = buf;
-      if (firstLen < head) {
-        const part = Buffer.from(rest.subarray(0, head - firstLen));
-        first.push(part);
-        firstLen += part.length;
-        rest = rest.subarray(part.length);
-      }
-      if (rest.length) {
-        last = rest.length >= tail ? Buffer.from(rest.subarray(-tail)) : Buffer.concat([last.subarray(-(tail - rest.length)), rest]);
-      }
-    },
-    get bytes() { return total; },
-    tailText(n = 4000) {
-      if (!total || n <= 0) return '';
-      if (last.length >= n) return last.subarray(-n).toString('utf8');
-      const h = Buffer.concat(first);
-      return (last.length ? Buffer.concat([h, last]) : h).subarray(-n).toString('utf8');
-    },
-    result() {
-      const h = Buffer.concat(first);
-      const omitted = total - h.length - last.length;
-      return omitted > 0
-        ? { output: `${h.toString('utf8')}\n[… ${omitted} bytes omitted …]\n${last.toString('utf8')}`, truncated: true }
-        : { output: Buffer.concat([h, last]).toString('utf8'), truncated: false };
-    },
-  };
-}
 
 export function killTree(child, { unit, processEnv } = {}) {
   const scopeStop = unit && systemdCommand('systemctl', ['--user', 'stop', unit, '--no-block'], processEnv);
@@ -63,14 +27,28 @@ export function killTree(child, { unit, processEnv } = {}) {
 
 function buildSpawnEnv(processEnv, envDenylist) {
   if (!envDenylist?.length) return processEnv;
-  const base = { ...(processEnv ?? process.env) };
-  if (process.platform === 'win32') {
-    const blocked = new Set(envDenylist.map(k => k.toUpperCase()));
-    for (const key of Object.keys(base)) if (blocked.has(key.toUpperCase())) delete base[key];
-  } else {
-    for (const key of envDenylist) delete base[key];
+  const normalize = key => process.platform === 'win32' ? key.toUpperCase() : key;
+  const blocked = new Set(envDenylist.map(normalize));
+  return Object.fromEntries(Object.entries(processEnv ?? process.env).filter(([k]) => !blocked.has(normalize(k))));
+}
+
+function captureOutput(child, unit, onChunk) {
+  const capture = createCapture();
+  let scopeStarted = false;
+  let unconfirmed = [];
+  child.stdio[3]?.once('data', () => {
+    scopeStarted = true;
+    for (const chunk of unconfirmed) onChunk?.(chunk);
+    unconfirmed = [];
+  });
+  for (const stream of [child.stdout, child.stderr]) {
+    stream.on('data', chunk => {
+      capture.push(chunk);
+      if (onChunk && unit && !scopeStarted) unconfirmed.push(chunk);
+      else onChunk?.(chunk);
+    });
   }
-  return base;
+  return () => ({ scopeStarted, ...capture.result() });
 }
 
 export async function spawnCommand(wrapped, { cwd, processEnv, envDenylist, timeoutMs, signal, onChunk } = {}) {
@@ -85,24 +63,10 @@ export async function spawnCommand(wrapped, { cwd, processEnv, envDenylist, time
   const env = buildSpawnEnv(processEnv, envDenylist);
   const child = spawn(wrapped.argv[0], wrapped.argv.slice(1), {
     cwd, stdio: unit ? ['ignore', 'pipe', 'pipe', 'pipe'] : ['ignore', 'pipe', 'pipe'],
-    ...(env ? { env } : {}), detached: process.platform !== 'win32', windowsHide: true,
+    env, detached: process.platform !== 'win32', windowsHide: true,
   });
 
-  const capture = createCapture();
-  let scopeStarted = false;
-  let unconfirmed = [];
-  child.stdio[3]?.once('data', () => {
-    scopeStarted = true;
-    for (const chunk of unconfirmed) onChunk?.(chunk);
-    unconfirmed = [];
-  });
-  for (const stream of [child.stdout, child.stderr]) {
-    stream.on('data', chunk => {
-      capture.push(chunk);
-      if (unit && !scopeStarted) unconfirmed.push(chunk);
-      else onChunk?.(chunk);
-    });
-  }
+  const output = captureOutput(child, unit, onChunk);
 
   let reason = null;
   let termination;
@@ -116,28 +80,26 @@ export async function spawnCommand(wrapped, { cwd, processEnv, envDenylist, time
   if (signal?.aborted) onAbort();
   const timer = timeoutMs === undefined ? undefined : setTimeout(() => stop('timeout'), timeoutMs);
 
-  let exit;
+  let code, exitSignal;
   try {
-    exit = await new Promise((resolve, reject) => {
-      child.once('error', error => {
-        if (unit && !child.pid && ['ENOENT', 'EACCES'].includes(error.code)) return;
-        if (error?.code === 'ENOENT' || (process.platform === 'win32' && error?.code === 'EINVAL')) {
-          const hint = process.platform === 'win32' ? ' On Windows, npm/npx/yarn/pnpm and *.cmd/*.bat need script mode.' : '';
-          return reject(new Error(`WORKSPACE_COMMAND_NOT_FOUND: ${wrapped.argv[0]}.${hint}`, { cause: error }));
-        }
-        reject(error);
-      });
-      child.once('close', (code, sig) => resolve({ code, signal: sig }));
+    [code, exitSignal] = await once(child, 'close').catch(error => {
+      if (unit && !child.pid && ['ENOENT', 'EACCES'].includes(error.code)) return [error.errno, null];
+      if (error.code === 'ENOENT' || (process.platform === 'win32' && error.code === 'EINVAL')) {
+        const hint = process.platform === 'win32' ? ' On Windows, npm/npx/yarn/pnpm and *.cmd/*.bat need script mode.' : '';
+        throw new Error(`WORKSPACE_COMMAND_NOT_FOUND: ${wrapped.argv[0]}.${hint}`, { cause: error });
+      }
+      throw error;
     });
     if (termination && !await termination) throw new Error('WORKSPACE_TERMINATION_UNVERIFIED');
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener('abort', onAbort);
   }
-  return { ...exit, reason, scopeStarted, ...capture.result() };
+  return { code, signal: exitSignal, reason, ...output() };
 }
 
-export async function executeCommand(argv, { cwd, processEnv, envDenylist, isolateScope, timeoutMs, signal, onChunk } = {}) {
+export async function executeCommand(argv, options = {}) {
+  const { processEnv, isolateScope, timeoutMs, signal } = options;
   signal?.throwIfAborted();
   const env = processEnv ?? process.env;
   const wantScope = process.platform === 'linux' && (isolateScope ?? (env.TINA_WORKSPACE_ISOLATE_SCOPE === '1'));
@@ -145,7 +107,7 @@ export async function executeCommand(argv, { cwd, processEnv, envDenylist, isola
   const scoped = wantScope ? buildIsolatedCommand(argv, { env, isolateScope: true, ...await (systemdRun ??= findSystemdRun()) }) : unscoped;
 
   const startedAt = performance.now();
-  let result = await spawnCommand(scoped, { cwd, processEnv, envDenylist, timeoutMs, signal, onChunk });
+  let result = await spawnCommand(scoped, options);
   let scopeResult;
   let enforcement;
   if (scoped.unitName) {
@@ -160,7 +122,7 @@ export async function executeCommand(argv, { cwd, processEnv, envDenylist, isola
       if (signal?.aborted) result.reason = 'aborted';
       else if (remaining !== undefined && remaining <= 0) result.reason = 'timeout';
       else {
-        result = await spawnCommand(unscoped, { cwd, processEnv, envDenylist, timeoutMs: remaining, signal, onChunk });
+        result = await spawnCommand(unscoped, { ...options, timeoutMs: remaining });
         enforcement = undefined;
         scopeResult = undefined;
       }
@@ -168,8 +130,8 @@ export async function executeCommand(argv, { cwd, processEnv, envDenylist, isola
   }
   const { code, signal: exitSignal, reason, output, truncated } = result;
   const { diagnostic, ...oom } = classifyExitDiagnostic({ code, signal: exitSignal, reason, scopeResult });
-  return JSON.stringify({
+  return {
     code, signal: exitSignal, reason, ...(enforcement ? { enforcement } : {}),
     output, truncated, ...oom, ...(diagnostic ? { diagnostic } : {}),
-  });
+  };
 }

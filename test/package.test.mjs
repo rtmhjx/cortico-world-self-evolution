@@ -1,37 +1,19 @@
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { readdir, readFile } from 'node:fs/promises';
+import { glob, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 
 const repoRoot = fileURLToPath(new URL('..', import.meta.url));
 
-async function collectMjsFiles(dir) {
-  const entries = await readdir(dir, { withFileTypes: true });
-  const files = [];
-  for (const entry of entries) {
-    const full = join(dir, entry.name);
-    if (entry.isDirectory()) files.push(...await collectMjsFiles(full));
-    else if (entry.isFile() && entry.name.endsWith('.mjs')) files.push(full);
-  }
-  return files;
-}
-
 function extractImportSpecifiers(source) {
   const cleaned = source
     .replace(/\/\*[\s\S]*?\*\//g, '')
     .replace(/^\s*\/\/.*$/gm, '');
-  const specifiers = [];
   const staticRe = /\b(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"]([^'"]+)['"]/g;
   const dynamicRe = /\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
-  for (const re of [staticRe, dynamicRe]) {
-    let match;
-    while ((match = re.exec(cleaned)) !== null) {
-      specifiers.push(match[1]);
-    }
-  }
-  return specifiers;
+  return [staticRe, dynamicRe].flatMap(re => Array.from(cleaned.matchAll(re), match => match[1]));
 }
 
 test('T-pkg: package.json aligns with Cortina spec, has zero third-party deps, and src only imports node:/relative modules', async () => {
@@ -57,7 +39,7 @@ test('T-pkg: package.json aligns with Cortina spec, has zero third-party deps, a
   assert.equal(pkg.dependencies, undefined);
   assert.equal(pkg.devDependencies, undefined);
   assert.equal(pkg.optionalDependencies, undefined);
-  assert.ok(!pkg.keywords.includes('d' + 'sh'));
+  assert.ok(!pkg.keywords.includes('dsh'));
   assert.ok(!pkg.files.includes('npm-shrinkwrap.json'));
   assert.doesNotMatch(pkg.description, /sub-agent/i);
   assert.doesNotMatch(pkg.cortico.locales.zh.description, /子代理协同/);
@@ -65,10 +47,10 @@ test('T-pkg: package.json aligns with Cortina spec, has zero third-party deps, a
   assert.equal(existsSync(join(repoRoot, 'npm-shrinkwrap.json')), false);
   assert.equal(existsSync(join(repoRoot, 'node_modules')), false);
 
-  const srcFiles = await collectMjsFiles(join(repoRoot, 'src'));
+  const srcFiles = await Array.fromAsync(glob('src/**/*.mjs', { cwd: repoRoot }));
   assert.ok(srcFiles.length > 0);
   for (const file of srcFiles) {
-    const content = await readFile(file, 'utf8');
+    const content = await readFile(join(repoRoot, file), 'utf8');
     const specifiers = extractImportSpecifiers(content);
     for (const spec of specifiers) {
       assert.ok(

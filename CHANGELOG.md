@@ -2,6 +2,11 @@
 
 All notable changes to `cortico-world-self-evolution` are documented in this file.
 
+## [Unreleased]
+
+- File pages reject malformed UTF-8 at EOF and preserve embedded BOM characters. Byte offsets, version checks and atomic batch edits keep the existing tool contract.
+- Job notification acknowledgements respect receipt retention during delivery. Shutdown also records commands interrupted before spawn.
+
 ## [2.0.2] - 2026-12-04
 
 ### Added

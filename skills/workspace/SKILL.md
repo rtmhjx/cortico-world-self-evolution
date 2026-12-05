@@ -14,7 +14,7 @@ description: workspace_* 工具操作手册。第一次读改文件或跑命令�
 
 ## 最小示例
 - 读文件：`workspace_read {"path":"src/app.js"}` → 返回 `text`、`version`、`nextOffset`、`complete`
-- 续读：`workspace_read {"path":"src/app.js","offset":65536}`（`complete: true` 表示已读完）
+- 续读：`workspace_read {"path":"src/app.js","offset":65536}`（示例假定上一页的 `nextOffset` 为 65536。请传实际返回值，`complete: true` 表示已读完）
 - 看目录：`workspace_read {"path":"src"}`
 - 改一处或多处（都用 edits）：
   `workspace_edit {"path":"src/app.js","version":"<read 返回的 version>","edits":[{"oldString":"const port = 3000;","newString":"const port = 8080;"}]}`

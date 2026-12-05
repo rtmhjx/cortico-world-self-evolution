@@ -1,21 +1,13 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import test from 'node:test';
-import { openWorkspace } from '../src/runtime/index.mjs';
+import { makeWorkspace } from '../test-support/workspace.mjs';
 
 test('paging errors identify the bad argument and preserve versioned and unversioned seeks', async t => {
-  const root = await mkdtemp(join(tmpdir(), 'workspace-paging-'));
-  let runtime;
-  t.after(async () => {
-    await runtime?.dispose();
-    await rm(root, { recursive: true, force: true });
-  });
-  runtime = await openWorkspace({ root, permissions: new Set(['read', 'write']) });
-  const handler = runtime.handlers.get('workspace_read');
+  const { root, invoke } = await makeWorkspace(t, { permissions: ['read'] });
   const path = '分页.txt';
-  const read = async args => JSON.parse(await handler({ path, ...args }));
+  const read = args => invoke('workspace_read', { path, ...args });
   await writeFile(join(root, path), 'abc你defghijkl');
 
   const first = await read({ limit: 4 });
@@ -44,4 +36,46 @@ test('paging errors identify the bad argument and preserve versioned and unversi
   const fresh = await read({ offset: 0 });
   assert.equal(fresh.text, 'updated');
   assert.notEqual(fresh.version, first.version);
+});
+
+test('every UTF-8 boundary is seekable without a version, including a BOM inside the file', async t => {
+  const { root, invoke } = await makeWorkspace(t);
+  const path = 'unicode';
+  const content = 'aé你😀\uFEFFz';
+  await writeFile(join(root, path), '\uFEFF' + content);
+  const read = args => invoke('workspace_read', { path, ...args });
+  let offset = 3;
+  for (const char of content) {
+    const suffix = Buffer.from('\uFEFF' + content).subarray(offset).toString();
+    assert.equal((await read({ offset })).text, suffix);
+    for (let n = 1; n < Buffer.byteLength(char); n++) {
+      await assert.rejects(read({ offset: offset + n }), /WORKSPACE_INVALID_UTF8/);
+    }
+    offset += Buffer.byteLength(char);
+  }
+  for (let limit = 4; limit <= 8; limit++) {
+    let cursor = 0, text = '';
+    for (;;) {
+      const page = await read({ offset: cursor, limit });
+      text += page.text;
+      assert.ok(page.nextOffset > cursor);
+      cursor = page.nextOffset;
+      if (page.complete) break;
+    }
+    assert.equal(cursor, offset);
+    assert.equal(text, content);
+  }
+  assert.deepEqual(await read({ offset }), { ...(await read({ offset: 0 })), text: '', nextOffset: offset });
+});
+
+test('malformed final sequences, invalid interior bytes and binary data fail on the affected page', async t => {
+  const { root, invoke } = await makeWorkspace(t);
+  const path = 'bytes';
+  for (const [tail, error] of [[[0xe2, 0x82], /WORKSPACE_INVALID_UTF8/], [[0xff, 0x41], /WORKSPACE_INVALID_UTF8/], [[0], /WORKSPACE_BINARY_FILE/]]) {
+    await writeFile(join(root, path), Buffer.from([65, 66, 67, ...tail]));
+    await assert.rejects(invoke('workspace_read', { path }), error);
+  }
+  await writeFile(join(root, path), '');
+  const page = await invoke('workspace_read', { path });
+  assert.deepEqual([page.text, page.nextOffset, page.complete], ['', 0, true]);
 });

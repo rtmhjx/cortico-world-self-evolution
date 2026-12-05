@@ -1,12 +1,12 @@
 import { basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { defaults, ID, safeSettings, settings, workspaceConfigGroups } from './config.mjs';
-import { isInside } from './runtime/files.mjs';
+import { defaults, ID, settings } from './config.mjs';
+import { isInside } from './runtime/paths.mjs';
 import { resolveWorkspaceShell } from './runtime/shell.mjs';
 import { getWorkspaceSpecs } from './tool-specs.mjs';
+import { workspaceWebUi } from './web-ui.mjs';
 
 const skillPath = fileURLToPath(new URL('../skills/workspace/SKILL.md', import.meta.url));
-const envPromptPath = fileURLToPath(new URL('../ENV_PROMPT.md', import.meta.url));
 
 const TOOL_SUMMARIES = {
   workspace_read: {
@@ -46,20 +46,6 @@ function envToolLine(name, shellName) {
   return `- \`workspace_run\`：以宿主账户权限运行本机命令或外部 CLI（${scriptHint}无管道或含引号中文参数优先用 \`command\` + \`args\`）；耗时任务传 \`waitMs: 0\` 后立即结束本轮等待 \`workspace.job\` 事件唤醒，严禁轮询。`;
 }
 
-function declaredTools(cfg) {
-  return getWorkspaceSpecs({
-    unrestricted: cfg.unrestricted,
-    maxWaitMs: cfg.maxWaitMs,
-    permissions: cfg.permissions,
-  });
-}
-
-function canReadSkill(cfg) {
-  if (!cfg.permissions.has('read')) return false;
-  if (cfg.unrestricted) return true;
-  return Boolean(cfg.root) && isInside(cfg.root, skillPath);
-}
-
 async function deliverCompletion(host, job, { retry = false } = {}) {
   const senderKey = `workspace.job:${job.id}`;
   if (retry) {
@@ -94,9 +80,14 @@ function create(ctx) {
     if (previous) await previous.runtime.dispose();
   }
   function currentState() {
-    if (active) return { cfg: active.cfg, specs: active.specs, error: null };
-    const { cfg, error } = safeSettings(ctx);
-    return { cfg, specs: error ? [] : declaredTools(cfg), error };
+    if (active) return active;
+    try {
+      const cfg = settings(ctx);
+      return { cfg, specs: getWorkspaceSpecs(cfg) };
+    } catch (error) {
+      const unrestricted = ctx?.cfg?.mode !== 'workspace-write';
+      return { cfg: { mode: unrestricted ? 'danger-full-access' : 'workspace-write', unrestricted }, specs: [], error };
+    }
   }
 
   return {
@@ -110,7 +101,7 @@ function create(ctx) {
           ? '文件读写仅限工作区根目录内（注意：workspace_run 子进程无 OS 沙箱）'
           : '仅限工作区根目录内';
       const tools = specs.map(spec => envToolLine(spec.name, shellName)).filter(Boolean).join('\n');
-      const skillNote = canReadSkill(cfg)
+      const skillNote = cfg.permissions.has('read') && (cfg.unrestricted || (cfg.root && isInside(cfg.root, skillPath)))
         ? `首次读写本机文件或执行复杂/跨平台命令前，先用 \`workspace_read\` 读取内置实战手册 \`${skillPath}\`。`
         : '';
       return {
@@ -123,46 +114,9 @@ function create(ctx) {
       };
     },
     webUi(language = 'zh') {
-      const zh = language === 'zh' || language === 'zh-Hant';
-      const { cfg, specs, error } = currentState();
-      const lamp = error
-        ? { label: zh ? '工作区' : 'Workspace', state: 'error', hint: error.message }
-        : active
-          ? {
-              label: zh ? '工作区' : 'Workspace',
-              state: 'online',
-              hint: zh ? `${cfg.mode} · ${specs.length} 个工具就绪` : `${cfg.mode} · ${specs.length} tools ready`,
-            }
-          : owner
-            ? { label: zh ? '工作区' : 'Workspace', state: 'loading', hint: zh ? '正在挂载工作区' : 'Mounting workspace' }
-            : { label: zh ? '工作区' : 'Workspace', state: 'offline', hint: zh ? '未激活' : 'Inactive' };
-      return {
-        label: zh ? '自我进化' : 'Self Evolution',
-        lamps: [lamp],
-        badges: [
-          { label: zh ? '模式' : 'Mode', value: cfg.mode, tone: cfg.unrestricted ? 'on' : 'plain' },
-          { label: zh ? '工具' : 'Tools', value: `${specs.length}/5`, tone: specs.length > 0 ? 'on' : 'off' },
-          { label: 'Shell', value: shellName, tone: 'plain' },
-        ],
-        config: workspaceConfigGroups(zh),
-        promptDocs: [{
-          key: 'worlds.workspace.envPrompt',
-          title: zh ? '自我进化 · 环境提示词' : 'Self Evolution · Environment Prompt',
-          description: zh
-            ? '注入系统提示词，向模型说明「自我进化」底座已启用的工作区工具、访问边界与内置 SKILL.md 路径。'
-            : 'Injected into the system prompt to describe enabled workspace tools, access boundaries, and the built-in SKILL.md path.',
-          path: envPromptPath,
-          role: 'envPrompt',
-          vars: [
-            { name: 'workspace.mode', description: zh ? '当前文件访问模式（danger-full-access 或 workspace-write）。' : 'Current access mode.' },
-            { name: 'workspace.scope', description: zh ? '当前路径访问范围说明。' : 'Human-readable access scope.' },
-            { name: 'workspace.root', description: zh ? '当前生效的默认工作区根目录。' : 'Effective default workspace root directory.' },
-            { name: 'workspace.shell', description: zh ? '当前检测到的宿主 Shell 名称。' : 'Detected host shell executable name.' },
-            { name: 'workspace.tools', description: zh ? '按当前权限动态生成的可用工具与协作规则清单。' : 'Active tool list and workflow rules generated from current permissions.', multiline: true },
-            { name: 'workspace.skillNote', description: zh ? '当 SKILL.md 可读时附带的操作手册读取指引；不可读时为空。' : 'SKILL.md reading hint when accessible; empty otherwise.' },
-          ],
-        }],
-      };
+      const state = currentState();
+      const lamp = state.error ? 'error' : active ? 'online' : owner ? 'loading' : 'offline';
+      return workspaceWebUi(language, state, lamp, shellName);
     },
     tools() {
       const snapshot = active;
@@ -172,7 +126,7 @@ function create(ctx) {
         async handler(args, context) {
           const current = snapshot ?? active;
           if (!current || current.owner !== owner) throw new Error('WORKSPACE_UNAVAILABLE');
-          const fn = current.handlers.get(spec.name);
+          const fn = current.runtime.handlers.get(spec.name);
           if (!fn) throw new Error('WORKSPACE_UNAVAILABLE');
           return fn(args, context);
         },
@@ -187,24 +141,17 @@ function create(ctx) {
           await disposeActive();
           if (owner !== lease) return;
           const runCfg = settings(ctx);
-          const runSpecs = declaredTools(runCfg);
+          const runSpecs = getWorkspaceSpecs(runCfg);
           if (runCfg.deprecated.length) host?.log?.warn('workspace.config', { deprecated: runCfg.deprecated });
           const { openWorkspace } = await import('./runtime/index.mjs');
           if (owner !== lease) return;
           const runtime = await openWorkspace({
-            root: runCfg.root, jobsDir: runCfg.jobsDir, maxWaitMs: runCfg.maxWaitMs, unrestricted: runCfg.unrestricted,
-            permissions: runCfg.permissions, protectedPaths: runCfg.protectedPaths, loginShell: runCfg.loginShell,
-            isolateScope: runCfg.isolateScope, envDenylist: runCfg.envDenylist, isCurrent: () => owner === lease,
+            ...runCfg, isCurrent: () => owner === lease,
             onJobComplete: (job, attempt) => owner === lease ? deliverCompletion(host, job, attempt) : false,
             onJobError: error => host?.log?.warn('workspace.job', { error: String(error) }),
           });
           if (owner !== lease) { await runtime.dispose(); return; }
-          const missing = runSpecs.find(spec => !runtime.handlers.has(spec.name));
-          if (missing) {
-            await runtime.dispose();
-            throw new Error(`Workspace runtime did not provide ${missing.name}`);
-          }
-          active = { runtime, handlers: runtime.handlers, owner: lease, cfg: runCfg, specs: runSpecs };
+          active = { runtime, owner: lease, cfg: runCfg, specs: runSpecs };
         } catch (error) {
           if (owner === lease) owner = undefined;
           throw error;

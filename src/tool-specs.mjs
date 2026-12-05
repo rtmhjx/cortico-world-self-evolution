@@ -1,3 +1,5 @@
+import { DEFAULT_WAIT_LIMIT, defaultWait, PERMS } from './config.mjs';
+
 const str = { type: 'string' };
 const obj = (properties, required = []) =>
   ({ type: 'object', properties, ...(required.length ? { required } : {}), additionalProperties: false });
@@ -5,9 +7,9 @@ const obj = (properties, required = []) =>
 export function getWorkspaceSpecs({
   unrestricted = true,
   shell = 'the host shell',
-  maxWaitMs = 600000,
-  defaultWaitMs = Math.min(60000, maxWaitMs),
-  permissions = new Set(['read', 'write', 'execute']),
+  maxWaitMs = DEFAULT_WAIT_LIMIT,
+  defaultWaitMs = defaultWait(maxWaitMs),
+  permissions = PERMS,
   skillPath,
 } = {}) {
   const perms = permissions instanceof Set ? permissions : new Set(permissions);

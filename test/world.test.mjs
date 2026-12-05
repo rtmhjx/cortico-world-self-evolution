@@ -1,34 +1,22 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { randomUUID } from 'node:crypto';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { tempArea } from '../test-support/workspace.mjs';
 import { join } from 'node:path';
 import test from 'node:test';
-import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { getWorkspaceSpecs } from '../src/tool-specs.mjs';
 import world from '../src/world.mjs';
 
 const repoRoot = fileURLToPath(new URL('..', import.meta.url));
 
-const ctxCleanups = new WeakMap();
-
-function afterCtx(t, fn) {
-  ctxCleanups.get(t)?.push(fn);
-}
-
 async function makeCtx(t, cfg = {}) {
-  const dir = await mkdtemp(join(tmpdir(), 'workspace-world-'));
-  const closers = [];
-  ctxCleanups.set(t, closers);
-  t.after(async () => {
-    while (closers.length) await closers.pop()();
-    await rm(dir, { recursive: true, force: true });
-  });
+  const { root: dir, after } = tempArea(t);
   const botDir = join(dir, 'bot');
   const dataDir = join(dir, 'data');
   await mkdir(botDir, { recursive: true });
   await mkdir(dataDir, { recursive: true });
-  return { dir, botDir, dataDir, cfg };
+  return { dir, botDir, dataDir, cfg, after };
 }
 
 function makeHost() {
@@ -71,7 +59,7 @@ test('T-world-2: legacy network permission, search:true, and download:{enabled:t
   const instance = world.create(ctx);
   const host = makeHost();
   await instance.start(host);
-  afterCtx(t, () => instance.stop());
+  ctx.after(() => instance.stop());
 
   assert.equal(host.warnings.length, 1);
   assert.equal(host.warnings[0].topic, 'workspace.config');
@@ -89,7 +77,7 @@ test('T-world-3: workspace-write with execute requires explicit unconfinedExecut
   const instance = world.create(ctxAllowed);
   const host = makeHost();
   await instance.start(host);
-  afterCtx(t, () => instance.stop());
+  ctxAllowed.after(() => instance.stop());
 
   const runTool = instance.tools().find(tool => tool.name === 'workspace_run');
   const started = JSON.parse(await runTool.handler({
@@ -98,7 +86,7 @@ test('T-world-3: workspace-write with execute requires explicit unconfinedExecut
     waitMs: 0,
   }));
 
-  for (let i = 0; i < 200 && !host.events.length; i++) await sleep(10);
+  await t.waitFor(() => assert.equal(host.events.length, 1), { timeout: 10000 });
   assert.equal(host.events.length, 1);
   assert.match(host.events[0].text, new RegExp(`Workspace job ${started.id} failed \\(code 2\\):`));
   assert.match(host.events[0].text, /process\.exit\(2\)/);
@@ -111,7 +99,7 @@ test('T-world-4: workspace-write with read/write omits execute tools and blocks 
 
   const host = makeHost();
   await instance.start(host);
-  afterCtx(t, () => instance.stop());
+  ctx.after(() => instance.stop());
 
   const writeTool = instance.tools().find(tool => tool.name === 'workspace_write');
   await assert.rejects(
@@ -149,7 +137,7 @@ test('T-world-5: start -> stop -> start works repeatedly and stale handlers thro
 
   await instance.stop();
   await instance.start(host2);
-  afterCtx(t, () => instance.stop());
+  ctx.after(() => instance.stop());
   const lease3Tools = instance.tools();
   assert.equal(JSON.parse(await lease3Tools[0].handler({ path: '.' })).type, 'directory');
   await assert.rejects(lease2Tools[0].handler({ path: '.' }), /WORKSPACE_UNAVAILABLE/);
@@ -258,4 +246,25 @@ test('T-world-8: live pre-activation ctx.cfg toggles update tools() and envPromp
   ctx.cfg.allowWrite = false;
   assert.deepEqual(instance.tools(), []);
   assert.equal(instance.envPromptVars(), null);
+});
+
+test('a restarted World uses the host receipt to deduplicate an already delivered event', async t => {
+  const ctx = await makeCtx(t);
+  const dir = join(ctx.dataDir, 'workspace-jobs');
+  await mkdir(dir);
+  const id = randomUUID();
+  const file = join(dir, id + '.json');
+  const entry = { id, command: 'unit', state: 'completed', startedAt: Date.now(), endedAt: Date.now(), noticeAttempts: 1 };
+  await writeFile(file, JSON.stringify(entry));
+  const instance = world.create(ctx);
+  const host = makeHost();
+  const queries = [];
+  host.store.range = async query => { queries.push(query); return [{ type: 'workspace.job' }]; };
+  await instance.start(host);
+  ctx.after(() => instance.stop());
+  await t.waitFor(() => assert.equal(queries.length, 1), { timeout: 10000 });
+  await instance.stop();
+  assert.equal(JSON.parse(await readFile(file, 'utf8')).noticeAttempts, undefined);
+  assert.deepEqual(queries, [{ source: 'workspace', senderKey: 'workspace.job:' + id, limit: 1 }]);
+  assert.deepEqual(host.events, []);
 });

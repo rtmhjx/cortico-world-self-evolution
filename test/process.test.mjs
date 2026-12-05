@@ -1,26 +1,15 @@
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
+import { readdir, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { openWorkspace } from '../src/runtime/index.mjs';
+import { makeWorkspace, tempArea } from '../test-support/workspace.mjs';
+import { buildIsolatedCommand, classifyExitDiagnostic } from '../src/runtime/linux-scope.mjs';
 import { scriptArguments } from '../src/runtime/shell.mjs';
 
-async function makeTempProcWorkspace(t, options = {}) {
-  const root = await mkdtemp(join(tmpdir(), 'workspace-proc-'));
-  let ws;
-  t.after(async () => {
-    await ws?.dispose();
-    await rm(root, { recursive: true, force: true });
-  });
-  ws = await openWorkspace({ root, ...options });
-  const run = async args => JSON.parse(await ws.handlers.get('workspace_run')(args));
-  return { root, ws, run };
-}
-
 test('T-proc-1: head + tail ring capture retains START and END-MARKER with exact omitted byte count', async t => {
-  const { run } = await makeTempProcWorkspace(t, { isolateScope: false });
+  const { run } = await makeWorkspace(t, { isolateScope: false });
   const line = '0123456789\n'; // 11 bytes per line
   const lineCount = 300000;
   const expectedTotalBytes = Buffer.byteLength('START\n') + lineCount * Buffer.byteLength(line) + Buffer.byteLength('END-MARKER\n');
@@ -29,7 +18,6 @@ test('T-proc-1: head + tail ring capture retains START and END-MARKER with exact
   const res = await run({
     command: process.execPath,
     args: ['-e', `process.stdout.write('START\\n' + ${JSON.stringify(line)}.repeat(${lineCount}) + 'END-MARKER\\n')`],
-    env: { ...process.env, TINA_WORKSPACE_ISOLATE_SCOPE: '0' },
   });
   assert.equal(res.code, 0);
   assert.equal(res.truncated, true);
@@ -43,7 +31,7 @@ test('T-proc-1: head + tail ring capture retains START and END-MARKER with exact
 });
 
 test('T-proc-2: non-existent cwd throws WORKSPACE_CWD_NOT_FOUND', async t => {
-  const { run } = await makeTempProcWorkspace(t);
+  const { run } = await makeWorkspace(t);
   await assert.rejects(
     run({ command: process.execPath, args: ['-v'], cwd: 'no/such/dir' }),
     /WORKSPACE_CWD_NOT_FOUND/,
@@ -51,13 +39,14 @@ test('T-proc-2: non-existent cwd throws WORKSPACE_CWD_NOT_FOUND', async t => {
 });
 
 test('T-proc-3: missing executable throws WORKSPACE_COMMAND_NOT_FOUND', async t => {
-  const { run } = await makeTempProcWorkspace(t, { env: { ...process.env, PATH: '/nonexistent-bin-dir' } });
-  const res = await run({ command: 'definitely-not-a-cmd-xyz' });
-  assert.notEqual(res.code, 0);
+  const { run } = await makeWorkspace(t, { isolateScope: false });
+  await assert.rejects(run({ command: 'definitely-not-a-cmd-xyz' }), /WORKSPACE_COMMAND_NOT_FOUND/);
+  const res = await run({ command: process.execPath, args: ['-e', 'process.exit(23)'] });
+  assert.equal(res.code, 23);
 });
 
 test('T-proc-4: 20000-char PowerShell script runs via temp .ps1 and cleans up afterward without CLIXML noise', { skip: process.platform !== 'win32' }, async t => {
-  const { run } = await makeTempProcWorkspace(t);
+  const { run } = await makeWorkspace(t);
   const beforeTmp = new Set(await readdir(tmpdir()));
   const padding = '# ' + 'x'.repeat(20000) + '\n';
   const res = await run({ script: `${padding}Write-Output "PS-LONG-OK-中文"` });
@@ -79,8 +68,7 @@ test('T-proc-4b: win32 scriptArguments suppresses CLIXML progress and spills >30
   const decodedShort = Buffer.from(shortRun.args[4], 'base64').toString('utf16le');
   assert.match(decodedShort, /\$ProgressPreference = 'SilentlyContinue'/);
 
-  const dir = await mkdtemp(join(tmpdir(), 'workspace-ps1-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  const { root: dir } = tempArea(t);
   const longScript = '# ' + '中文A'.repeat(8000) + '\nWrite-Output "ok"';
   const { args, cleanup } = scriptArguments(longScript, { platform: 'win32', tmpDir: dir });
   assert.deepEqual(args.slice(0, 6), ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File']);
@@ -95,7 +83,51 @@ test('T-proc-4b: win32 scriptArguments suppresses CLIXML progress and spills >30
 });
 
 test('T-proc-5: command without args defaults args to empty array', async t => {
-  const { run } = await makeTempProcWorkspace(t);
+  const { run } = await makeWorkspace(t);
   const res = await run({ command: process.execPath });
   assert.equal(res.code, 0);
+});
+
+test('argv preserves literal arguments and envDenylist filters the child environment', async t => {
+  const processEnv = { ...process.env, WORKSPACE_TEST_VISIBLE: 'seen', WORKSPACE_TEST_BLOCKED: 'hidden' };
+  const { run } = await makeWorkspace(t, { processEnv, envDenylist: ['WORKSPACE_TEST_BLOCKED'] });
+  const arg = '中文 "quotes" & spaces';
+  const probe = 'console.log(JSON.stringify([process.argv[1],process.env.WORKSPACE_TEST_VISIBLE,process.env.WORKSPACE_TEST_BLOCKED]))';
+  const res = await run({ command: process.execPath, args: ['-e', probe, arg] });
+  assert.equal(res.code, 0);
+  assert.deepEqual(JSON.parse(res.output), [arg, 'seen', null]);
+  assert.equal(processEnv.WORKSPACE_TEST_BLOCKED, 'hidden');
+});
+
+test('execution timeout terminates a background command and persists its reason', async t => {
+  const { run, job } = await makeWorkspace(t, { durable: true });
+  const { id } = await run({ command: process.execPath, args: ['-e', 'setInterval(() => {}, 1000)'], waitMs: 0, timeoutMs: 300 });
+  await t.waitFor(async () => assert.equal((await job({ action: 'read', id })).state, 'timed-out'), { timeout: 10000 });
+  assert.equal((await job({ action: 'read', id })).result.reason, 'timeout');
+});
+
+test('Linux scope selection retains argv boundaries and distinguishes confirmed from suspected OOM', () => {
+  const argv = ['program', 'literal $HOME', '空 格'];
+  const options = { platform: 'linux', env: {}, isolateScope: true, systemdRunPath: 'systemd-run', unitName: 'unit' };
+  assert.deepEqual(buildIsolatedCommand(argv, { ...options, isolateScope: false }), { argv });
+  const older = buildIsolatedCommand(argv, { ...options, systemdVersion: 252 });
+  const current = buildIsolatedCommand(argv, { ...options, systemdVersion: 254 });
+  assert.ok(!older.argv.includes('--expand-environment=no') && !older.argv.includes('OOMPolicy=kill'));
+  assert.ok(current.argv.includes('--expand-environment=no') && current.argv.includes('OOMPolicy=kill'));
+  assert.deepEqual(current.argv.slice(-argv.length), argv);
+  assert.equal(current.enforcement, 'systemd-user-scope');
+  assert.equal(classifyExitDiagnostic({ scopeResult: 'oom-kill' }).oomKilled, true);
+  assert.equal(classifyExitDiagnostic({ signal: 'SIGKILL' }).suspectedOom, true);
+  assert.equal(classifyExitDiagnostic({ code: 137 }).oomKilled, undefined);
+});
+
+test('cancelling a job closes the inherited output pipes of its descendants', async t => {
+  const { root, run, job } = await makeWorkspace(t, { durable: true });
+  const marker = join(root, 'descendant-started');
+  const child = 'require("node:fs").writeFileSync(process.argv[1], "ready"); setTimeout(() => {}, 30000)';
+  const parent = 'require("node:child_process").spawn(process.execPath, ["-e", process.argv[1], process.argv[2]], { stdio: "inherit" })';
+  const { id } = await run({ command: process.execPath, args: ['-e', parent, child, marker], waitMs: 0 });
+  await t.waitFor(() => assert.ok(existsSync(marker)), { timeout: 10000 });
+  await job({ action: 'cancel', id });
+  await t.waitFor(async () => assert.equal((await job({ action: 'read', id })).state, 'cancelled'), { timeout: 10000 });
 });

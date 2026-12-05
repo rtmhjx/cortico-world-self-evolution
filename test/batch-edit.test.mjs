@@ -1,19 +1,11 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import test from 'node:test';
-import { openWorkspace } from '../src/runtime/index.mjs';
+import { makeWorkspace } from '../test-support/workspace.mjs';
 
 test('batch edits match one original version and publish only after every match is valid', async t => {
-  const root = await mkdtemp(join(tmpdir(), 'workspace-batch-'));
-  let ws;
-  t.after(async () => {
-    await ws?.dispose();
-    await rm(root, { recursive: true, force: true });
-  });
-  ws = await openWorkspace({ root, permissions: new Set(['read', 'write']) });
-  const invoke = async (name, args) => JSON.parse(await ws.handlers.get(name)(args));
+  const { root, invoke } = await makeWorkspace(t, { permissions: ['read', 'write'] });
   const path = '编码.txt';
   const file = join(root, path);
   const original = '\ufeffalpha\r\nbeta\r\ndup dup\r\n';

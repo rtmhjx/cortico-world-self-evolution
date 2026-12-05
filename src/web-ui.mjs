@@ -1,0 +1,95 @@
+import { fileURLToPath } from 'node:url';
+import { ID } from './config.mjs';
+
+const envPromptPath = fileURLToPath(new URL('../ENV_PROMPT.md', import.meta.url));
+const owner = `world:${ID}`;
+const field = (type, title, description, options) => ({ type, title, description, 'x-hot': false, ...options });
+const group = (id, title, description, properties) => ({ id, owner, schema: { type: 'object', title, description, properties } });
+
+function workspaceConfigGroups(zh) {
+  return [
+    group(owner, zh ? '模式与工具权限' : 'Mode & Tool Permissions',
+      zh
+        ? '控制文件工具的路径访问范围与暴露给模型的工具子集。修改后点击底部「重启」按钮即可生效并同步刷新系统提示词。'
+        : 'Control file path boundaries and which workspace tools are exposed to the model. Restart this World after changes to refresh the runtime and system prefix.', {
+      'worlds.workspace.mode': field('string', zh ? '访问模式' : 'Access Mode',
+        zh
+          ? 'danger-full-access：宿主 OS 账户可访问的任意路径；workspace-write：限制文件读写与默认 cwd 位于工作区根目录内。'
+          : 'danger-full-access: anywhere the host OS account can access; workspace-write: confine file tools and cwd inside the workspace root.', { enum: ['danger-full-access', 'workspace-write'], 'x-warning': true }),
+      'worlds.workspace.allowRead': field('boolean', zh ? '允许读取与列目录（workspace_read）' : 'Allow Read & List (workspace_read)',
+        zh
+          ? '启用分页读取 UTF-8 文件与列出目录内容（受 permissions 数组上限约束）。'
+          : 'Expose workspace_read for paged UTF-8 file reads and directory listings (bounded by permissions array).'),
+      'worlds.workspace.allowWrite': field('boolean', zh ? '允许写入与批改（workspace_write / workspace_edit）' : 'Allow Write & Edit (workspace_write / workspace_edit)',
+        zh
+          ? '启用独占新建文件、带 version 原子覆盖与精确文本替换。'
+          : 'Expose workspace_write and workspace_edit for atomic file creation, replacement, and exact edits.'),
+      'worlds.workspace.allowExecute': field('boolean', zh ? '允许运行本机命令（workspace_run / workspace_job）' : 'Allow Command Execution (workspace_run / workspace_job)',
+        zh
+          ? '启用宿主 Shell 脚本、命令执行与后台异步作业管理（子进程拥有宿主 OS 账户完整权限，无沙箱隔离）。'
+          : 'Expose workspace_run and workspace_job. Commands run with the full rights of the host OS account (no OS sandbox).', { 'x-warning': true }),
+      'worlds.workspace.unconfinedExecute': field('boolean', zh ? '确认受限目录下仍允许无沙箱命令执行' : 'Confirm Unsandboxed Execute in workspace-write',
+        zh
+          ? '仅在 workspace-write 模式下同时开启「允许运行本机命令」时必填：确认知晓 workspace_run 子进程不受目录沙箱限制。'
+          : 'Required only when mode is workspace-write and command execution is enabled: acknowledge that workspace_run is not OS-sandboxed.', { 'x-warning': true }),
+    }),
+    group(`${owner}:runtime`, zh ? '目录与执行参数' : 'Directories & Execution',
+      zh
+        ? '配置默认工作目录、后台作业持久化目录（请使用本地磁盘，勿放 NFS/SMB）与单次等待时长上限。'
+        : 'Configure the default workspace root, durable job directory (local disk only, avoid NFS/SMB), and synchronous wait limit.', {
+      'worlds.workspace.root': field('string', zh ? '工作区根目录' : 'Workspace Root',
+        zh
+          ? '本机绝对路径；留空时默认使用当前部署目录（botDir）。相对路径与默认命令 cwd 均以此为起点。'
+          : 'Absolute path on the host; leave blank to use the deployment directory (botDir).', { 'x-path': { kind: 'directory' } }),
+      'worlds.workspace.jobsDir': field('string', zh ? '后台作业目录' : 'Background Jobs Directory',
+        zh
+          ? '本机绝对路径；留空时默认使用 <dataDir>/workspace-jobs。依赖 SQLite 锁，请勿置于网络盘。'
+          : 'Absolute path on a local disk; leave blank to use <dataDir>/workspace-jobs.', { 'x-path': { kind: 'directory' } }),
+      'worlds.workspace.maxWaitMs': field('integer', zh ? '单次等待上限' : 'Max Synchronous Wait',
+        zh
+          ? 'workspace_run 转入后台前的最大同步等待秒数（0–3600 秒，默认 600 秒）。'
+          : 'Maximum synchronous wait before workspace_run backgrounds a command (0–3600 s, default 600 s).', { minimum: 0, maximum: 3600000, multipleOf: 1000, 'x-scale': 1000, 'x-suffix': 's' }),
+      'worlds.workspace.loginShell': field('boolean', zh ? '使用登录 Shell（loginShell）' : 'Use Login Shell',
+        zh
+          ? 'Linux 下执行 script 时是否使用 -lc 加载登录态 PATH 环境（关闭则使用 -c）。'
+          : 'Run POSIX scripts with -lc so login PATH/profile settings are loaded (off uses -c).'),
+    }),
+  ];
+}
+
+export function workspaceWebUi(language, { cfg, specs, error }, state, shellName) {
+  const zh = language === 'zh' || language === 'zh-Hant';
+  const hint = {
+    online: zh ? `${cfg.mode} · ${specs.length} 个工具就绪` : `${cfg.mode} · ${specs.length} tools ready`,
+    loading: zh ? '正在挂载工作区' : 'Mounting workspace',
+    offline: zh ? '未激活' : 'Inactive',
+    error: error?.message,
+  }[state];
+  return {
+    label: zh ? '自我进化' : 'Self Evolution',
+    lamps: [{ label: zh ? '工作区' : 'Workspace', state, hint }],
+    badges: [
+      { label: zh ? '模式' : 'Mode', value: cfg.mode, tone: cfg.unrestricted ? 'on' : 'plain' },
+      { label: zh ? '工具' : 'Tools', value: `${specs.length}/5`, tone: specs.length > 0 ? 'on' : 'off' },
+      { label: 'Shell', value: shellName, tone: 'plain' },
+    ],
+    config: workspaceConfigGroups(zh),
+    promptDocs: [{
+      key: 'worlds.workspace.envPrompt',
+      title: zh ? '自我进化 · 环境提示词' : 'Self Evolution · Environment Prompt',
+      description: zh
+        ? '注入系统提示词，向模型说明「自我进化」底座已启用的工作区工具、访问边界与内置 SKILL.md 路径。'
+        : 'Injected into the system prompt to describe enabled workspace tools, access boundaries, and the built-in SKILL.md path.',
+      path: envPromptPath,
+      role: 'envPrompt',
+      vars: [
+        { name: 'workspace.mode', description: zh ? '当前文件访问模式（danger-full-access 或 workspace-write）。' : 'Current access mode.' },
+        { name: 'workspace.scope', description: zh ? '当前路径访问范围说明。' : 'Human-readable access scope.' },
+        { name: 'workspace.root', description: zh ? '当前生效的默认工作区根目录。' : 'Effective default workspace root directory.' },
+        { name: 'workspace.shell', description: zh ? '当前检测到的宿主 Shell 名称。' : 'Detected host shell executable name.' },
+        { name: 'workspace.tools', description: zh ? '按当前权限动态生成的可用工具与协作规则清单。' : 'Active tool list and workflow rules generated from current permissions.', multiline: true },
+        { name: 'workspace.skillNote', description: zh ? '当 SKILL.md 可读时附带的操作手册读取指引；不可读时为空。' : 'SKILL.md reading hint when accessible; empty otherwise.' },
+      ],
+    }],
+  };
+}

@@ -101,7 +101,7 @@ pnpm add cortico-world-self-evolution
 
 - **宿主 Shell 与命令模式**：Windows 下 `workspace_run` 的 `script` 模式优先选用 `PATH` 中的 `pwsh.exe`，未找到时回退系统 `powershell.exe`（Windows PowerShell 5.1）。执行前自动注入 UTF-8 输出编码与 `$ProgressPreference = 'SilentlyContinue'`，避免首次加载模块等进度记录以 CLIXML 污染输出；PowerShell 5.1 不支持 `&&`，多步串联请使用 `; if ($?) { ... }`。
 - **`.cmd` / `.bat` 与包管理器**：在 Windows 上 `npm`、`npx`、`yarn`、`pnpm` 及 `*.cmd` / `*.bat` 不能通过 `command` + `args` 直接拉起（`spawn` 会报 `EINVAL` 并提示 `WORKSPACE_COMMAND_NOT_FOUND`），请改用 `script` 模式调用。
-- **自测套件**：在包根目录执行 `node --test`（Linux 下如需禁用 systemd scope 探测可传 `TINA_WORKSPACE_ISOLATE_SCOPE=0 node --test`）。依赖 POSIX 权限位或软链接语义的用例（`T-files-1`、`T-files-10`）在 Windows 上自动跳过，`T-proc-4`（20000 字符 PowerShell 临时脚本执行与清理）仅在 Windows 上运行。
+- **自测套件**：在包根目录执行 `node --test`（Linux 下如需禁用 systemd scope 探测可传 `TINA_WORKSPACE_ISOLATE_SCOPE=0 node --test`）。POSIX 权限位用例 `T-files-1` 在 Windows 上跳过。受保护目录在 Windows 用 junction、在 Linux 用软链接实测，`T-proc-4`（20000 字符 PowerShell 临时脚本执行与清理）仅在 Windows 上运行。
 
 ---
 
@@ -109,7 +109,7 @@ pnpm add cortico-world-self-evolution
 
 | 工具 / 事件 | 说明 |
 | --- | --- |
-| `workspace_read` | 按 64 KiB 分页读取 UTF-8 文件（返回 `text / version / nextOffset / complete`，续读 `version` 可选），或列出目录内容（子目录以 `/` 结尾） |
+| `workspace_read` | 按 64 KiB 分页读取 UTF-8 文件（返回 `text / version / nextOffset / complete`，`offset` 是字节位置，续页使用返回的 `nextOffset`。也可从任一完整字符的起始字节直接读，`version` 可选），或列出目录内容（子目录以 `/` 结尾） |
 | `workspace_write` | 写入完整 UTF-8 文件：不传 `version` 时独占新建并自动创建父目录（已存在则报 `WORKSPACE_EXISTS`）；传 `version` 时校验版本并原子覆盖 |
 | `workspace_edit` | 按 `version` 执行 `edits[]` 单处或多处精确替换（支持 CRLF 自动回退匹配，原子生效并保留原文件权限位） |
 | `workspace_run` | 以宿主 OS 账户权限执行 `script`（Linux Bash / Windows PowerShell）或 `command` + `args`；采集保留头 4 KB + 尾 12 KB，超时或 `waitMs: 0` 转后台作业 |

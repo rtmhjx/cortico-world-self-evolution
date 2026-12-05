@@ -1,209 +1,159 @@
 import { randomUUID } from 'node:crypto';
-import { renameSync } from 'node:fs';
-import { mkdir, open, readdir, realpath, rename, stat, unlink } from 'node:fs/promises';
-import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { setTimeout as sleep } from 'node:timers/promises';
+import { mkdir, open, readdir, readFile, stat, unlink } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import { applyEdits, editList } from './edits.mjs';
+import { renameWithRetry } from './rename.mjs';
 
-const RETRY = new Set(['EPERM', 'EACCES', 'EBUSY']);
-const syncWaitBuffer = new Int32Array(new SharedArrayBuffer(4));
+const conflict = () => new Error('WORKSPACE_REVISION_CONFLICT: Read this file again at offset 0 without version to get its current version.');
+const versionOf = st => `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
 
-export async function renameWithRetry(from, to, { renameFn = rename, platform = process.platform } = {}) {
-  for (let attempt = 0; ; attempt++) {
-    try { return await renameFn(from, to); }
-    catch (error) {
-      if (platform !== 'win32' || !RETRY.has(error?.code) || attempt >= 7) throw error;
-      await sleep(20 * 2 ** attempt);
-    }
-  }
+async function fileStat(path) {
+  try { return await stat(path, { bigint: true }); }
+  catch (error) { if (error.code === 'ENOENT') return null; throw error; }
 }
 
-export function renameSyncWithRetry(from, to, { renameFn = renameSync, platform = process.platform } = {}) {
-  for (let attempt = 0; ; attempt++) {
-    try { return renameFn(from, to); }
-    catch (error) {
-      if (platform !== 'win32' || !RETRY.has(error?.code) || attempt >= 5) throw error;
-      Atomics.wait(syncWaitBuffer, 0, 0, 10 * 2 ** attempt);
-    }
-  }
+async function atVersion(path, version) {
+  const st = await fileStat(path);
+  if (!st?.isFile() || versionOf(st) !== version) throw conflict();
+  return st;
 }
 
-export async function resolveCanonicalPath(rawPath) {
-  const resolved = resolve(rawPath);
-  try { return await realpath(resolved); }
-  catch (error) {
-    if (error?.code !== 'ENOENT') throw error;
-    const suffix = [];
-    for (let current = resolved; ;) {
-      const parent = dirname(current);
-      if (parent === current) return resolved;
-      suffix.unshift(basename(current));
-      current = parent;
-      try { return join(await realpath(current), ...suffix); }
-      catch (err) { if (err?.code !== 'ENOENT') throw err; }
-    }
-  }
+function validateVersion(version) {
+  if (typeof version !== 'string' || !version) throw new TypeError('version must be a non-empty string');
 }
 
-export function isInside(rootPath, targetPath) {
-  const rel = relative(rootPath, targetPath);
-  return !isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + sep);
-}
-
-export async function resolveProtectedRoots(configuredPaths = [], env = process.env) {
-  const envRoots = env.TINA_ALLOW_PROTECTED_WRITES === '1'
-    ? []
-    : (env.TINA_PROTECTED_WRITE_PATHS?.split(delimiter).map(p => p.trim()).filter(Boolean) ?? []);
-  return Promise.all([...configuredPaths, ...envRoots].map(raw => resolveCanonicalPath(raw).catch(() => resolve(raw))));
-}
-
-export function isProtectedPath(targetPath, protectedRoots) {
-  return protectedRoots.some(root => isInside(root, targetPath));
-}
-
-const writeLocks = new Map();
-export async function withPathLock(targetKey, fn, platform = process.platform) {
-  const key = platform === 'win32' ? targetKey.toLowerCase() : targetKey;
-  const prev = writeLocks.get(key) ?? Promise.resolve();
-  let release;
-  const next = new Promise(r => { release = r; });
-  const tail = prev.then(() => next);
-  writeLocks.set(key, tail);
-  await prev;
-  try { return await fn(); }
-  finally {
-    release();
-    if (writeLocks.get(key) === tail) writeLocks.delete(key);
-  }
-}
-
-export async function statTarget(targetKey, signal) {
-  signal?.throwIfAborted();
+function decode(bytes, partial = false) {
+  if (bytes.includes(0)) throw new Error('WORKSPACE_BINARY_FILE');
   try {
-    const st = await stat(targetKey, { bigint: true });
-    return {
-      type: st.isFile() ? 'file' : st.isDirectory() ? 'directory' : 'other',
-      size: Number(st.size),
-      version: `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`,
-    };
+    // A streaming decode leaves only an unfinished final code point for the next page.
+    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes, { stream: partial });
+  } catch (cause) {
+    throw new Error('WORKSPACE_INVALID_UTF8: invalid UTF-8 byte sequence or mid-character offset', { cause });
+  }
+}
+
+async function directory(path) {
+  const entries = await readdir(path, { withFileTypes: true });
+  entries.sort((a, b) => a.name.localeCompare(b.name));
+  const names = [];
+  for (const d of entries.slice(0, 1000)) {
+    const dir = d.isDirectory() || (d.isSymbolicLink() && await stat(join(path, d.name)).then(s => s.isDirectory(), () => false));
+    names.push(dir ? d.name + '/' : d.name);
+  }
+  return { type: 'directory', entries: names, truncated: entries.length > names.length };
+}
+
+async function readPage(target, path, offset, limit, version, signal) {
+  const key = await target(path);
+  signal.throwIfAborted();
+  const before = await fileStat(key);
+  if (!before) throw new Error(`WORKSPACE_NOT_FOUND: ${path}`);
+  if (before.isDirectory()) return directory(key);
+  if (!before.isFile()) throw new Error('WORKSPACE_NOT_FILE');
+  const current = versionOf(before);
+  if (version !== undefined && version !== current) throw conflict();
+  const size = Number(before.size);
+  if (offset > size) throw new RangeError('Read offset exceeds file size');
+  const buf = Buffer.allocUnsafe(Math.min(limit, size - offset));
+  const handle = await open(key, 'r');
+  try {
+    for (let n = 0; n < buf.length;) {
+      signal.throwIfAborted();
+      const { bytesRead } = await handle.read(buf, n, buf.length - n, offset + n);
+      if (!bytesRead) throw conflict();
+      n += bytesRead;
+    }
+  } finally { await handle.close(); }
+  await atVersion(key, current);
+  signal.throwIfAborted();
+  const text = decode(buf, offset + buf.length < size);
+  const nextOffset = offset + Buffer.byteLength(text);
+  return { text: offset === 0 ? text.replace(/^\uFEFF/, '') : text, version: current, nextOffset, complete: nextOffset === size };
+}
+
+const writers = new Map();
+async function withPathLock(path, write) {
+  const key = process.platform === 'win32' ? path.toLowerCase() : path;
+  const next = (writers.get(key) ?? Promise.resolve()).then(write);
+  const settled = next.catch(() => {});
+  writers.set(key, settled);
+  try { return await next; }
+  finally { if (writers.get(key) === settled) writers.delete(key); }
+}
+
+// Only the owner of a successfully created file may remove it on failure.
+async function writeNew(path, text, signal, mode) {
+  const handle = await open(path, 'wx', mode === undefined ? 0o666 : 0o600);
+  try {
+    try {
+      await handle.writeFile(text, { signal });
+      if (mode !== undefined && process.platform !== 'win32') await handle.chmod(mode);
+      await handle.sync();
+    } finally { await handle.close(); }
   } catch (error) {
-    if (error?.code === 'ENOENT') return null;
+    await unlink(path).catch(() => {});
     throw error;
   }
 }
 
-export async function readByteRange(targetKey, offset, length, signal) {
+export async function createExclusive(path, text, signal) {
   signal?.throwIfAborted();
-  if (length <= 0) return Buffer.alloc(0);
-  const fh = await open(targetKey, 'r');
+  await mkdir(dirname(path), { recursive: true });
+  try { await writeNew(path, text, signal); }
+  catch (error) {
+    if (error.code === 'EEXIST') throw new Error('WORKSPACE_EXISTS: file already exists; read it first, then edit or write with version.');
+    throw error;
+  }
+}
+
+async function replace(path, text, before, signal) {
+  const temp = join(dirname(path), `.cortico-ws-${randomUUID()}.tmp`);
+  await writeNew(temp, text, signal, Number(before.mode & 0o7777n));
   try {
-    const buf = Buffer.allocUnsafe(length);
-    const { bytesRead } = await fh.read(buf, 0, length, offset);
-    return buf.subarray(0, bytesRead);
-  } finally { await fh.close(); }
-}
-
-export function decodePage(bytes) {
-  for (let trim = 0; trim <= 3 && trim <= bytes.length; trim++) {
-    try {
-      const length = bytes.length - trim;
-      const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, length));
-      if (!bytes.length || length) return { text, length };
-    } catch { /* Trailing multi-byte sequence spans next page. */ }
-  }
-  throw new Error('WORKSPACE_INVALID_UTF8: invalid UTF-8 byte sequence or mid-character offset');
-}
-
-export async function listDirectory(dirPath, signal) {
-  signal?.throwIfAborted();
-  const dirents = await readdir(dirPath, { withFileTypes: true });
-  dirents.sort((a, b) => a.name.localeCompare(b.name));
-  const entries = [];
-  for (const d of dirents.slice(0, 1000)) {
-    const isDir = d.isDirectory() || (d.isSymbolicLink() && await stat(join(dirPath, d.name)).then(st => st.isDirectory(), () => false));
-    entries.push(isDir ? `${d.name}/` : d.name);
-  }
-  return { type: 'directory', entries, truncated: dirents.length > 1000 };
-}
-
-export function applyEdits(original, edits) {
-  const matches = edits.map((edit, index) => {
-    if (typeof edit?.oldString !== 'string' || !edit.oldString || typeof edit.newString !== 'string') {
-      throw new TypeError(`edits[${index}] requires non-empty oldString and string newString`);
-    }
-    let needle = edit.oldString;
-    let replacement = edit.newString;
-    let start = original.indexOf(needle);
-    if (start < 0 && original.includes('\r\n') && !needle.includes('\r')) {
-      const crlfNeedle = needle.replace(/\n/g, '\r\n');
-      const crlfStart = original.indexOf(crlfNeedle);
-      if (crlfStart >= 0) {
-        needle = crlfNeedle;
-        replacement = replacement.replace(/\r\n/g, '\n').replace(/\n/g, '\r\n');
-        start = crlfStart;
-      }
-    }
-    if (start < 0) {
-      throw new Error(`WORKSPACE_EDIT_NOT_FOUND: edits[${index}].oldString does not occur in this version. Copy it exactly from workspace_read (indentation, tabs, punctuation).`);
-    }
-    if (original.indexOf(needle, start + 1) >= 0) {
-      let count = 0;
-      for (let pos = 0; (pos = original.indexOf(needle, pos)) >= 0; pos += 1) count++;
-      throw new Error(`WORKSPACE_EDIT_AMBIGUOUS: edits[${index}].oldString occurs ${count} times; add surrounding lines so it is unique.`);
-    }
-    return { index, start, end: start + needle.length, text: replacement };
-  }).sort((a, b) => a.start - b.start);
-
-  const parts = [];
-  let cursor = 0;
-  for (const match of matches) {
-    if (match.start < cursor) throw new Error(`WORKSPACE_EDIT_OVERLAP: edits[${match.index}] overlaps another edit; merge them into one.`);
-    parts.push(original.slice(cursor, match.start), match.text);
-    cursor = match.end;
-  }
-  parts.push(original.slice(cursor));
-  return parts.join('');
-}
-
-export async function atomicReplace(target, text, signal) {
-  signal?.throwIfAborted();
-  const before = await stat(target);
-  const temp = join(dirname(target), `.cortico-ws-${randomUUID()}.tmp`);
-  const fh = await open(temp, 'wx', 0o600);
-  try {
-    let closed = false;
-    try {
-      await fh.writeFile(text, { encoding: 'utf8', signal });
-      if (process.platform !== 'win32') await fh.chmod(Number(before.mode) & 0o7777);
-      await fh.sync();
-      closed = true;
-      await fh.close();
-    } finally { if (!closed) await fh.close().catch(() => {}); }
-    signal?.throwIfAborted();
-    await renameWithRetry(temp, target);
+    await atVersion(path, versionOf(before));
+    await renameWithRetry(temp, path, { signal });
   } catch (error) {
     await unlink(temp).catch(() => {});
     throw error;
   }
 }
 
-export async function createExclusive(target, text, signal) {
-  signal?.throwIfAborted();
-  await mkdir(dirname(target), { recursive: true });
-  let fh;
-  try { fh = await open(target, 'wx'); }
-  catch (error) {
-    if (error?.code === 'EEXIST') throw new Error('WORKSPACE_EXISTS: file already exists; read it first, then edit or write with version.');
-    throw error;
+export function fileTools(target) {
+  async function change(path, version, signal, prepare) {
+    const key = await target(path, true);
+    return withPathLock(key, async () => {
+      signal.throwIfAborted();
+      const before = version === undefined ? null : await atVersion(key, version);
+      const { text, ...receipt } = await prepare(key);
+      if (receipt.unchanged) {
+        await atVersion(key, version);
+        return { version, ...receipt };
+      }
+      if (before) await replace(key, text, before, signal);
+      else await createExclusive(key, text, signal);
+      return { version: versionOf(await stat(key, { bigint: true })), ...receipt };
+    });
   }
-  let closed = false;
-  try {
-    await fh.writeFile(text, { encoding: 'utf8', signal });
-    await fh.sync();
-    closed = true;
-    await fh.close();
-  } catch (error) {
-    if (!closed) await fh.close().catch(() => {});
-    await unlink(target).catch(() => {});
-    throw error;
-  }
+  return {
+    async workspace_read({ path, offset = 0, limit = 65536, version }, signal) {
+      if (!Number.isSafeInteger(offset) || offset < 0) throw new TypeError('offset must be a non-negative safe integer in bytes');
+      if (!Number.isSafeInteger(limit) || limit < 4 || limit > 262144) throw new TypeError('limit must be an integer from 4 to 262144 bytes');
+      if (version !== undefined) validateVersion(version);
+      return readPage(target, path, offset, limit, version, signal);
+    },
+    workspace_write({ path, text, version }, signal) {
+      if (typeof text !== 'string') throw new TypeError('text must be a UTF-8 string');
+      if (version !== undefined) validateVersion(version);
+      return change(path, version, signal, () => ({ text, created: version === undefined }));
+    },
+    workspace_edit({ path, version, ...args }, signal) {
+      if (typeof version !== 'string' || !version) throw new TypeError('version is required');
+      const edits = editList(args);
+      return change(path, version, signal, async key => {
+        const original = decode(await readFile(key, { signal }));
+        const text = applyEdits(original, edits);
+        return { text, replacements: edits.length, ...(text === original && { unchanged: true }) };
+      });
+    },
+  };
 }

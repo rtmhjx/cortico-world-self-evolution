@@ -1,23 +1,14 @@
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { chmod, mkdir, readFile, stat, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import test from 'node:test';
-import { createExclusive, renameWithRetry } from '../src/runtime/files.mjs';
+import { createExclusive } from '../src/runtime/files.mjs';
+import { renameWithRetry } from '../src/runtime/rename.mjs';
+import { makeWorkspace, tempArea } from '../test-support/workspace.mjs';
 import { openWorkspace } from '../src/runtime/index.mjs';
 
-async function makeTempWorkspace(t, options = {}) {
-  const root = await mkdtemp(join(tmpdir(), 'workspace-files-'));
-  let ws;
-  t.after(async () => {
-    await ws?.dispose();
-    await rm(root, { recursive: true, force: true });
-  });
-  ws = await openWorkspace({ root, permissions: new Set(['read', 'write']), ...options });
-  const invoke = async (name, args) => JSON.parse(await ws.handlers.get(name)(args));
-  return { root, ws, invoke };
-}
+const makeTempWorkspace = t => makeWorkspace(t, { permissions: ['read', 'write'] });
 
 test('T-files-1: atomic edit and write preserve executable file mode', { skip: process.platform === 'win32' }, async t => {
   const { root, invoke } = await makeTempWorkspace(t);
@@ -120,8 +111,7 @@ test('T-files-5: workspace_write creates nested dirs, rejects existing without v
 });
 
 test('T-files-6: createExclusive cleans up on abort and never leaves a half-written file', async t => {
-  const dir = await mkdtemp(join(tmpdir(), 'workspace-excl-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  const { root: dir } = tempArea(t);
 
   const preAbortedTarget = join(dir, 'pre-aborted.txt');
   const controller1 = new AbortController();
@@ -206,27 +196,23 @@ test('T-files-9: multi-page workspace_read works without version and rejects mis
   );
 });
 
-test('T-files-10: protectedPaths configured via symlink still blocks writes to canonical target', { skip: process.platform === 'win32' }, async t => {
-  const outer = await mkdtemp(join(tmpdir(), 'workspace-prot-'));
-  let ws;
-  t.after(async () => {
-    await ws?.dispose();
-    await rm(outer, { recursive: true, force: true });
-  });
+test('T-files-10: a protected directory and its alias share the same write boundary', async t => {
+  const { root: outer, after } = tempArea(t);
   const realProtected = join(outer, 'real-secret');
   const linkProtected = join(outer, 'link-secret');
   await mkdir(realProtected);
-  await symlink(realProtected, linkProtected);
+  await symlink(realProtected, linkProtected, process.platform === 'win32' ? 'junction' : 'dir');
 
-  ws = await openWorkspace({
+  const ws = await openWorkspace({
     root: outer,
     permissions: new Set(['read', 'write']),
     protectedPaths: [linkProtected],
   });
+  after(() => ws.dispose());
   const write = args => ws.handlers.get('workspace_write')(args);
 
-  await assert.rejects(
-    write({ path: join(realProtected, 'file.txt'), text: 'blocked' }),
-    /WORKSPACE_PROTECTED_PATH/,
-  );
+  for (const parent of [realProtected, linkProtected]) {
+    await assert.rejects(write({ path: join(parent, 'new', 'file.txt'), text: 'blocked' }), /WORKSPACE_PROTECTED_PATH/);
+    assert.equal(existsSync(join(parent, 'new')), false);
+  }
 });

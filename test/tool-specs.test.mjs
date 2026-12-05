@@ -6,24 +6,12 @@ const FORBIDDEN_COMBINATORS = new Set(['oneOf', 'anyOf', 'allOf', 'not']);
 
 function assertCleanObjectSchemas(node, path = 'root') {
   if (!node || typeof node !== 'object') return;
-  if (Array.isArray(node)) {
-    node.forEach((item, index) => assertCleanObjectSchemas(item, `${path}[${index}]`));
-    return;
-  }
-  for (const key of Object.keys(node)) {
-    assert.ok(!FORBIDDEN_COMBINATORS.has(key), `Forbidden combinator "${key}" at ${path}`);
-  }
   if (node.type === 'object') {
     assert.equal(node.additionalProperties, false, `Missing additionalProperties:false at ${path}`);
   }
   for (const [key, value] of Object.entries(node)) {
-    if (key === 'properties' && value && typeof value === 'object') {
-      for (const [propName, propSchema] of Object.entries(value)) {
-        assertCleanObjectSchemas(propSchema, `${path}.properties.${propName}`);
-      }
-    } else {
-      assertCleanObjectSchemas(value, `${path}.${key}`);
-    }
+    assert.ok(!FORBIDDEN_COMBINATORS.has(key), `Forbidden combinator "${key}" at ${path}`);
+    assertCleanObjectSchemas(value, `${path}.${key}`);
   }
 }
 
