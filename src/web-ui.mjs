@@ -1,5 +1,5 @@
 import { fileURLToPath } from 'node:url';
-import { AGENTS, ID, MAX_TIMEOUT_MS } from './config.mjs';
+import { AGENTS, ID, LIMITS } from './config.mjs';
 
 const envPromptPath = fileURLToPath(new URL('../ENV_PROMPT.md', import.meta.url));
 const owner = `world:${ID}`;
@@ -34,22 +34,24 @@ function workspaceConfigGroups(zh) {
           : 'Required only when mode is workspace-write and command execution is enabled: acknowledge that workspace_run is not OS-sandboxed.', { 'x-warning': true }),
     }),
     group(`${owner}:subagents`, zh ? '异步编码子代理' : 'Background Coding Agents',
-      zh ? '开启后可把编码任务交给本机 CLI。保存后重启 World 以应用配置。' :
-        'Delegate coding tasks to installed CLIs. Restart the World to apply changes.', {
+      zh ? '开启后可将编码任务异步交给本机 CLI 处理，保存后重启 World 生效。' :
+        'Delegate coding tasks asynchronously to installed local CLIs. Restart this World to apply changes.', {
       'worlds.workspace.allowSubagent': field('boolean', zh ? '允许编码子代理' : 'Allow coding agents',
-        zh ? '默认关闭。还需开启命令执行权限。' : 'Off by default. Also requires command execution permission.', { 'x-warning': true }),
+        zh ? '默认关闭；启用后需同时保留命令执行权限。' : 'Off by default; also requires active command execution permission.', { 'x-warning': true }),
       'worlds.workspace.subagentAllowedAgents': field('string', zh ? '允许的适配器' : 'Allowed adapters',
-        zh ? `用逗号分隔。可选 ${AGENTS.join(', ')}。留空禁止全部。` :
-          `Comma-separated names from ${AGENTS.join(', ')}. Leave blank to allow none.`),
+        zh ? `用逗号分隔适配器名称（可选：${AGENTS.join(', ')}）；留空则禁止全部。` :
+          `Comma-separated adapter names from ${AGENTS.join(', ')}; leave blank to allow none.`),
       'worlds.workspace.subagentMaxConcurrent': field('integer', zh ? '并发任务上限' : 'Maximum concurrent tasks',
-        zh ? '每个作业目录最多同时运行 1 至 16 个子代理，默认 3 个。' : 'Allow 1 to 16 simultaneous agent jobs per job directory. Default is 3.',
-        { minimum: 1, maximum: 16 }),
+        zh ? `每个作业目录最多同时运行 ${LIMITS.subagentConcurrent.min} 至 ${LIMITS.subagentConcurrent.max} 个子代理，默认 ${LIMITS.subagentConcurrent.default} 个。` :
+          `Allow ${LIMITS.subagentConcurrent.min} to ${LIMITS.subagentConcurrent.max} simultaneous agent jobs per job directory (default ${LIMITS.subagentConcurrent.default}).`,
+        { minimum: LIMITS.subagentConcurrent.min, maximum: LIMITS.subagentConcurrent.max }),
       'worlds.workspace.subagentDefaultTimeoutMs': field('integer', zh ? '默认超时（毫秒）' : 'Default timeout (ms)',
-        zh ? '默认 1800000 毫秒（30 分钟）。超时终止进程树。' : 'Defaults to 1800000 ms (30 minutes). Expiry terminates the process tree.',
-        { minimum: 100, maximum: MAX_TIMEOUT_MS }),
+        zh ? `默认 ${LIMITS.timeoutMs.defaultSubagent} 毫秒（30 分钟，范围 ${LIMITS.timeoutMs.min}–${LIMITS.timeoutMs.max}）；超时将终止整棵子进程树。` :
+          `Defaults to ${LIMITS.timeoutMs.defaultSubagent} ms (30 minutes, range ${LIMITS.timeoutMs.min}–${LIMITS.timeoutMs.max}); expiry terminates the process tree.`,
+        { minimum: LIMITS.timeoutMs.min, maximum: LIMITS.timeoutMs.max }),
       'worlds.workspace.subagentCustomCommand': field('string', zh ? '自定义命令与参数' : 'Custom executable and arguments',
-        zh ? '输入 JSON 数组文本，首项为程序，其余各项为独立参数。任务默认经标准输入传入。原生程序也可用单独一项 {prompt} 接收任务。留空停用 custom。' :
-          'Enter a JSON array of executable and arguments. Tasks arrive on stdin, or as one {prompt} argument for native executables. Leave blank to disable custom.'),
+        zh ? '输入 JSON 数组文本（如 ["node","/path/to/agent.mjs"]），首项为程序，其余为独立参数；任务默认通过 stdin 传入，原生程序也可用单独一项 "{prompt}" 接收；留空停用 custom。' :
+          'Enter a JSON array of executable and arguments (e.g. ["node","/path/to/agent.mjs"]). Tasks arrive on stdin, or as a standalone "{prompt}" argument for native executables; leave blank to disable custom.'),
     }),
     group(`${owner}:runtime`, zh ? '目录与执行参数' : 'Directories & Execution',
       zh
@@ -65,8 +67,9 @@ function workspaceConfigGroups(zh) {
           : 'Absolute path on a local disk; leave blank to use <dataDir>/workspace-jobs.', { 'x-path': { kind: 'directory' } }),
       'worlds.workspace.maxWaitMs': field('integer', zh ? '单次等待上限' : 'Max Synchronous Wait',
         zh
-          ? 'workspace_run 转入后台前的最大同步等待秒数（0–3600 秒，默认 600 秒）。'
-          : 'Maximum synchronous wait before workspace_run backgrounds a command (0–3600 s, default 600 s).', { minimum: 0, maximum: 3600000, multipleOf: 1000, 'x-scale': 1000, 'x-suffix': 's' }),
+          ? `workspace_run 转入后台前的最大同步等待秒数（0–${LIMITS.waitMs.max / 1000} 秒，默认 ${LIMITS.waitMs.defaultMax / 1000} 秒）。`
+          : `Maximum synchronous wait before workspace_run backgrounds a command (0–${LIMITS.waitMs.max / 1000} s, default ${LIMITS.waitMs.defaultMax / 1000} s).`,
+        { minimum: LIMITS.waitMs.min, maximum: LIMITS.waitMs.max, multipleOf: 1000, 'x-scale': 1000, 'x-suffix': 's' }),
       'worlds.workspace.loginShell': field('boolean', zh ? '使用登录 Shell（loginShell）' : 'Use Login Shell',
         zh
           ? 'Linux 下执行 script 时是否使用 -lc 加载登录态 PATH 环境（关闭则使用 -c）。'
@@ -75,22 +78,23 @@ function workspaceConfigGroups(zh) {
   ];
 }
 
-export function workspaceWebUi(language, { cfg, specs, error }, state, shellName) {
+export function workspaceWebUi(language, snapshot, lampState, shellName) {
+  const { cfg, specs, error } = snapshot;
   const zh = language === 'zh' || language === 'zh-Hant';
-  const agents = specs.some(spec => spec.name === 'workspace_subagent');
+  const hasSubagent = specs.some(spec => spec.name === 'workspace_subagent');
   const hint = {
     online: zh ? `${cfg.mode} · ${specs.length} 个工具就绪` : `${cfg.mode} · ${specs.length} tools ready`,
     loading: zh ? '正在挂载工作区' : 'Mounting workspace',
     offline: zh ? '未激活' : 'Inactive',
     error: error?.message,
-  }[state];
+  }[lampState];
   return {
     label: zh ? '自我进化' : 'Self Evolution',
-    lamps: [{ label: zh ? '工作区' : 'Workspace', state, hint }],
+    lamps: [{ label: zh ? '工作区' : 'Workspace', state: lampState, hint }],
     badges: [
       { label: zh ? '模式' : 'Mode', value: cfg.mode, tone: cfg.unrestricted ? 'on' : 'plain' },
       { label: zh ? '工具' : 'Tools', value: `${specs.length}/6`, tone: specs.length > 0 ? 'on' : 'off' },
-      { label: zh ? '子代理' : 'Coding agents', value: agents ? (zh ? '开启' : 'On') : (zh ? '关闭' : 'Off'), tone: agents ? 'on' : 'off' },
+      { label: zh ? '子代理' : 'Coding agents', value: hasSubagent ? (zh ? '开启' : 'On') : (zh ? '关闭' : 'Off'), tone: hasSubagent ? 'on' : 'off' },
       { label: 'Shell', value: shellName, tone: 'plain' },
     ],
     config: workspaceConfigGroups(zh),

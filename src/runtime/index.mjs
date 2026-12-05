@@ -1,4 +1,4 @@
-import { DEFAULT_WAIT_LIMIT, defaultWait, MAX_TIMEOUT_MS, PERMS, permits, subagentEnabled, subagentSettings, validTimeout, validWaitLimit } from '../config.mjs';
+import { DEFAULT_WAIT_LIMIT, defaultWait, LIMITS, PERMS, permits, subagentEnabled, subagentSettings, validTimeout, validWaitLimit } from '../config.mjs';
 import { getWorkspaceSpecs } from '../tool-specs.mjs';
 import { CommandJobs } from './command-jobs.mjs';
 import { fileTools } from './files.mjs';
@@ -22,11 +22,11 @@ function commandTools(jobs, cwdFor, { maxWaitMs, processEnv, envDenylist, isolat
         throw new TypeError('command must be a non-empty string and args must be an array of strings');
       }
       if (timeoutMs !== undefined && !validTimeout(timeoutMs)) {
-        throw new TypeError(`timeoutMs must be an integer from 100 to ${MAX_TIMEOUT_MS}`);
+        throw new TypeError(`timeoutMs must be an integer from ${LIMITS.timeoutMs.min} to ${LIMITS.timeoutMs.max}`);
       }
       const directory = await cwdFor(cwd);
       gate();
-      const preview = (scripted ? script : [command, ...args].join(' ')).replace(/\s+/g, ' ').trim().slice(0, 120);
+      const preview = (scripted ? script : [command, ...args].join(' ')).replace(/\s+/g, ' ').trim().slice(0, LIMITS.previewMaxChars);
       const executable = scripted ? shell : command;
       async function execute(runSignal, onChunk) {
         const prepared = scripted ? scriptArguments(script, { loginShell }) : { args };
@@ -41,7 +41,7 @@ function commandTools(jobs, cwdFor, { maxWaitMs, processEnv, envDenylist, isolat
     workspace_job(args) {
       gate();
       if (!jobs) throw new Error('WORKSPACE_JOBS_UNAVAILABLE');
-      return jobs.operate(args);
+      return jobs.operate(args, 'job');
     },
   };
 }
@@ -49,7 +49,9 @@ function commandTools(jobs, cwdFor, { maxWaitMs, processEnv, envDenylist, isolat
 export async function openWorkspace(options) {
   const { mode, unrestricted = !mode || mode === 'danger-full-access', maxWaitMs = DEFAULT_WAIT_LIMIT,
     jobsDir, isCurrent = () => true, onJobComplete, onJobError } = options;
-  if (!validWaitLimit(maxWaitMs)) throw new TypeError('maxWaitMs must be a safe integer between 0 and 3600000');
+  if (!validWaitLimit(maxWaitMs)) {
+    throw new TypeError(`maxWaitMs must be a safe integer between ${LIMITS.waitMs.min} and ${LIMITS.waitMs.max}`);
+  }
   const permissions = new Set(PERMS.filter(p => permits(options, p)));
   const subagents = subagentSettings(options);
   const paths = await workspacePaths({ ...options, unrestricted });

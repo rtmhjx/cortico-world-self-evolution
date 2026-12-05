@@ -8,6 +8,15 @@ import { workspaceWebUi } from './web-ui.mjs';
 
 const skillPath = fileURLToPath(new URL('../skills/workspace/SKILL.md', import.meta.url));
 
+const TOOL_PERMISSION = {
+  workspace_read: 'read',
+  workspace_write: 'write',
+  workspace_edit: 'write',
+  workspace_run: 'execute',
+  workspace_job: 'execute',
+  workspace_subagent: 'execute',
+};
+
 const TOOL_SUMMARIES = {
   workspace_read: {
     zh: '按 64 KiB 分页读取 UTF-8 文件或列出目录内容。',
@@ -130,9 +139,9 @@ function create(ctx) {
       };
     },
     webUi(language = 'zh') {
-      const state = currentState();
-      const lamp = state.error ? 'error' : active ? 'online' : owner ? 'loading' : 'offline';
-      return workspaceWebUi(language, state, lamp, shellName);
+      const snapshot = currentState();
+      const lampState = snapshot.error ? 'error' : active ? 'online' : owner ? 'loading' : 'offline';
+      return workspaceWebUi(language, snapshot, lampState, shellName);
     },
     tools() {
       const snapshot = active;
@@ -140,10 +149,18 @@ function create(ctx) {
       return specs.map(spec => ({
         ...spec,
         async handler(args, context) {
-          if (spec.name === 'workspace_subagent' && !subagentGate()) throw new Error('WORKSPACE_SUBAGENT_DISABLED');
+          const perm = TOOL_PERMISSION[spec.name];
           const current = snapshot ?? active;
-          if (!current || current.owner !== owner) throw new Error('WORKSPACE_UNAVAILABLE');
-          if (!currentState().specs.some(s => s.name === spec.name)) throw new Error('WORKSPACE_PERMISSION_DENIED');
+          if (!current || current.owner !== owner) {
+            if (spec.name === 'workspace_subagent' && !subagentGate()) throw new Error('WORKSPACE_SUBAGENT_DISABLED');
+            throw new Error('WORKSPACE_UNAVAILABLE');
+          }
+          if (spec.name === 'workspace_subagent' && !(current.cfg.allowSubagent && subagentGate())) {
+            throw new Error('WORKSPACE_SUBAGENT_DISABLED');
+          }
+          if (!perm || !current.cfg.permissions.has(perm) || !permits(ctx?.cfg, perm)) {
+            throw new Error('WORKSPACE_PERMISSION_DENIED');
+          }
           const fn = current.runtime.handlers.get(spec.name);
           if (!fn) throw new Error('WORKSPACE_UNAVAILABLE');
           return fn(args, context);

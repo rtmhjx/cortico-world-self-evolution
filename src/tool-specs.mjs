@@ -1,4 +1,4 @@
-import { AGENTS, DEFAULT_WAIT_LIMIT, defaultWait, MAX_TIMEOUT_MS, PERMS, permits, subagentEnabled } from './config.mjs';
+import { AGENTS, DEFAULT_WAIT_LIMIT, defaultWait, LIMITS, PERMS, permits, subagentEnabled } from './config.mjs';
 
 const str = { type: 'string' };
 const obj = (properties, required = []) =>
@@ -35,7 +35,8 @@ export function getWorkspaceSpecs(cfg = {}) {
       `Use script (${shell}) for pipes, or command + args to avoid quoting. Waits up to waitMs (default ${defaultWaitMs}); ` +
       `if still running it returns a job id and wakes this session when done. End the turn instead of polling.`,
     parameters: obj({ script: str, command: str, args: { type: 'array', items: str }, cwd: str,
-      waitMs: { type: 'integer', minimum: 0, maximum: maxWaitMs }, timeoutMs: { type: 'integer', minimum: 100 } }),
+      waitMs: { type: 'integer', minimum: LIMITS.waitMs.min, maximum: maxWaitMs },
+      timeoutMs: { type: 'integer', minimum: LIMITS.timeoutMs.min, maximum: LIMITS.timeoutMs.max } }),
   }, {
     name: 'workspace_job', tags: ['act'],
     description: 'List, read or cancel background jobs started by workspace_run. Reading a running job shows its latest output.',
@@ -47,7 +48,7 @@ export function getWorkspaceSpecs(cfg = {}) {
       'Use id to read its handoff, cancel or clean up a finished worktree. Isolation defaults on in Git.',
     parameters: obj({ action: { type: 'string', enum: ['detect', 'spawn', 'list', 'read', 'cancel', 'cleanup'] },
       agent: { type: 'string', enum: AGENTS }, prompt: str, cwd: str, isolateWorktree: { type: 'boolean' },
-      timeoutMs: { type: 'integer', minimum: 100, maximum: MAX_TIMEOUT_MS }, id: str,
+      timeoutMs: { type: 'integer', minimum: LIMITS.timeoutMs.min, maximum: LIMITS.timeoutMs.max }, id: str,
       offset: { type: 'integer', minimum: 0, description: 'list only. Continue at nextOffset.' } }, ['action']),
   });
   return specs;
