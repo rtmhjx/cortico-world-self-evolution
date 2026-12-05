@@ -1,13 +1,16 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { EventEmitter, once } from 'node:events';
 import { existsSync } from 'node:fs';
 import { mkdir, readFile, readdir, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { devNull } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { LIMITS } from '../src/config.mjs';
 import { openWorkspace } from '../src/runtime/index.mjs';
+import { agentAdapters } from '../src/runtime/subagent-adapters.mjs';
 import world from '../src/world.mjs';
 import { tempArea } from '../test-support/workspace.mjs';
 
@@ -507,4 +510,206 @@ test('large agent output preserves its exact byte count and a bounded durable ta
   const saved = await readFile(join(jobsDir, id + '.json'), 'utf8');
   assert.ok(saved.length < 24000);
   assert.equal(JSON.parse(saved).result.truncated, true);
+});
+
+test('partial and pre-branch worktree interruption recovers cleanly via cleanup while forged .git dirs are rejected', async t => {
+  const area = tempArea(t);
+  const root = await realpath(await mkdir(join(area.root, 'repo'), { recursive: true }));
+  const jobsDir = await realpath(await mkdir(join(area.root, 'jobs'), { recursive: true }));
+  git(root, 'init', '-q', '-b', 'main');
+  git(root, 'commit', '--allow-empty', '-qm', 'base');
+  const base = git(root, 'rev-parse', 'HEAD');
+  const worktreesRoot = join(jobsDir, 'worktrees');
+
+  const partialId = randomUUID();
+  const partialTree = join(worktreesRoot, partialId);
+  await mkdir(join(partialTree, 'partial-subdir'), { recursive: true });
+  await writeFile(join(partialTree, 'partial-subdir', 'temp.txt'), 'half-checked-out');
+  git(root, 'branch', 'workspace/subagent-' + partialId, base);
+
+  const detachedId = randomUUID();
+  const detachedTree = join(worktreesRoot, detachedId);
+  git(root, 'worktree', 'add', '--detach', detachedTree, base);
+  git(root, 'branch', 'workspace/subagent-' + detachedId, base);
+
+  const forgedId = randomUUID();
+  const forgedTree = join(worktreesRoot, forgedId);
+  await mkdir(join(forgedTree, '.git'), { recursive: true });
+
+  const legacyDirtyId = randomUUID();
+  const legacyDirtyTree = join(worktreesRoot, legacyDirtyId);
+  await mkdir(legacyDirtyTree, { recursive: true });
+  await writeFile(join(legacyDirtyTree, 'stray.txt'), 'keep');
+
+  const makeEntry = (id, worktree, worktreePrepared) => ({
+    id, command: 'custom', preview: 'custom', state: 'failed',
+    startedAt: Date.now() - 1000, endedAt: Date.now(),
+    subagent: {
+      agent: 'custom', repo: root, requestedCwd: root, cwd: worktree, worktree,
+      branch: 'workspace/subagent-' + id, base,
+      ...(worktreePrepared !== undefined && { worktreePrepared }),
+    },
+  });
+  for (const [id, tree, prep] of [
+    [partialId, partialTree, false],
+    [detachedId, detachedTree, false],
+    [forgedId, forgedTree, false],
+    [legacyDirtyId, legacyDirtyTree, undefined],
+  ]) {
+    await writeFile(join(jobsDir, id + '.json'), JSON.stringify(makeEntry(id, tree, prep)));
+  }
+
+  const ws = await openWorkspace({
+    root, jobsDir, allowSubagent: true, subagentCustomCommand: JSON.stringify(custom),
+  });
+  area.after(() => ws.dispose());
+  const call = use(ws);
+
+  const partialRes = await call({ action: 'cleanup', id: partialId });
+  assert.equal(partialRes.cleaned, true);
+  assert.equal(partialRes.branchRetained, false);
+  assert.equal(existsSync(partialTree), false);
+  assert.equal(git(root, 'branch', '--list', 'workspace/subagent-' + partialId), '');
+
+  const detachedRes = await call({ action: 'cleanup', id: detachedId });
+  assert.equal(detachedRes.cleaned, true);
+  assert.equal(detachedRes.branchRetained, false);
+  assert.equal(existsSync(detachedTree), false);
+  assert.equal(git(root, 'branch', '--list', 'workspace/subagent-' + detachedId), '');
+  assert.equal(git(root, 'worktree', 'list', '--porcelain').includes(detachedId), false);
+
+  await assert.rejects(call({ action: 'cleanup', id: forgedId }), /WORKTREE_OWNERSHIP/);
+  assert.equal(existsSync(join(forgedTree, '.git')), true);
+
+  await assert.rejects(call({ action: 'cleanup', id: legacyDirtyId }), /WORKTREE_OWNERSHIP/);
+  assert.equal(existsSync(join(legacyDirtyTree, 'stray.txt')), true);
+});
+
+test('invalid cwd and uncommitted subdirectory fail with clear errors and roll back worktrees', async t => {
+  const { root, jobsDir, call, finish } = await harness(t);
+  await writeFile(join(root, 'plain.txt'), 'not a directory');
+
+  for (const badCwd of ['missing-dir', 'plain.txt', join('plain.txt', 'nested')]) {
+    await assert.rejects(call(launch('edit', { cwd: badCwd })), /WORKSPACE_CWD_NOT_FOUND/);
+  }
+  assert.deepEqual((await call({ action: 'list' })).subagents, []);
+
+  git(root, 'init', '-q', '-b', 'main');
+  git(root, 'commit', '--allow-empty', '-qm', 'base');
+  const uncommitted = join(root, 'uncommitted-sub');
+  await mkdir(uncommitted);
+  await writeFile(join(uncommitted, 'draft.txt'), 'unstaged');
+
+  for (const isolateWorktree of [undefined, true]) {
+    const receipt = await finish((await call(launch('edit', { cwd: 'uncommitted-sub', isolateWorktree }))).jobId);
+    assert.equal(receipt.state, 'failed');
+    assert.match(receipt.error, /WORKSPACE_SUBAGENT_CWD_NOT_IN_HEAD/);
+    assert.equal(receipt.worktree, null);
+    assert.equal(receipt.branch, null);
+    assert.equal(receipt.cleaned, true);
+    assert.equal(existsSync(join(uncommitted, 'tracked.txt')), false);
+    assert.equal(git(root, 'branch', '--list', 'workspace/subagent-*'), '');
+    assert.deepEqual(await readdir(join(jobsDir, 'worktrees')).catch(() => []), []);
+    assert.equal((await call({ action: 'cleanup', id: receipt.jobId })).cleaned, true);
+  }
+
+  const shared = await finish((await call(launch('edit', { cwd: 'uncommitted-sub', isolateWorktree: false }))).jobId);
+  assert.equal(shared.state, 'completed');
+  assert.equal(await readFile(join(uncommitted, 'tracked.txt'), 'utf8'), 'edited\n');
+});
+
+test('malformed PATH entries (including ELOOP) and trailing-comma subagentAllowedAgents work cleanly', async t => {
+  const defaults = world.defaults();
+  assert.doesNotThrow(() => world.preflight({ cfg: { ...defaults, subagentAllowedAgents: 'codex, ' } }));
+  assert.doesNotThrow(() => world.preflight({ cfg: { ...defaults, subagentAllowedAgents: ' , ' } }));
+  assert.throws(() => world.preflight({ cfg: { ...defaults, subagentAllowedAgents: 'codex, foo' } }), /subagentAllowedAgents/);
+
+  const { root } = tempArea(t);
+  const notADir = join(root, 'regular-file-on-path');
+  await writeFile(notADir, 'not a dir');
+  const missingDir = join(root, 'does-not-exist');
+  const validBin = join(root, 'valid-bin');
+  await mkdir(validBin);
+  const win = process.platform === 'win32';
+  for (const name of ['codex', 'claude']) {
+    const shim = win ? `@"${process.execPath}" "${mock}" ${name} %*\r\n` :
+      `#!/bin/sh\nexec "${process.execPath}" "${mock}" ${name} "$@"\n`;
+    await writeFile(join(validBin, name + (win ? '.cmd' : '')), shim, { mode: 0o755 });
+  }
+  const baseEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => k.toUpperCase() !== 'PATH'));
+
+  const commaHarness = await harness(t, {
+    processEnv: { ...baseEnv, PATH: [notADir, missingDir, validBin].join(delimiter) },
+    subagentAllowedAgents: 'codex, ',
+  });
+  assert.deepEqual((await commaHarness.call({ action: 'detect' })).agents, [
+    { agent: 'codex', path: join(validBin, 'codex' + (win ? '.cmd' : '')) },
+  ]);
+  await assert.rejects(commaHarness.call(launch('x', { agent: 'claude' })), /WORKSPACE_SUBAGENT_NOT_ALLOWED/);
+
+  if (process.platform !== 'win32') {
+    const eloopDir = join(root, 'eloop-bin');
+    await mkdir(eloopDir);
+    await symlink(join(eloopDir, 'codex'), join(eloopDir, 'codex'));
+    const loopHarness = await harness(t, {
+      processEnv: { ...baseEnv, PATH: [eloopDir, notADir, missingDir, validBin].join(delimiter) },
+      subagentAllowedAgents: ['codex', 'claude'],
+    });
+    assert.deepEqual((await loopHarness.call({ action: 'detect' })).agents, [
+      { agent: 'codex', path: join(validBin, 'codex') },
+      { agent: 'claude', path: join(validBin, 'claude') },
+    ]);
+  }
+});
+
+test('opencode probe timeout exits fast instead of hanging for default 30m task timeout', async t => {
+  assert.ok(LIMITS.probeTimeoutMs > 0 && LIMITS.probeTimeoutMs < LIMITS.timeoutMs.defaultSubagent);
+  assert.equal(agentAdapters().get('opencode') !== undefined, true);
+
+  const { root } = tempArea(t);
+  const bin = join(root, 'bin');
+  await mkdir(bin);
+  const hangScript = join(root, 'hang-opencode.mjs');
+  const marker = join(root, 'probe.pid');
+  await writeFile(hangScript, `
+    import { writeFileSync } from 'node:fs';
+    const args = process.argv.slice(2);
+    const mode = process.env.PROBE_HANG_MODE || 'help';
+    if ((mode === 'help' && args.includes('--help')) || (mode === 'version' && args[0] === '--version')) {
+      writeFileSync(${JSON.stringify(marker)}, String(process.pid));
+      setInterval(() => {}, 60000);
+    } else if (args.includes('--help')) {
+      console.log('opencode run [message..]');
+      process.exit(0);
+    }
+  `);
+  const win = process.platform === 'win32';
+  const shim = win ? `@"${process.execPath}" "${hangScript}" %*\r\n` :
+    `#!/bin/sh\nexec "${process.execPath}" "${hangScript}" "$@"\n`;
+  await writeFile(join(bin, 'opencode' + (win ? '.cmd' : '')), shim, { mode: 0o755 });
+  const baseEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => k.toUpperCase() !== 'PATH'));
+
+  for (const mode of ['help', 'version']) {
+    await rm(marker, { force: true });
+    const h = await harness(t, {
+      processEnv: { ...baseEnv, PATH: bin, PROBE_HANG_MODE: mode },
+      subagentAllowedAgents: ['opencode'],
+      subagentDefaultTimeoutMs: LIMITS.timeoutMs.defaultSubagent,
+      probeTimeoutMs: 250,
+    });
+    const startedAt = Date.now();
+    const { jobId } = await h.call({ action: 'spawn', agent: 'opencode', prompt: 'hello', isolateWorktree: false });
+    const receipt = await h.finish(jobId);
+    const elapsed = Date.now() - startedAt;
+    assert.ok(elapsed < 5000, `Expected ${mode} probe timeout < 5000ms, got ${elapsed}ms`);
+    assert.equal(receipt.state, 'failed');
+    assert.match(receipt.error, /WORKSPACE_SUBAGENT_OPENCODE_VERSION: probe timed out/);
+    const pid = Number(await readFile(marker, 'utf8'));
+    await t.waitFor(async () => {
+      try { process.kill(pid, 0); }
+      catch (err) { assert.equal(err.code, 'ESRCH'); return; }
+      if (process.platform === 'linux') assert.match(await readFile('/proc/' + pid + '/stat', 'utf8'), /\) Z /);
+      else assert.fail('hanging opencode probe child is still alive');
+    }, { timeout: 5000 });
+  }
 });

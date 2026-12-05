@@ -78,4 +78,10 @@ test('malformed final sequences, invalid interior bytes and binary data fail on 
   await writeFile(join(root, path), '');
   const page = await invoke('workspace_read', { path });
   assert.deepEqual([page.text, page.nextOffset, page.complete], ['', 0, true]);
+
+  await writeFile(join(root, path), '\uFEFF😀');
+  const bomPage = await invoke('workspace_read', { path, limit: 4 });
+  assert.deepEqual([bomPage.text, bomPage.nextOffset, bomPage.complete], ['', 3, false]);
+  const emojiPage = await invoke('workspace_read', { path, offset: bomPage.nextOffset, limit: 4 });
+  assert.deepEqual([emojiPage.text, emojiPage.nextOffset, emojiPage.complete], ['😀', 7, true]);
 });

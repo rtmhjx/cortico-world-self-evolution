@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { readdir, readFile } from 'node:fs/promises';
+import { readdir, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { makeWorkspace, tempArea } from '../test-support/workspace.mjs';
+import { getEnv, normalizeSpawnEnv, windowsSystemPath } from '../src/runtime/env.mjs';
 import { buildIsolatedCommand, classifyExitDiagnostic } from '../src/runtime/linux-scope.mjs';
 import { scriptArguments } from '../src/runtime/shell.mjs';
 import { spawnCommand } from '../src/runtime/process.mjs';
@@ -163,4 +165,74 @@ test('cancelling a job closes the inherited output pipes of its descendants', as
   await t.waitFor(() => assert.ok(existsSync(marker)), { timeout: 10000 });
   await job({ action: 'cancel', id });
   await t.waitFor(async () => assert.equal((await job({ action: 'read', id })).state, 'cancelled'), { timeout: 10000 });
+});
+
+test('T-proc-2b: regular file cwd throws WORKSPACE_CWD_NOT_FOUND', async t => {
+  const { root, run } = await makeWorkspace(t);
+  await writeFile(join(root, 'plain.txt'), 'not a directory');
+  await assert.rejects(
+    run({ command: process.execPath, args: ['-v'], cwd: 'plain.txt' }),
+    /WORKSPACE_CWD_NOT_FOUND/,
+  );
+});
+
+test('env normalization deduplicates Windows case-colliding keys and falls back to SystemRoot', () => {
+  assert.equal(getEnv({ Path: 'C:\\a', PATH: 'C:\\b' }, 'path', 'win32'), 'C:\\b');
+  assert.equal(getEnv({ Path: 'C:\\a', PATH: 'C:\\b' }, 'path', 'linux'), undefined);
+  assert.equal(
+    windowsSystemPath({ systemroot: 'D:\\Win' }, 'System32', 'cmd.exe'),
+    'D:\\Win\\System32\\cmd.exe',
+  );
+  const previousSystemRoot = process.env.SystemRoot;
+  delete process.env.SystemRoot;
+  try {
+    assert.equal(windowsSystemPath({ SystemRoot: '   ' }, 'System32', 'cmd.exe'), 'C:\\Windows\\System32\\cmd.exe');
+  } finally {
+    if (previousSystemRoot !== undefined) process.env.SystemRoot = previousSystemRoot;
+  }
+
+  const normalized = normalizeSpawnEnv(
+    { Path: 'C:\\old', PATH: 'C:\\new', SECRET: '1', GIT_DIR: '/bad/git', git_work_tree: '/bad/wt', KEEP: 'ok' },
+    ['secret'],
+    { stripGit: true, extra: { keep: 'override' }, platform: 'win32' },
+  );
+  assert.deepEqual(normalized, { PATH: 'C:\\new', keep: 'override' });
+});
+
+test('windowsAgentCommand fails with WORKSPACE_SUBAGENT_WINDOWS_SUPERVISOR_UNAVAILABLE and cleans up temp dir', async t => {
+  const { root } = tempArea(t);
+  const modUrl = new URL('../src/runtime/windows-agent.mjs', import.meta.url).href;
+  const probe = `
+    import { windowsAgentCommand } from ${JSON.stringify(modUrl)};
+    try {
+      await windowsAgentCommand(['node', '-v'], undefined, { SystemRoot: ${JSON.stringify(root)} });
+      process.exit(1);
+    } catch (error) {
+      console.error(error.message);
+      process.exit(error.message.includes('WORKSPACE_SUBAGENT_WINDOWS_SUPERVISOR_UNAVAILABLE') ? 0 : 2);
+    }
+  `;
+  const res = spawnSync(process.execPath, ['--input-type=module', '-e', probe], {
+    env: { ...process.env, TMPDIR: root, TEMP: root, TMP: root },
+    encoding: 'utf8',
+  });
+  assert.equal(res.status, 0, res.stderr);
+  assert.match(res.stderr, /WORKSPACE_SUBAGENT_WINDOWS_SUPERVISOR_UNAVAILABLE/);
+  assert.deepEqual(await readdir(root), []);
+});
+
+test('linux scope launcher suppresses oom_score_adj permission errors without polluting stderr', { skip: process.platform !== 'linux' }, () => {
+  const built = buildIsolatedCommand(['echo', 'ok'], {
+    platform: 'linux', env: {}, isolateScope: true, systemdRunPath: 'systemd-run', unitName: 'unit',
+  });
+  const launcher = built.argv[built.argv.indexOf('/bin/sh') + 2];
+  assert.match(launcher, /2>\/dev\/null \|\| :/);
+  const patched = launcher.replace('/proc/self/oom_score_adj', '/proc/1/oom_score_adj');
+  const res = spawnSync('/bin/sh', ['-c', patched, 'cortico-workspace', '400', process.execPath, '-e', 'process.stdout.write("clean\\n")'], {
+    stdio: ['ignore', 'pipe', 'pipe', 'pipe'],
+    encoding: 'utf8',
+  });
+  assert.equal(res.status, 0);
+  assert.equal(res.stdout, 'clean\n');
+  assert.equal(res.stderr, '');
 });

@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { makeWorkspace, tempArea } from '../test-support/workspace.mjs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { CommandJobs } from '../src/runtime/command-jobs.mjs';
 import { openWorkspace } from '../src/runtime/index.mjs';
+import world from '../src/world.mjs';
 
 const until = (t, condition) => t.waitFor(() => assert.ok(condition()), { interval: 10, timeout: 10000 });
 
@@ -386,4 +387,179 @@ test('shutdown before spawn persists an interrupted receipt for the next owner',
   const entry = restored.operate({ action: 'read', id });
   assert.equal(entry.state, 'interrupted');
   assert.equal(entry.result.reason, 'aborted');
+});
+
+test('subagent prune protects uncleaned worktrees while enforcing maxRetained/maxAgeMs on worktree-free and cleaned subagents', async t => {
+  const { root: dir, after } = tempArea(t);
+  const now = Date.now();
+  const uncleanedId = randomUUID();
+  const cleanedId = randomUUID();
+  const expiredNoTreeId = randomUUID();
+  const pinnedRecord = {
+    id: uncleanedId, command: 'codex', preview: 'codex', state: 'completed',
+    startedAt: now - 10 * 86400_000, endedAt: now - 9 * 86400_000, noticeAttempts: 4,
+    subagent: { agent: 'codex', worktree: join(dir, 'worktrees', uncleanedId), cleaned: false },
+  };
+  const cleanedRecord = {
+    id: cleanedId, command: 'codex', preview: 'codex', state: 'completed',
+    startedAt: now - 10 * 86400_000, endedAt: now - 9 * 86400_000, noticeAttempts: 4,
+    subagent: { agent: 'codex', worktree: join(dir, 'worktrees', cleanedId), cleaned: true },
+  };
+  const expiredNoTree = {
+    id: expiredNoTreeId, command: 'codex', preview: 'codex', state: 'failed',
+    startedAt: now - 10 * 86400_000, endedAt: now - 9 * 86400_000, noticeAttempts: 4,
+    subagent: { agent: 'codex', worktree: null },
+  };
+  for (const record of [pinnedRecord, cleanedRecord, expiredNoTree]) {
+    writeFileSync(join(dir, `${record.id}.json`), JSON.stringify(record));
+  }
+
+  const jobs = new CommandJobs({
+    directory: dir, maxRetained: 3, maxAgeMs: 7 * 86400_000,
+    notify: () => false, onError: () => {},
+  });
+  after(() => jobs.close());
+
+  assert.equal(existsSync(join(dir, `${uncleanedId}.json`)), true);
+  assert.equal(existsSync(join(dir, `${cleanedId}.json`)), false);
+  assert.equal(existsSync(join(dir, `${expiredNoTreeId}.json`)), false);
+
+  const created = [];
+  for (let i = 0; i < 5; i++) {
+    const started = await jobs.run(
+      { command: 'codex', preview: `sub-${i}`, subagent: { agent: 'codex', worktree: null } },
+      0, undefined, async () => ({ code: 0 }),
+    );
+    created.push(started.id);
+    await until(t, () => jobs.operate({ action: 'read', id: started.id }, 'subagent').state === 'completed');
+    await sleep(2);
+  }
+
+  const listedIds = new Set(jobs.operate({ action: 'list' }, 'subagent').jobs.map(j => j.id));
+  assert.equal(listedIds.has(uncleanedId), true);
+  for (const oldId of created.slice(0, 2)) {
+    assert.equal(listedIds.has(oldId), false);
+    assert.equal(existsSync(join(dir, `${oldId}.json`)), false);
+  }
+  for (const keptId of created.slice(2)) {
+    assert.equal(listedIds.has(keptId), true);
+  }
+  assert.equal(listedIds.size, 4); // 1 pinned worktree + 3 retained worktree-free subagents
+});
+
+test('v2.0.2 jobsDir records load cleanly into v2.1.0, stay isolated from subagents, and deliver workspace.job notices', async t => {
+  const { root, after } = tempArea(t);
+  const botDir = join(root, 'bot');
+  const dataDir = join(root, 'data');
+  const jobsDir = join(dataDir, 'workspace-jobs');
+  mkdirSync(botDir, { recursive: true });
+  mkdirSync(jobsDir, { recursive: true });
+
+  const now = Date.now();
+  const completedId = randomUUID();
+  const retryingId = randomUUID();
+  const runningId = randomUUID();
+  const legacyRecords = [
+    {
+      id: completedId, command: 'node', preview: 'node done.js', state: 'completed',
+      startedAt: now - 5000, endedAt: now - 4000, code: 0, outputBytes: 7,
+      result: { code: 0, output: 'v202-ok', truncated: false },
+    },
+    {
+      id: retryingId, command: 'node', preview: 'node retry.js', state: 'failed',
+      startedAt: now - 3000, endedAt: now - 2000, code: 2, outputBytes: 8, noticeAttempts: 1,
+      result: { code: 2, output: 'v202-err', truncated: false },
+    },
+    {
+      id: runningId, command: 'node', preview: 'node running.js', state: 'running',
+      startedAt: now - 1000,
+    },
+  ];
+  for (const entry of legacyRecords) {
+    writeFileSync(join(jobsDir, `${entry.id}.json`), JSON.stringify(entry));
+  }
+
+  const events = [];
+  const queries = [];
+  const instance = world.create({ botDir, dataDir, cfg: { allowSubagent: true } });
+  const host = {
+    store: {
+      async range(q) { queries.push(q); return []; },
+    },
+    async pushEvent(event) { events.push(event); return { cursor: events.length }; },
+  };
+  await instance.start(host);
+  after(() => instance.stop());
+
+  const callTool = async (name, args) => JSON.parse(await instance.tools().find(s => s.name === name).handler(args));
+  const listed = await callTool('workspace_job', { action: 'list' });
+  assert.deepEqual(listed.jobs.map(j => j.id), [runningId, retryingId, completedId]);
+  assert.deepEqual(await callTool('workspace_subagent', { action: 'list' }), { subagents: [] });
+
+  const readDone = await callTool('workspace_job', { action: 'read', id: completedId });
+  assert.equal(readDone.state, 'completed');
+  assert.equal(readDone.code, 0);
+  assert.equal(readDone.outputBytes, 7);
+  assert.equal(readDone.outputTail, undefined);
+  assert.equal(readDone.result.output, 'v202-ok');
+
+  await until(t, () => events.length === 2);
+  assert.ok(events.every(e => e.type === 'workspace.job'));
+  const retryEvent = events.find(e => e.meta.jobId === retryingId);
+  const interruptedEvent = events.find(e => e.meta.jobId === runningId);
+  assert.equal(retryEvent.meta.state, 'failed');
+  assert.equal(retryEvent.meta.code, 2);
+  assert.match(retryEvent.text, /Read its result with workspace_job\./);
+  assert.equal(interruptedEvent.meta.state, 'unknown-after-restart');
+  assert.deepEqual(queries, [{ source: 'workspace', senderKey: `workspace.job:${retryingId}`, limit: 1 }]);
+  await instance.stop();
+  assert.equal(JSON.parse(readFileSync(join(jobsDir, `${retryingId}.json`), 'utf8')).noticeAttempts, undefined);
+  assert.equal(JSON.parse(readFileSync(join(jobsDir, `${runningId}.json`), 'utf8')).noticeAttempts, undefined);
+});
+
+test('newly completed jobs dispatch without inheriting retry backoff from older failing notices', async t => {
+  const { root: dir, after } = tempArea(t);
+  const blockFirst = Promise.withResolvers();
+  const seen = [];
+  const jobs = new CommandJobs({
+    directory: dir,
+    onError: () => {},
+    notify: async entry => {
+      seen.push(entry.id);
+      if (seen.length === 1) {
+        await blockFirst.promise;
+        return false;
+      }
+      return true;
+    },
+  });
+  after(async () => { blockFirst.resolve(); await jobs.close(); });
+  jobs.retryDelay = 30_000;
+
+  const first = await jobs.run({ command: 'node', preview: 'first' }, 0, undefined, async () => ({ code: 0 }));
+  await until(t, () => seen.length === 1);
+  const second = await jobs.run({ command: 'node', preview: 'second' }, 0, undefined, async () => ({ code: 0 }));
+  await until(t, () => jobs.operate({ action: 'read', id: second.id }).state === 'completed');
+
+  const unblockedAt = Date.now();
+  blockFirst.resolve();
+  await until(t, () => seen.includes(second.id));
+  assert.ok(Date.now() - unblockedAt < 1000, 'fresh job waited behind retry backoff');
+  assert.equal(seen[0], first.id);
+});
+
+test('store save failure leaves in-memory job record unmutated', async t => {
+  const { root: dir, after } = tempArea(t);
+  const jobs = new CommandJobs({ directory: dir, onError: () => {} });
+  after(() => jobs.close());
+  const gate = Promise.withResolvers();
+  const started = await jobs.run({ command: 'node', preview: 'fail-save' }, 0, undefined, () => gate.promise);
+  writeFileSync(join(dir, `${started.id}.json.tmp`), 'conflict');
+
+  assert.throws(() => jobs.updateSubagent(started.id, { branch: 'bad' }), { code: 'EEXIST' });
+  assert.equal(jobs.store.records.get(started.id).subagent, undefined);
+
+  gate.resolve({ code: 0 });
+  await until(t, () => !jobs.running.has(started.id));
+  assert.equal(jobs.store.records.get(started.id).state, 'running');
 });
