@@ -2,7 +2,7 @@
   "name": "cortico-world-self-evolution",
   "version": "2.0.2",
   "type": "module",
-  "description": "Super Agent self-evolution base World for Cortico / Coopanion (Linux & Windows): unrestricted host-account file editing & shell execution, versioned atomic batch edits, durable async background jobs with wake-on-completion, declarative WebUI settings, running any CLI (including other agents) as background jobs, and a built-in SKILL.md tuned for small/medium models.",
+  "description": "Cortico / Coopanion World for Linux and Windows with atomic file edits, shell commands, durable background jobs and opt-in coding agents with Git worktree isolation and completion handoffs.",
   "author": "rtmhjx (https://github.com/rtmhjx)",
   "main": "./src/world.mjs",
   "exports": "./src/world.mjs",
@@ -49,11 +49,11 @@
     "locales": {
       "zh": {
         "displayName": "自我进化",
-        "description": "面向 Cortico / Coopanion 的 Super Agent 自我进化底座 World：支持 WebUI 可视化配置模式与权限，默认放开宿主账户全权限，支持版本校验原子批改、异步后台长任务完工自动唤醒、可将任意 CLI（含其他 Agent）作为后台作业运行，并内置面向中小参数模型的实战进化 Skill。"
+        "description": "为 Cortico / Coopanion 提供宿主文件读写、版本校验原子批改、命令执行和后台作业完工唤醒。编码子代理默认关闭，开启后可在独立 Git worktree 中运行本机 CLI 并交接成果。"
       },
       "en": {
         "displayName": "Self Evolution",
-        "description": "Super Agent self-evolution base World for Cortico / Coopanion: declarative WebUI settings, unrestricted host-account access by default, versioned atomic batch edits, durable async background jobs with wake-on-completion, running any CLI (including other agents) as background jobs, and a built-in SKILL.md tuned for small/medium models."
+        "description": "Host file editing, shell execution and durable background jobs for Cortico / Coopanion. Opt-in coding agents can run installed CLIs in separate Git worktrees and wake the main session for review."
       }
     }
   },

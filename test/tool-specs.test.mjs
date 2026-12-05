@@ -27,7 +27,7 @@ test('T-spec-1: default tool names strictly equal the 5 v2 tools in order', () =
 });
 
 test('T-spec-2: parameters contain no combinators and every object node sets additionalProperties:false', () => {
-  for (const spec of getWorkspaceSpecs()) {
+  for (const spec of getWorkspaceSpecs({ allowSubagent: true })) {
     assertCleanObjectSchemas(spec.parameters, spec.name);
   }
 });

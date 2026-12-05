@@ -25,7 +25,7 @@ export function killTree(child, { unit, processEnv } = {}) {
   }
 }
 
-function buildSpawnEnv(processEnv, envDenylist) {
+export function buildSpawnEnv(processEnv, envDenylist) {
   if (!envDenylist?.length) return processEnv;
   const normalize = key => process.platform === 'win32' ? key.toUpperCase() : key;
   const blocked = new Set(envDenylist.map(normalize));
@@ -51,7 +51,7 @@ function captureOutput(child, unit, onChunk) {
   return () => ({ scopeStarted, ...capture.result() });
 }
 
-export async function spawnCommand(wrapped, { cwd, processEnv, envDenylist, timeoutMs, signal, onChunk } = {}) {
+export async function spawnCommand(wrapped, { cwd, processEnv, envDenylist, timeoutMs, signal, onChunk, stdin, windowsVerbatimArguments } = {}) {
   signal?.throwIfAborted();
   const cwdStat = await stat(cwd).catch(error => {
     if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') throw new Error(`WORKSPACE_CWD_NOT_FOUND: ${cwd}`, { cause: error });
@@ -62,9 +62,14 @@ export async function spawnCommand(wrapped, { cwd, processEnv, envDenylist, time
   const unit = wrapped.unitName && `${wrapped.unitName}.scope`;
   const env = buildSpawnEnv(processEnv, envDenylist);
   const child = spawn(wrapped.argv[0], wrapped.argv.slice(1), {
-    cwd, stdio: unit ? ['ignore', 'pipe', 'pipe', 'pipe'] : ['ignore', 'pipe', 'pipe'],
-    env, detached: process.platform !== 'win32', windowsHide: true,
+    cwd, stdio: [stdin === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe', ...(unit ? ['pipe'] : [])],
+    env, detached: process.platform !== 'win32', windowsHide: true, windowsVerbatimArguments,
   });
+  if (child.stdin) {
+    // A CLI may exit (e.g. missing credentials) before consuming its input.
+    child.stdin.on('error', () => {});
+    child.stdin.end(stdin, 'utf8');
+  }
 
   const output = captureOutput(child, unit, onChunk);
 

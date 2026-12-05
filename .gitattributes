@@ -1,0 +1,3 @@
+# The embedded prompt must match the installed template byte for byte.
+ENV_PROMPT.md text eol=lf
+describe.json text eol=lf

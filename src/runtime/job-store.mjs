@@ -59,7 +59,9 @@ export class JobStore {
 
   prune(now = Date.now()) {
     const finished = [...this.records.values()]
-      .filter(entry => entry.state !== 'running')
+      // An agent receipt owns its pending wake and any un-released worktree.
+      .filter(entry => entry.state !== 'running' && !(entry.subagent &&
+        (entry.noticeAttempts !== undefined || (entry.subagent.worktree && !entry.subagent.cleaned))))
       .sort((a, b) => (b.endedAt ?? b.startedAt) - (a.endedAt ?? a.startedAt));
     for (const [index, entry] of finished.entries()) {
       if (index >= this.maxRetained || now - (entry.endedAt ?? entry.startedAt) > this.maxAgeMs) this.forget(entry);

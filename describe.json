@@ -181,6 +181,69 @@
         "zh": "列出、读取实时输出尾部或取消后台命令作业。",
         "en": "List, read live output, or cancel background command jobs."
       }
+    },
+    {
+      "name": "workspace_subagent",
+      "description": "Detect coding CLIs or spawn a background task (agent, prompt). End the turn and await workspace.subagent. Use id to read its handoff, cancel or clean up a finished worktree. Isolation defaults on in Git.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "detect",
+              "spawn",
+              "list",
+              "read",
+              "cancel",
+              "cleanup"
+            ]
+          },
+          "agent": {
+            "type": "string",
+            "enum": [
+              "codex",
+              "claude",
+              "opencode",
+              "gemini",
+              "custom"
+            ]
+          },
+          "prompt": {
+            "type": "string"
+          },
+          "cwd": {
+            "type": "string"
+          },
+          "isolateWorktree": {
+            "type": "boolean"
+          },
+          "timeoutMs": {
+            "type": "integer",
+            "minimum": 100,
+            "maximum": 2147483647
+          },
+          "id": {
+            "type": "string"
+          },
+          "offset": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "list only. Continue at nextOffset."
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "additionalProperties": false
+      },
+      "tags": [
+        "act"
+      ],
+      "summary": {
+        "zh": "显式开启后，异步派发编码任务、验收交接并安全清理 worktree。",
+        "en": "When enabled, delegate coding tasks, review handoffs and clean up finished worktrees."
+      }
     }
   ],
   "events": [
@@ -191,6 +254,14 @@
         "zh": "后台命令已结束，按作业 ID 读取结果。",
         "en": "A background command ended. Read its result by job ID."
       }
+    },
+    {
+      "type": "workspace.subagent",
+      "trigger": "flush",
+      "description": {
+        "zh": "编码子代理任务已结束，携带作业 ID、适配器、状态与可用的退出码。",
+        "en": "A coding agent ended. Includes the job ID, adapter, state and available exit code."
+      }
     }
   ],
   "prompts": [
@@ -198,7 +269,7 @@
       "key": "worlds.workspace.envPrompt",
       "title": "自我进化 · 环境提示词",
       "role": "envPrompt",
-      "content": "你已挂载本机「自我进化」（Self Evolution，World ID：`workspace`）工作区底座（模式：`{{workspace.mode}}`，访问范围：{{workspace.scope}}，默认工作目录：`{{workspace.root}}`，宿主 Shell：`{{workspace.shell}}`）。\n当用户提及「自我进化」「Self Evolution」，或需要读写本机真实文件、运行终端命令与后台任务时，使用以下已启用的 `workspace_*` 工具（注意与操作 Persona 记忆文件的工具区分；JSON 中的 Windows 路径使用双反斜杠 `\\\\` 或正斜杠 `/`）：\n\n{{workspace.tools}}\n\n{{workspace.skillNote}}\n"
+      "content": "你已挂载本机「自我进化」（Self Evolution，World ID：`workspace`）工作区底座（模式：`{{workspace.mode}}`，访问范围：{{workspace.scope}}，默认工作目录：`{{workspace.root}}`，宿主 Shell：`{{workspace.shell}}`）。\n编码子代理{{workspace.subagent}}。当用户提及「自我进化」「Self Evolution」，或需要操作本机文件、终端和后台任务时，使用下列已启用的工作区工具。Persona 记忆文件由相应的记忆工具处理。JSON 中的 Windows 路径使用双反斜杠 `\\\\` 或正斜杠 `/`。\n\n{{workspace.tools}}\n\n{{workspace.skillNote}}\n"
     }
   ]
 }

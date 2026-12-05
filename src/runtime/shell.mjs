@@ -4,7 +4,7 @@ import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, isAbsolute, join } from 'node:path';
 
-function pathDirectories(env) {
+export function pathDirectories(env) {
   const pathKey = Object.keys(env).find(key => key.toUpperCase() === 'PATH');
   return (pathKey ? env[pathKey] ?? '' : '')
     .split(delimiter)

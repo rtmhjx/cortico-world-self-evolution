@@ -1,0 +1,324 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { EventEmitter, once } from 'node:events';
+import { existsSync } from 'node:fs';
+import { mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { devNull } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { openWorkspace } from '../src/runtime/index.mjs';
+import world from '../src/world.mjs';
+import { tempArea } from '../test-support/workspace.mjs';
+
+const mock = fileURLToPath(new URL('../test-support/mock-agent.mjs', import.meta.url));
+const tool = 'workspace_subagent';
+const custom = [process.execPath, mock, 'custom'];
+const builtin = ['codex', 'claude', 'opencode', 'gemini'];
+const launch = (task, extra) => ({ action: 'spawn', agent: 'custom', prompt: task, ...extra });
+const use = (ws, name = tool) => async args => JSON.parse(await ws.handlers.get(name)(args));
+const git = (cwd, ...args) => execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@invalid',
+  '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=' + devNull, ...args], { cwd, encoding: 'utf8', windowsHide: true }).trim();
+
+function notices() {
+  const bus = new EventEmitter();
+  const delivered = new Map();
+  return {
+    send(id, payload) { delivered.set(id, payload); bus.emit(id, payload); },
+    async wait(id) {
+      if (delivered.has(id)) return delivered.get(id);
+      const stop = new AbortController();
+      const timer = setTimeout(() => stop.abort(), 30000);
+      try { return (await once(bus, id, { signal: stop.signal }))[0]; }
+      finally { clearTimeout(timer); }
+    },
+  };
+}
+
+async function harness(t, options = {}) {
+  const area = tempArea(t);
+  const root = await realpath(await mkdir(join(area.root, 'project'), { recursive: true }));
+  const jobsDir = join(area.root, 'jobs');
+  const events = notices();
+  const config = { root, jobsDir, allowSubagent: true, subagentCustomCommand: JSON.stringify(custom),
+    onJobComplete: e => events.send(e.id, e), ...options };
+  const ws = await openWorkspace(config);
+  area.after(() => ws.dispose());
+  const call = use(ws);
+  const finish = async id => { await events.wait(id); return call({ action: 'read', id }); };
+  return { root, jobsDir, events, config, ws, call, finish, close: () => ws.dispose() };
+}
+
+test('the two switches gate discovery, cached handlers, low-level dispatch, prompts and badges', async t => {
+  const area = tempArea(t);
+  const ctx = { botDir: area.root, dataDir: area.root, cfg: world.defaults() };
+  const instance = world.create(ctx);
+  const host = { log: { warn: assert.fail } };
+  const find = () => instance.tools().find(spec => spec.name === tool);
+  const off = () => {
+    assert.equal(find(), undefined);
+    const vars = instance.envPromptVars();
+    assert.equal(vars['workspace.subagent'], '已关闭');
+    assert.doesNotMatch(vars['workspace.tools'], /workspace_subagent/);
+    assert.equal(instance.webUi('en').badges.find(b => b.label === 'Coding agents').value, 'Off');
+  };
+  off();
+  for (const cfg of [{}, { allowSubagent: true, allowExecute: false }, { allowSubagent: true, permissions: ['read'] }]) {
+    const ws = await openWorkspace({ root: area.root, ...cfg });
+    try {
+      for (const action of ['detect', 'spawn', 'list', 'read', 'cancel', 'cleanup']) {
+        await assert.rejects(use(ws)({ action }), /WORKSPACE_SUBAGENT_DISABLED/);
+      }
+    } finally { await ws.dispose(); }
+  }
+  ctx.cfg.allowSubagent = true;
+  assert.equal(instance.tools().length, 6);
+  await instance.start(host);
+  area.after(() => instance.stop());
+  const cached = find().handler;
+  assert.equal(instance.envPromptVars()['workspace.subagent'], '已开启');
+  assert.match(instance.envPromptVars()['workspace.tools'], /workspace_subagent/);
+  for (const patch of [{ allowSubagent: false }, { allowExecute: false }, { permissions: ['write'] }]) {
+    Object.assign(ctx.cfg, world.defaults(), { allowSubagent: true }, patch);
+    off();
+    await assert.rejects(cached({ action: 'list' }), /WORKSPACE_SUBAGENT_DISABLED/);
+  }
+  await instance.stop();
+  Object.assign(ctx.cfg, world.defaults(), { allowSubagent: true });
+  await instance.start(host);
+  assert.deepEqual(JSON.parse(await find().handler({ action: 'list' })), { subagents: [] });
+  await assert.rejects(cached({ action: 'list' }), /WORKSPACE_UNAVAILABLE/);
+});
+
+test('configuration bounds, whitelist and bilingual schema agree', () => {
+  const cfg = world.defaults();
+  assert.deepEqual(cfg.subagentAllowedAgents, [...builtin, 'custom']);
+  assert.equal(cfg.subagentMaxConcurrent, 3);
+  assert.equal(cfg.subagentDefaultTimeoutMs, 1800000);
+  for (const patch of [{ allowSubagent: 'true' }, { subagentMaxConcurrent: 0 }, { subagentMaxConcurrent: 17 },
+    { subagentMaxConcurrent: 2.5 }, { subagentDefaultTimeoutMs: 99 }, { subagentDefaultTimeoutMs: 2 ** 31 },
+    { subagentAllowedAgents: ['unknown'] }, { subagentCustomCommand: '{prompt}' }, { subagentCustomCommand: '["{prompt}"]' }]) {
+    assert.throws(() => world.preflight({ cfg: { ...cfg, ...patch } }), /allowSubagent|subagent/);
+  }
+  for (const n of [1, 16]) assert.doesNotThrow(() => world.preflight({ cfg: { subagentMaxConcurrent: n } }));
+  const ui = language => world.create({ cfg }).webUi(language).config.find(g => g.id.endsWith(':subagents')).schema.properties;
+  assert.equal(ui('en')['worlds.workspace.subagentAllowedAgents'].type, 'string');
+  assert.equal(ui('en')['worlds.workspace.subagentCustomCommand'].type, 'string');
+  for (const key of ['allowSubagent', 'subagentAllowedAgents', 'subagentMaxConcurrent', 'subagentDefaultTimeoutMs', 'subagentCustomCommand']) {
+    const full = 'worlds.workspace.' + key;
+    assert.match(ui('zh')[full].title, /\p{Script=Han}/u);
+    assert.notEqual(ui('zh')[full].description, ui('en')[full].description);
+  }
+});
+
+test('detect and run all four PATH adapters with literal multi-line stdin (including Windows batch shims)', async t => {
+  const { root } = tempArea(t);
+  const bin = join(root, 'mock CLIs');
+  await mkdir(bin);
+  const win = process.platform === 'win32';
+  for (const name of builtin) {
+    const shim = win ? `@"${process.execPath}" "${mock}" ${name} %*\r\n` :
+      `#!/bin/sh\nexec "${process.execPath}" "${mock}" ${name} "$@"\n`;
+    await writeFile(join(bin, name + (win ? '.cmd' : '')), shim, { mode: 0o755 });
+  }
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => k.toUpperCase() !== 'PATH'));
+  const { call, finish } = await harness(t, { processEnv: { ...env, PATH: bin, W82_PRIVATE: 'sentinel' },
+    envDenylist: ['W82_PRIVATE'], subagentAllowedAgents: builtin });
+  assert.deepEqual((await call({ action: 'detect' })).agents,
+    builtin.map(agent => ({ agent, path: join(bin, agent + (win ? '.cmd' : '')) })));
+  const prompt = '--no-such-option "空 格"\n%PATH% & echo extraneous | cat > unexpected';
+  const flags = [['exec', '--sandbox', 'workspace-write', '-'], ['--print'], ['run', '--standalone'], ['--prompt', 'Read the task from standard input.']];
+  const missingGit = await finish((await call(launch(prompt, { agent: 'codex' }))).jobId);
+  assert.match(missingGit.error, /WORKSPACE_SUBAGENT_GIT_REQUIRED/);
+  for (const [i, agent] of builtin.entries()) {
+    const { subagentId } = await call(launch(prompt, { agent, isolateWorktree: false }));
+    const done = await finish(subagentId);
+    assert.equal(done.state, 'completed', JSON.stringify(done));
+    assert.deepEqual(JSON.parse(done.outputTail), { agent, args: flags[i], task: prompt, denied: null });
+  }
+  await assert.rejects(call(launch('x')), /SUBAGENT_NOT_ALLOWED/);
+});
+
+test('atomic admission, cancellation, timeout, explicit empty whitelist and separate job namespaces', async t => {
+  const { root, ws, call, finish } = await harness(t, { subagentAllowedAgents: 'custom', subagentMaxConcurrent: 1,
+    subagentDefaultTimeoutMs: 30000, subagentCustomCommand: JSON.stringify([...custom, '--argument', '{prompt}']) });
+  const compete = await Promise.allSettled([call(launch('hold')), call(launch('hold'))]);
+  assert.equal(compete.filter(r => r.status === 'fulfilled').length, 1);
+  assert.match(String(compete.find(r => r.status === 'rejected').reason), /SUBAGENT_LIMIT/);
+  const job = compete.find(r => r.status === 'fulfilled').value;
+  assert.equal(job.subagentId, job.jobId);
+  assert.equal(job.state, 'running');
+  assert.deepEqual((await call({ action: 'list' })).subagents.map(j => j.subagentId), [job.jobId]);
+  assert.deepEqual(await call({ action: 'list', offset: 1 }), { subagents: [] });
+  await assert.rejects(call({ action: 'list', offset: -1 }), /list offset/);
+  assert.deepEqual(await use(ws, 'workspace_job')({ action: 'list' }), { jobs: [] });
+  await assert.rejects(use(ws, 'workspace_job')({ action: 'cancel', id: job.jobId }), /JOB_NOT_FOUND/);
+  await assert.rejects(call({ action: 'cleanup', id: job.jobId }), /WORKTREE_BUSY/);
+  const marker = join(root, 'running.pid');
+  let pid;
+  await t.waitFor(async () => assert.ok((pid = Number(await readFile(marker, 'utf8'))) > 1), { timeout: 15000 });
+  assert.equal((await call({ action: 'cancel', id: job.jobId })).cancellationRequested, true);
+  assert.equal((await finish(job.jobId)).state, 'cancelled');
+  assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+  const expired = await call(launch('hold', { timeoutMs: 200 }));
+  assert.equal((await finish(expired.jobId)).state, 'timed-out');
+  const failed = await finish((await call(launch('fail'))).jobId);
+  assert.equal(failed.code, 17);
+  assert.equal(failed.state, 'failed');
+  assert.equal(JSON.parse(failed.outputTail).args[1], 'fail');
+  assert.equal(failed.timeoutMs, 30000);
+  assert.equal(failed.changedFiles, null);
+  await assert.rejects(call(launch('x', { agent: 'claude' })), /SUBAGENT_NOT_ALLOWED/);
+  await assert.rejects(call(launch('x', { timeoutMs: 99 })), /timeoutMs/);
+  const blocked = await harness(t, { subagentAllowedAgents: [] });
+  assert.deepEqual(await blocked.call({ action: 'detect' }), { agents: [] });
+  await assert.rejects(blocked.call(launch('x')), /SUBAGENT_NOT_ALLOWED/);
+  const absent = await harness(t, { subagentCustomCommand: '', subagentAllowedAgents: ['custom'] });
+  assert.deepEqual(await absent.call({ action: 'detect' }), { agents: [] });
+  await assert.rejects(absent.call(launch('x')), /SUBAGENT_UNAVAILABLE/);
+});
+
+test('completion wakes via flush with a durable ID, deduplicates after restart, and keeps prompts out of notices', async t => {
+  const area = tempArea(t);
+  const ctx = { botDir: area.root, dataDir: area.root, cfg: { allowSubagent: true, subagentCustomCommand: JSON.stringify(custom) } };
+  const events = notices();
+  const rejected = notices();
+  const instance = world.create(ctx);
+  let count = 0;
+  const host = { async pushEvent(event, opts) { count++; events.send(event.meta.jobId, { event, opts }); return {}; },
+    log: { warn: (_topic, payload) => rejected.send('failure', payload) } };
+  await instance.start(host);
+  area.after(() => instance.stop());
+  const send = async args => JSON.parse(await instance.tools().find(s => s.name === tool).handler(args));
+  const task = 'private task with spaces';
+  const job = await send(launch(task));
+  assert.equal(job.notifyOnCompletion, true);
+  assert.match(job.hint, /workspace\.subagent/);
+  const { event, opts } = await events.wait(job.subagentId);
+  assert.equal(event.type, 'workspace.subagent');
+  assert.equal(event.senderKey, event.type + ':' + job.jobId);
+  assert.deepEqual(opts, { trigger: 'flush' });
+  assert.equal(event.origin, 'external');
+  assert.deepEqual(event.meta, { jobId: job.jobId, subagentId: job.jobId, agent: 'custom', state: 'completed', code: 0 });
+  assert.ok(!event.text.includes(task));
+  await rejected.wait('failure');
+  await instance.stop();
+  host.store = { range: async q => { assert.equal(q.senderKey, event.senderKey); events.send('retried', true); return [event]; } };
+  await instance.start(host);
+  await events.wait('retried');
+  const result = await send({ action: 'read', id: job.jobId });
+  assert.equal(JSON.parse(result.outputTail).task, task);
+  assert.equal(count, 1);
+});
+
+test('turning off after shutdown reports interruption without advertising the disabled tool or re-running the task', async t => {
+  const { root, after } = tempArea(t);
+  const ctx = { botDir: root, dataDir: root, cfg: { allowSubagent: true, subagentCustomCommand: JSON.stringify(custom) } };
+  const events = notices();
+  const host = { async pushEvent(e) { events.send(e.meta.jobId, e); return { cursor: 1 }; } };
+  const instance = world.create(ctx);
+  after(() => instance.stop());
+  const handler = () => instance.tools().find(s => s.name === tool)?.handler;
+  await instance.start(host);
+  const { jobId } = JSON.parse(await handler()(launch('hold')));
+  await instance.stop();
+  ctx.cfg.allowSubagent = false;
+  await instance.start(host);
+  assert.equal(handler(), undefined);
+  const event = await events.wait(jobId);
+  assert.equal(event.meta.state, 'interrupted');
+  assert.doesNotMatch(event.text, /workspace_subagent/);
+  await instance.stop();
+  ctx.cfg.allowSubagent = true;
+  await instance.start(host);
+  assert.equal(JSON.parse(await handler()({ action: 'read', id: jobId })).state, 'interrupted');
+});
+
+test('Git worktrees isolate parallel agents, snapshot from HEAD and preserve dirty files and new commits at cleanup', async t => {
+  const { root, jobsDir, ws, call, finish, config, close } = await harness(t);
+  git(root, 'init', '-q', '-b', 'main');
+  git(root, 'config', 'core.autocrlf', 'false');
+  const dir = await mkdir(join(root, 'module'), { recursive: true });
+  await writeFile(join(dir, 'tracked.txt'), 'original\n');
+  await writeFile(join(root, '.gitignore'), '*.keep\n');
+  git(root, 'add', '.'); git(root, 'commit', '-qm', 'base');
+  const original = git(root, 'rev-parse', 'HEAD');
+  await writeFile(join(dir, 'tracked.txt'), 'parent edit\n');
+  const [a, b] = await Promise.all([call(launch('edit', { cwd: 'module' })), call(launch('unchanged', { isolateWorktree: true }))]);
+  const [edit, clean] = await Promise.all([finish(a.jobId), finish(b.jobId)]);
+  assert.equal(edit.state, 'completed', JSON.stringify(edit));
+  assert.equal(clean.state, 'completed', JSON.stringify(clean));
+  assert.equal(edit.worktree, join(await realpath(jobsDir), 'worktrees', a.jobId));
+  assert.equal(edit.cwd, join(edit.worktree, 'module'));
+  assert.equal(edit.base, original);
+  assert.notEqual(edit.branch, clean.branch);
+  assert.deepEqual(edit.changedFiles, ['module/draft 空.txt', 'module/tracked.txt']);
+  assert.equal(edit.changedFileCount, 2);
+  assert.match(edit.diffShortstat, /1 file changed/);
+  assert.ok(edit.elapsedMs >= 0);
+  assert.deepEqual(clean.changedFiles, []);
+  assert.equal(await readFile(join(dir, 'tracked.txt'), 'utf8'), 'parent edit\n');
+  assert.equal(existsSync(join(dir, 'draft 空.txt')), false);
+  const cleanUp = id => call({ action: 'cleanup', id });
+  assert.equal((await cleanUp(b.jobId)).branchRetained, false);
+  assert.equal((await cleanUp(b.jobId)).cleaned, true);
+  assert.equal(existsSync(clean.worktree), false);
+  assert.equal(git(root, 'branch', '--list', clean.branch), '');
+  await assert.rejects(cleanUp(a.jobId), /WORKTREE_DIRTY/);
+  git(edit.worktree, 'add', '.'); git(edit.worktree, 'commit', '-qm', 'preserve work');
+  await writeFile(join(edit.worktree, 'important.keep'), 'ignored data');
+  await assert.rejects(cleanUp(a.jobId), /WORKTREE_DIRTY/);
+  await rm(join(edit.worktree, 'important.keep'));
+  git(edit.worktree, 'switch', '-qc', 'someone-else');
+  await assert.rejects(cleanUp(a.jobId), /WORKTREE_OWNERSHIP/);
+  git(edit.worktree, 'switch', '-q', edit.branch);
+  ws.jobs.store.prune(Date.now() + 8 * 86400_000);
+  await close();
+  const resumed = await openWorkspace(config);
+  try {
+    const done = await use(resumed)({ action: 'cleanup', id: a.jobId });
+    assert.equal(done.branchRetained, true);
+    assert.equal(existsSync(edit.worktree), false);
+    assert.equal(git(root, 'show', edit.branch + ':module/tracked.txt'), 'edited');
+    assert.deepEqual((await use(resumed)({ action: 'read', id: a.jobId })).changedFiles, edit.changedFiles);
+  } finally { await resumed.dispose(); }
+});
+
+test('explicit isolation outside Git fails without running the agent, while automatic mode can use the directory', async t => {
+  const { root, call, finish } = await harness(t);
+  const failed = await finish((await call(launch('edit', { isolateWorktree: true }))).jobId);
+  assert.equal(failed.state, 'failed');
+  assert.match(failed.error, /SUBAGENT_GIT_REQUIRED/);
+  assert.equal(existsSync(join(root, 'tracked.txt')), false);
+  const shared = await finish((await call(launch('edit'))).jobId);
+  assert.equal(shared.state, 'completed');
+  assert.equal(shared.worktree, null);
+  assert.equal(shared.changedFiles, null);
+  assert.equal(await readFile(join(root, 'tracked.txt'), 'utf8'), 'edited\n');
+});
+
+test('handoff includes committed changes and shared mode reports the directory against its starting commit', async t => {
+  const { root, call, finish } = await harness(t);
+  git(root, 'init', '-q', '-b', 'main');
+  git(root, 'config', 'core.autocrlf', 'false');
+  git(root, 'commit', '--allow-empty', '-qm', 'base');
+  const base = git(root, 'rev-parse', 'HEAD');
+  const isolated = await finish((await call(launch('commit'))).jobId);
+  assert.equal(isolated.state, 'completed', JSON.stringify(isolated));
+  assert.deepEqual(isolated.changedFiles, ['agent.txt']);
+  assert.match(isolated.diffShortstat, /1 insertion/);
+  assert.equal(isolated.head, git(root, 'rev-parse', isolated.branch));
+  assert.equal(isolated.headBranch, isolated.branch);
+  assert.notEqual(isolated.head, base);
+  assert.equal(git(root, 'rev-parse', 'HEAD'), base);
+  assert.equal((await call({ action: 'cleanup', id: isolated.jobId })).branchRetained, true);
+  await writeFile(join(root, 'preexisting.txt'), 'owned by the parent\n');
+  const shared = await finish((await call(launch('edit', { isolateWorktree: false }))).jobId);
+  assert.equal(shared.worktree, null);
+  assert.equal(shared.branch, 'main');
+  assert.equal(shared.base, base);
+  assert.deepEqual(shared.changedFiles, ['draft 空.txt', 'preexisting.txt', 'tracked.txt']);
+  assert.equal(shared.diffShortstat, '');
+  await call({ action: 'cleanup', id: shared.jobId });
+  assert.equal(await readFile(join(root, 'preexisting.txt'), 'utf8'), 'owned by the parent\n');
+});

@@ -1,12 +1,11 @@
-import { DEFAULT_WAIT_LIMIT, defaultWait, PERMS, validWaitLimit } from '../config.mjs';
+import { DEFAULT_WAIT_LIMIT, defaultWait, MAX_TIMEOUT_MS, PERMS, subagentSettings, validTimeout, validWaitLimit } from '../config.mjs';
 import { getWorkspaceSpecs } from '../tool-specs.mjs';
 import { CommandJobs } from './command-jobs.mjs';
 import { fileTools } from './files.mjs';
 import { resolveFromRoot, workspacePaths } from './paths.mjs';
 import { executeCommand } from './process.mjs';
 import { resolveWorkspaceShell, scriptArguments } from './shell.mjs';
-
-const MAX_TIMEOUT_MS = 2 ** 31 - 1;
+import { subagentTool } from './subagents.mjs';
 
 function commandTools(jobs, cwdFor, { maxWaitMs, processEnv, envDenylist, isolateScope, loginShell }) {
   const shell = resolveWorkspaceShell(processEnv);
@@ -21,7 +20,7 @@ function commandTools(jobs, cwdFor, { maxWaitMs, processEnv, envDenylist, isolat
       if (!scripted && (typeof command !== 'string' || !command || !Array.isArray(args) || !args.every(a => typeof a === 'string'))) {
         throw new TypeError('command must be a non-empty string and args must be an array of strings');
       }
-      if (timeoutMs !== undefined && (!Number.isSafeInteger(timeoutMs) || timeoutMs < 100 || timeoutMs > MAX_TIMEOUT_MS)) {
+      if (timeoutMs !== undefined && !validTimeout(timeoutMs)) {
         throw new TypeError(`timeoutMs must be an integer from 100 to ${MAX_TIMEOUT_MS}`);
       }
       const directory = await cwdFor(cwd);
@@ -49,6 +48,7 @@ export async function openWorkspace(options) {
     jobsDir, isCurrent = () => true, onJobComplete, onJobError } = options;
   if (!validWaitLimit(maxWaitMs)) throw new TypeError('maxWaitMs must be a safe integer between 0 and 3600000');
   const permissions = new Set(options.permissions ?? PERMS);
+  const subagents = subagentSettings(options);
   const paths = await workspacePaths({ ...options, unrestricted });
   function cwdFor(cwd) {
     if (cwd === undefined) return paths.root;
@@ -60,12 +60,15 @@ export async function openWorkspace(options) {
   const jobs = permissions.has('execute') && jobsDir
     ? new CommandJobs({ directory: jobsDir, notify: onJobComplete, onError: onJobError, maxWaitMs })
     : null;
-  const tools = { ...fileTools(paths.target), ...commandTools(jobs, cwdFor, { ...options, maxWaitMs }) };
+  const tools = { ...fileTools(paths.target), ...commandTools(jobs, cwdFor, { ...options, maxWaitMs }),
+    workspace_subagent: subagentTool(jobs, cwdFor, { ...options, ...subagents, permissions }) };
   const shutdown = new AbortController();
   const pending = new Set();
   let closing;
 
-  const handlers = new Map(getWorkspaceSpecs({ permissions }).map(({ name }) => [name, async (args = {}, context) => {
+  // The private handler remains callable to reject stale or direct dispatch.
+  const names = [...getWorkspaceSpecs({ permissions }).map(spec => spec.name), 'workspace_subagent'];
+  const handlers = new Map(names.map(name => [name, async (args = {}, context) => {
     if (shutdown.signal.aborted) throw new Error('WORKSPACE_CLOSED');
     if (!isCurrent()) throw new Error('WORKSPACE_UNAVAILABLE');
     const signal = context?.signal ? AbortSignal.any([shutdown.signal, context.signal]) : shutdown.signal;
@@ -76,9 +79,9 @@ export async function openWorkspace(options) {
   }]));
   function dispose() {
     if (!closing) {
-      const jobsClosing = jobs?.close();
       shutdown.abort();
-      closing = Promise.all([jobsClosing, Promise.allSettled(pending)]).then(() => {});
+      const drain = Promise.allSettled(pending);
+      closing = (jobs?.close(drain) ?? drain).then(() => {});
     }
     return closing;
   }

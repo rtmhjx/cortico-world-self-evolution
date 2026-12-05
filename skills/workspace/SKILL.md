@@ -25,6 +25,14 @@ description: workspace_* 工具操作手册。第一次读改文件或跑命令�
 - 长任务：`workspace_run {"script":"npm run build","waitMs":0,"timeoutMs":1800000}`
 - 看后台任务：`workspace_job {"action":"read","id":"<id>"}`；取消：`{"action":"cancel","id":"<id>"}`
 
+## 可选的编码子代理
+仅当当前工具表包含 `workspace_subagent` 时使用。关闭时由主对话处理编码任务。
+1. 用 `{"action":"detect"}` 查看已安装且获准的适配器。
+2. 例如 `{"action":"spawn","agent":"codex","prompt":"修复解析错误并添加测试","isolateWorktree":true}`。Git 仓库默认从 HEAD 隔离，显式要求隔离时必须有仓库和提交。
+3. 保存返回的 `subagentId`，结束本轮，等 `workspace.subagent` 唤醒。不要轮询。需要取消时用 `{"action":"cancel","id":"<subagentId>"}`。
+4. 唤醒后用 `{"action":"read","id":"<subagentId>"}` 核对状态、退出码、分支、文件变更与输出尾部。在交接的工作目录验收并保存成果。
+5. 仅在成果已保存后调用 `{"action":"cleanup","id":"<subagentId>"}`。若提示 `WORKTREE_DIRTY`，先检查未提交、未跟踪和忽略文件。不要强制清理。
+
 ## 报错 → 下一步
 | 看到 | 做 |
 |---|---|
@@ -51,4 +59,4 @@ description: workspace_* 工具操作手册。第一次读改文件或跑命令�
 ## 收尾
 - 「已启动」不等于完成：job 最终 `state` 是 `completed` 且 `code` 为 0 才算成功。
 - 改关键配置、服务、自身脚本之前先复制备份（如 `cp a.conf a.conf.bak-20261204`），出错立即恢复。
-- 其他 CLI（包括其他编码 Agent）同样用 `waitMs: 0` 后台运行，主对话不要阻塞等待。
+- 普通长命令使用 `waitMs: 0` 后台运行，主对话不要阻塞等待。

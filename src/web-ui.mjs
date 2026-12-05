@@ -1,5 +1,5 @@
 import { fileURLToPath } from 'node:url';
-import { ID } from './config.mjs';
+import { AGENTS, ID, MAX_TIMEOUT_MS } from './config.mjs';
 
 const envPromptPath = fileURLToPath(new URL('../ENV_PROMPT.md', import.meta.url));
 const owner = `world:${ID}`;
@@ -33,6 +33,24 @@ function workspaceConfigGroups(zh) {
           ? '仅在 workspace-write 模式下同时开启「允许运行本机命令」时必填：确认知晓 workspace_run 子进程不受目录沙箱限制。'
           : 'Required only when mode is workspace-write and command execution is enabled: acknowledge that workspace_run is not OS-sandboxed.', { 'x-warning': true }),
     }),
+    group(`${owner}:subagents`, zh ? '异步编码子代理' : 'Background Coding Agents',
+      zh ? '开启后可把编码任务交给本机 CLI。保存后重启 World 以应用配置。' :
+        'Delegate coding tasks to installed CLIs. Restart the World to apply changes.', {
+      'worlds.workspace.allowSubagent': field('boolean', zh ? '允许编码子代理' : 'Allow coding agents',
+        zh ? '默认关闭。还需开启命令执行权限。' : 'Off by default. Also requires command execution permission.', { 'x-warning': true }),
+      'worlds.workspace.subagentAllowedAgents': field('string', zh ? '允许的适配器' : 'Allowed adapters',
+        zh ? `用逗号分隔。可选 ${AGENTS.join(', ')}。留空禁止全部。` :
+          `Comma-separated names from ${AGENTS.join(', ')}. Leave blank to allow none.`),
+      'worlds.workspace.subagentMaxConcurrent': field('integer', zh ? '并发任务上限' : 'Maximum concurrent tasks',
+        zh ? '每个作业目录最多同时运行 1 至 16 个子代理，默认 3 个。' : 'Allow 1 to 16 simultaneous agent jobs per job directory. Default is 3.',
+        { minimum: 1, maximum: 16 }),
+      'worlds.workspace.subagentDefaultTimeoutMs': field('integer', zh ? '默认超时（毫秒）' : 'Default timeout (ms)',
+        zh ? '默认 1800000 毫秒（30 分钟）。超时终止进程树。' : 'Defaults to 1800000 ms (30 minutes). Expiry terminates the process tree.',
+        { minimum: 100, maximum: MAX_TIMEOUT_MS }),
+      'worlds.workspace.subagentCustomCommand': field('string', zh ? '自定义命令与参数' : 'Custom executable and arguments',
+        zh ? '输入 JSON 数组文本，首项为程序，其余各项为独立参数。任务默认经标准输入传入。原生程序也可用单独一项 {prompt} 接收任务。留空停用 custom。' :
+          'Enter a JSON array of executable and arguments. Tasks arrive on stdin, or as one {prompt} argument for native executables. Leave blank to disable custom.'),
+    }),
     group(`${owner}:runtime`, zh ? '目录与执行参数' : 'Directories & Execution',
       zh
         ? '配置默认工作目录、后台作业持久化目录（请使用本地磁盘，勿放 NFS/SMB）与单次等待时长上限。'
@@ -59,6 +77,7 @@ function workspaceConfigGroups(zh) {
 
 export function workspaceWebUi(language, { cfg, specs, error }, state, shellName) {
   const zh = language === 'zh' || language === 'zh-Hant';
+  const agents = specs.some(spec => spec.name === 'workspace_subagent');
   const hint = {
     online: zh ? `${cfg.mode} · ${specs.length} 个工具就绪` : `${cfg.mode} · ${specs.length} tools ready`,
     loading: zh ? '正在挂载工作区' : 'Mounting workspace',
@@ -70,7 +89,8 @@ export function workspaceWebUi(language, { cfg, specs, error }, state, shellName
     lamps: [{ label: zh ? '工作区' : 'Workspace', state, hint }],
     badges: [
       { label: zh ? '模式' : 'Mode', value: cfg.mode, tone: cfg.unrestricted ? 'on' : 'plain' },
-      { label: zh ? '工具' : 'Tools', value: `${specs.length}/5`, tone: specs.length > 0 ? 'on' : 'off' },
+      { label: zh ? '工具' : 'Tools', value: `${specs.length}/6`, tone: specs.length > 0 ? 'on' : 'off' },
+      { label: zh ? '子代理' : 'Coding agents', value: agents ? (zh ? '开启' : 'On') : (zh ? '关闭' : 'Off'), tone: agents ? 'on' : 'off' },
       { label: 'Shell', value: shellName, tone: 'plain' },
     ],
     config: workspaceConfigGroups(zh),
@@ -87,6 +107,7 @@ export function workspaceWebUi(language, { cfg, specs, error }, state, shellName
         { name: 'workspace.scope', description: zh ? '当前路径访问范围说明。' : 'Human-readable access scope.' },
         { name: 'workspace.root', description: zh ? '当前生效的默认工作区根目录。' : 'Effective default workspace root directory.' },
         { name: 'workspace.shell', description: zh ? '当前检测到的宿主 Shell 名称。' : 'Detected host shell executable name.' },
+        { name: 'workspace.subagent', description: zh ? '子代理开关与执行权限共同决定的状态。' : 'Effective coding agent state after checking execute permission.' },
         { name: 'workspace.tools', description: zh ? '按当前权限动态生成的可用工具与协作规则清单。' : 'Active tool list and workflow rules generated from current permissions.', multiline: true },
         { name: 'workspace.skillNote', description: zh ? '当 SKILL.md 可读时附带的操作手册读取指引；不可读时为空。' : 'SKILL.md reading hint when accessible; empty otherwise.' },
       ],

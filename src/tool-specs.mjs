@@ -1,4 +1,4 @@
-import { DEFAULT_WAIT_LIMIT, defaultWait, PERMS } from './config.mjs';
+import { AGENTS, DEFAULT_WAIT_LIMIT, defaultWait, MAX_TIMEOUT_MS, PERMS, subagentEnabled } from './config.mjs';
 
 const str = { type: 'string' };
 const obj = (properties, required = []) =>
@@ -10,6 +10,7 @@ export function getWorkspaceSpecs({
   maxWaitMs = DEFAULT_WAIT_LIMIT,
   defaultWaitMs = defaultWait(maxWaitMs),
   permissions = PERMS,
+  allowSubagent = false,
   skillPath,
 } = {}) {
   const perms = permissions instanceof Set ? permissions : new Set(permissions);
@@ -45,6 +46,15 @@ export function getWorkspaceSpecs({
     name: 'workspace_job', tags: ['act'],
     description: 'List, read or cancel background jobs started by workspace_run. Reading a running job shows its latest output.',
     parameters: obj({ action: { type: 'string', enum: ['list', 'read', 'cancel'] }, id: str }, ['action']),
+  });
+  if (subagentEnabled({ allowSubagent, permissions: perms })) specs.push({
+    name: 'workspace_subagent', tags: ['act'],
+    description: 'Detect coding CLIs or spawn a background task (agent, prompt). End the turn and await workspace.subagent. ' +
+      'Use id to read its handoff, cancel or clean up a finished worktree. Isolation defaults on in Git.',
+    parameters: obj({ action: { type: 'string', enum: ['detect', 'spawn', 'list', 'read', 'cancel', 'cleanup'] },
+      agent: { type: 'string', enum: AGENTS }, prompt: str, cwd: str, isolateWorktree: { type: 'boolean' },
+      timeoutMs: { type: 'integer', minimum: 100, maximum: MAX_TIMEOUT_MS }, id: str,
+      offset: { type: 'integer', minimum: 0, description: 'list only. Continue at nextOffset.' } }, ['action']),
   });
   return specs;
 }

@@ -4,6 +4,8 @@ All notable changes to `cortico-world-self-evolution` are documented in this fil
 
 ## [Unreleased]
 
+- Added opt-in `workspace_subagent` for bounded, asynchronous coding tasks. The five default tools are unchanged. Operators can select adapters, configure a custom executable, and set concurrency and timeouts in the bilingual WebUI.
+- Agent jobs use the durable completion queue and emit `workspace.subagent`. Git tasks can run in separate worktrees with saved handoffs and cleanup that preserves uncommitted files and branches with new commits.
 - File pages reject malformed UTF-8 at EOF and preserve embedded BOM characters. Byte offsets, version checks and atomic batch edits keep the existing tool contract.
 - Job notification acknowledgements respect receipt retention during delivery. Shutdown also records commands interrupted before spawn.
 

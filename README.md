@@ -13,9 +13,9 @@
 | 维度 | 常见轻量文件 / Shell 插件 | `cortico-world-self-evolution` v2.0.0 |
 | --- | --- | --- |
 | **依赖体积** | 依赖大量打包器或原生插件，跨平台安装易卡在编译环节 | **零第三方依赖**（仅 `node:*` 内置模块），免编译即装即用 |
-| **工具面密度** | 工具繁多、含顶层 `oneOf` 等复杂组合 Schema，拒收率高 | 精简为 **5 个正交工具**（`read / write / edit / run / job`），跨模型严格兼容 |
+| **工具面密度** | 工具繁多、含顶层 `oneOf` 等复杂组合 Schema，拒收率高 | 默认 5 个工具（`read / write / edit / run / job`），开启编码子代理后共 6 个 |
 | **任务模型** | 同步阻塞超时或靠模型死循环空轮询烧光上下文 | `workspace_run` 超时或 `waitMs: 0` 自动转持久化后台作业，完工由 `workspace.job` 唤醒原会话 |
-| **外部 CLI 调度** | 主对话干重活时聊天卡死 | 可通过 `workspace_run(waitMs: 0)` 将任意 CLI（含其他编码 Agent）作为后台作业异步运行 |
+| **外部 CLI 调度** | 主对话干重活时聊天卡死 | 可显式开启 `workspace_subagent` 调度编码 CLI，按任务隔离 Git worktree，完工后回读交接摘要 |
 | **编辑安全** | `sed` / 重定向易转义炸裂、丢失可执行权限或卡死 CRLF | `workspace_read` 返回 `version`；`workspace_write` / `workspace_edit` 原子替换保留权限并自动兼容 CRLF |
 | **中小模型适配** | 只丢工具定义，小模型高频踩引号、轮询、报错不知所措坑 | 内置含最小 JSON 示例与「报错 → 下一步」速查表的 [`skills/workspace/SKILL.md`](skills/workspace/SKILL.md) |
 
@@ -52,7 +52,7 @@ pnpm add cortico-world-self-evolution
 ### WebUI 可视化配置（免手改 JSON）
 
 安装并加载后，进入 WebUI 左侧 **World → 自我进化**：
-- **状态灯与徽标**：实时展示工作区状态灯（`online` / `loading` / `error` / `offline`）、当前模式、已启用工具数（`N/5`）与宿主 Shell。
+- **状态灯与徽标**显示工作区状态、当前模式、已启用工具数（`N/6`）、子代理开关与宿主 Shell。
 - **模式与工具权限**：直接下拉切换 `danger-full-access` / `workspace-write`，用开关单独启停读取（`allowRead`）、写改（`allowWrite`）、命令执行（`allowExecute`）与受限目录命令确认（`unconfinedExecute`）。修改后点击「重启」按钮即可生效并同步刷新系统前缀。
 - **目录与执行参数**：使用原生目录选择器（`x-path`）挑选 `root` 与 `jobsDir`，以秒为单位调整同步等待上限（`maxWaitMs`），或切换 `loginShell`。
 - **环境提示词（`ENV_PROMPT.md`）**：激活后自动向模型 `ENVIRONMENT` 系统前缀注入「自我进化」工具清单、协作纪律与内置 `SKILL.md` 路径，支持在 WebUI 提示词页签预览与按部署覆盖编辑。
@@ -85,6 +85,11 @@ pnpm add cortico-world-self-evolution
 | `allowRead` | `boolean`（默认 `true`） | WebUI 开关：是否启用 `workspace_read`（与 `permissions` 取交集） |
 | `allowWrite` | `boolean`（默认 `true`） | WebUI 开关：是否启用 `workspace_write` / `workspace_edit`（与 `permissions` 取交集） |
 | `allowExecute` | `boolean`（默认 `true`） | WebUI 开关：是否启用 `workspace_run` / `workspace_job`（与 `permissions` 取交集） |
+| `allowSubagent` | `boolean`（默认 `false`） | 位于 WebUI「异步编码子代理」组。还需有效的 `execute` 权限，保存后重启 World |
+| `subagentAllowedAgents` | 默认包含全部 5 个适配器 | WebUI 填逗号分隔的名称，配置文件也接受字符串数组。`detect` 和 `spawn` 只使用名单中的适配器。留空禁止全部 |
+| `subagentMaxConcurrent` | `integer`（默认 `3`） | 每个作业目录可同时运行 1–16 个子代理，满额时拒绝新任务 |
+| `subagentDefaultTimeoutMs` | `integer`（默认 `1800000`） | 从后台准备到 CLI 退出的超时，单次可传 `timeoutMs`，范围 100–2147483647 毫秒 |
+| `subagentCustomCommand` | `string`（默认 `""`） | WebUI 填 JSON 数组文本，首项是程序，后续每项为一个参数。留空停用 `custom` |
 | `root` | `string`（默认 `""`） | 工作区根目录绝对路径；留空默认取宿主 `botDir` |
 | `jobsDir` | `string`（默认 `""`） | 后台作业持久化目录绝对路径；留空默认取 `<dataDir>/workspace-jobs` |
 | `maxWaitMs` | `integer`（默认 `600000`） | `workspace_run` 单次同步等待上限（`0` ~ `3600000` 毫秒，WebUI 按秒显示） |
@@ -105,7 +110,7 @@ pnpm add cortico-world-self-evolution
 
 ---
 
-## 工具与事件一览（5 工具 + 1 事件）
+## 工具与事件一览
 
 | 工具 / 事件 | 说明 |
 | --- | --- |
@@ -115,6 +120,21 @@ pnpm add cortico-world-self-evolution
 | `workspace_run` | 以宿主 OS 账户权限执行 `script`（Linux Bash / Windows PowerShell）或 `command` + `args`；采集保留头 4 KB + 尾 12 KB，超时或 `waitMs: 0` 转后台作业 |
 | `workspace_job` | 对后台作业执行 `list`（含命令 `preview`）/ `read`（运行中可实时查看 `outputTail` 与 `outputBytes`）/ `cancel` |
 | `workspace.job` 事件 | 后台作业结束后以 `flush` 触发唤醒原会话（事件摘要携带退出码与命令预览），持久异常积压带保留数量与保留天数硬兜底清理 |
+| `workspace_subagent` | 开启时提供 `detect / spawn / list / read / cancel / cleanup`。普通 `workspace_job` 只管理命令作业 |
+| `workspace.subagent` 事件 | 每个编码任务结束后通过持久化作业的 `flush` 通知唤醒主路，附任务 ID、适配器、状态和可用的退出码 |
+
+### 派发和验收编码任务
+
+1. 在 WebUI 开启子代理，选择允许的适配器并重启。用 `{"action":"detect"}` 查看实际可用的名称和本机路径。探测不启动 CLI，也不检查登录。Codex、Claude Code、OpenCode、Gemini CLI 使用各自的无头入口，认证和费用由本机 CLI 配置决定。
+2. 例如调用 `{"action":"spawn","agent":"codex","cwd":"my-repo","prompt":"修复日期解析并补回归测试","isolateWorktree":true}`。收到 `subagentId` / `jobId`（同一 UUID）就结束本轮。Git 检出和 CLI 执行都在后台进行。
+3. 等 `workspace.subagent` 唤醒后调用 `{"action":"read","id":"<subagentId>"}`。检查 `state`、`code`、`elapsedMs`、实际 `cwd`、`worktree` 和 `outputTail`。`branch / base` 是启动分支与提交，`headBranch / head` 是完工时的分支与提交。有 Git 基线时，交接保存相对启动提交的文件清单（含未跟踪文件，最多列出 100 项，并给出总数）和 Git 对跟踪文件统计的 `diffShortstat`。无基线或采集失败时相应字段为 `null`。使用共享目录时，摘要也会包含目录中其他人的修改。
+4. 需要中止时调用 `cancel`，等待终态通知。验收并保存修改后执行 `{"action":"cleanup","id":"<subagentId>"}`。运行中、重启后进程状态未知、worktree 含未提交或忽略文件、目录归属不符时均拒绝删除。干净的临时 worktree 可移除，有新提交的分支会保留。未清理的 worktree 保留关联回执，清理后仍可回读交接，直到普通作业保留期届满。
+
+默认在 Git 仓库中从启动时的 `HEAD` 创建 `<jobsDir>/worktrees/<id>` 和 `workspace/subagent-<id>`。仓库中尚未提交的文件不会复制过去。传 `false` 可直接使用指定目录。Git 确认当前目录不属于仓库时，默认直接运行，显式传 `true` 会得到 `WORKSPACE_SUBAGENT_GIT_REQUIRED`。宿主找不到 Git 时，只有显式传 `false` 才在共享目录执行。worktree 隔离并发文件修改，CLI 子进程仍使用宿主账户权限，并遵守 `envDenylist`。
+
+子代理白名单只约束此工具。启用 `workspace_run` 仍允许执行宿主命令。建议将 `jobsDir` 放在源码仓库外，避免共享目录出现作业文件。CLI 自身的目录信任和认证要求仍然有效。
+
+内置适配器通过标准输入发送完整任务。OpenCode 使用 [`run --standalone`](https://opencode.ai/docs/cli/commands/) 启动私有服务，需要支持该选项的 CLI 版本。Windows 支持原生程序和 PATH 上的 `.cmd` / `.bat` 包装器。自定义命令栏可填 `["node","/absolute/path/to/agent.mjs"]` 读取标准输入，也可在原生程序参数中放入单独一项 `"{prompt}"`。批处理模板仅支持标准输入与不含 Shell 元字符的固定参数。工具调用方无法更换命令或追加 CLI 参数。扩展协议时，在 `src/config.mjs` 登记适配器名称，并在 `src/runtime/subagent-adapters.mjs` 实现 `detect(env)` 与 `run(path, task)`，即可复用作业、取消与交接流程。
 
 ---
 

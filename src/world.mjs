@@ -1,6 +1,6 @@
 import { basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { defaults, ID, settings } from './config.mjs';
+import { defaults, ID, settings, subagentEnabled } from './config.mjs';
 import { isInside } from './runtime/paths.mjs';
 import { resolveWorkspaceShell } from './runtime/shell.mjs';
 import { getWorkspaceSpecs } from './tool-specs.mjs';
@@ -29,6 +29,10 @@ const TOOL_SUMMARIES = {
     zh: '列出、读取实时输出尾部或取消后台命令作业。',
     en: 'List, read live output, or cancel background command jobs.',
   },
+  workspace_subagent: {
+    zh: '显式开启后，异步派发编码任务、验收交接并安全清理 worktree。',
+    en: 'When enabled, delegate coding tasks, review handoffs and clean up finished worktrees.',
+  },
 };
 
 const ENV_TOOL_LINES = {
@@ -36,6 +40,7 @@ const ENV_TOOL_LINES = {
   workspace_write: '- `workspace_write`：新建本机文件，或持已读 `version` 整份原子替换（勿用 Shell 重定向写代码）。',
   workspace_edit: '- `workspace_edit`：持已读 `version` 做单处或多处原子精确替换（勿用 `sed`）。',
   workspace_job: '- `workspace_job`：在收到 `workspace.job` 事件或需核查进度时查看、读取输出或取消后台作业。',
+  workspace_subagent: '- `workspace_subagent`：先 detect，再用 spawn 派发编码任务。拿到 ID 就结束本轮，等 `workspace.subagent` 唤醒后 read 验收，勿轮询。',
 };
 
 function envToolLine(name, shellName) {
@@ -46,19 +51,23 @@ function envToolLine(name, shellName) {
   return `- \`workspace_run\`：以宿主账户权限运行本机命令或外部 CLI（${scriptHint}无管道或含引号中文参数优先用 \`command\` + \`args\`）；耗时任务传 \`waitMs: 0\` 后立即结束本轮等待 \`workspace.job\` 事件唤醒，严禁轮询。`;
 }
 
-async function deliverCompletion(host, job, { retry = false } = {}) {
-  const senderKey = `workspace.job:${job.id}`;
+async function deliverCompletion(host, job, { retry = false } = {}, enabled) {
+  const type = job.subagent ? 'workspace.subagent' : 'workspace.job';
+  const senderKey = `${type}:${job.id}`;
   if (retry) {
     const records = await host.store.range({ source: ID, senderKey, limit: 1 });
-    if (records.some(record => record.type === 'workspace.job')) return;
+    if (records.some(record => record.type === type)) return;
   }
   const codeSuffix = Number.isInteger(job.code) ? ` (code ${job.code})` : '';
   const previewSuffix = job.preview ? `: ${job.preview}` : '';
   const event = await host.pushEvent({
-    source: ID, type: 'workspace.job', senderKey, origin: 'external',
+    source: ID, type, senderKey, origin: 'external',
     ts: new Date(job.endedAt ?? Date.now()).toISOString(),
-    text: `Workspace job ${job.id} ${job.state}${codeSuffix}${previewSuffix}. Read its result with workspace_job.`,
-    meta: { jobId: job.id, state: job.state, ...(Number.isInteger(job.code) ? { code: job.code } : {}) },
+    text: job.subagent ? `Coding agent ${job.subagent.agent} (${job.id}) ${job.state}${codeSuffix}. ` +
+      (enabled ? 'Read its handoff with workspace_subagent.' : 'The coding agent tool is disabled.') :
+      `Workspace job ${job.id} ${job.state}${codeSuffix}${previewSuffix}. Read its result with workspace_job.`,
+    meta: { jobId: job.id, state: job.state, ...(job.subagent && { subagentId: job.id, agent: job.subagent.agent }),
+      ...(Number.isInteger(job.code) ? { code: job.code } : {}) },
   }, { trigger: 'flush' });
   if (!Number.isSafeInteger(event?.cursor)) throw new Error('Workspace job event has no host receipt');
 }
@@ -68,6 +77,7 @@ function create(ctx) {
   let active;
   let lifecycle = Promise.resolve();
   const shellName = basename(resolveWorkspaceShell());
+  const subagentGate = () => subagentEnabled(ctx?.cfg);
 
   function enqueue(work) {
     const result = lifecycle.then(work);
@@ -80,7 +90,8 @@ function create(ctx) {
     if (previous) await previous.runtime.dispose();
   }
   function currentState() {
-    if (active) return active;
+    if (active) return subagentGate() ? active :
+      { ...active, specs: active.specs.filter(spec => spec.name !== 'workspace_subagent') };
     try {
       const cfg = settings(ctx);
       return { cfg, specs: getWorkspaceSpecs(cfg) };
@@ -109,6 +120,7 @@ function create(ctx) {
         'workspace.scope': scope,
         'workspace.root': cfg.root,
         'workspace.shell': shellName,
+        'workspace.subagent': specs.some(s => s.name === 'workspace_subagent') ? '已开启' : '已关闭',
         'workspace.tools': tools,
         'workspace.skillNote': skillNote,
       };
@@ -124,6 +136,7 @@ function create(ctx) {
       return specs.map(spec => ({
         ...spec,
         async handler(args, context) {
+          if (spec.name === 'workspace_subagent' && !subagentGate()) throw new Error('WORKSPACE_SUBAGENT_DISABLED');
           const current = snapshot ?? active;
           if (!current || current.owner !== owner) throw new Error('WORKSPACE_UNAVAILABLE');
           const fn = current.runtime.handlers.get(spec.name);
@@ -146,8 +159,9 @@ function create(ctx) {
           const { openWorkspace } = await import('./runtime/index.mjs');
           if (owner !== lease) return;
           const runtime = await openWorkspace({
-            ...runCfg, isCurrent: () => owner === lease,
-            onJobComplete: (job, attempt) => owner === lease ? deliverCompletion(host, job, attempt) : false,
+            ...runCfg, isCurrent: () => owner === lease, subagentGate,
+            onJobComplete: (job, attempt) => owner === lease ?
+              deliverCompletion(host, job, attempt, runCfg.allowSubagent && subagentGate()) : false,
             onJobError: error => host?.log?.warn('workspace.job', { error: String(error) }),
           });
           if (owner !== lease) { await runtime.dispose(); return; }
@@ -173,7 +187,8 @@ export default {
   create,
   preflight(ctx) { settings(ctx); },
   describe: {
-    tools: getWorkspaceSpecs().map(({ name, description, parameters, tags }) => ({
+    // Cortico checks every reachable tool name against this static catalog.
+    tools: getWorkspaceSpecs({ allowSubagent: true }).map(({ name, description, parameters, tags }) => ({
       name,
       description,
       parameters,
@@ -186,6 +201,12 @@ export default {
       description: {
         zh: '后台命令已结束，按作业 ID 读取结果。',
         en: 'A background command ended. Read its result by job ID.',
+      },
+    }, {
+      type: 'workspace.subagent', trigger: 'flush',
+      description: {
+        zh: '编码子代理任务已结束，携带作业 ID、适配器、状态与可用的退出码。',
+        en: 'A coding agent ended. Includes the job ID, adapter, state and available exit code.',
       },
     }],
   },

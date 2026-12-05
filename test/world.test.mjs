@@ -158,11 +158,12 @@ test('T-world-6: world.describe and describe.json match default tools() and ENV_
     assert.ok(summary.zh.length > 0 && summary.en.length > 0);
     return { name, description, parameters, tags };
   });
-  assert.deepEqual(liveTools, declaredTools);
-  assert.deepEqual(
-    declaredTools.map(tool => tool.name),
-    getWorkspaceSpecs().map(spec => spec.name),
-  );
+  assert.deepEqual(liveTools, declaredTools.filter(tool => tool.name !== 'workspace_subagent'));
+  assert.deepEqual(liveTools.map(tool => tool.name), getWorkspaceSpecs().map(spec => spec.name));
+  ctx.cfg.allowSubagent = true;
+  assert.deepEqual(instance.tools().map(({ name, description, parameters, tags }) => ({
+    name, description, parameters, tags,
+  })), declaredTools);
 
   const describeFile = JSON.parse(await readFile(join(repoRoot, 'describe.json'), 'utf8'));
   assert.deepEqual(describeFile.tools, JSON.parse(JSON.stringify(world.describe.tools)));
