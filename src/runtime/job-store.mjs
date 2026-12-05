@@ -1,16 +1,26 @@
 import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { LIMITS } from '../config.mjs';
 import { renameSyncWithRetry } from './rename.mjs';
 
 export class JobStore {
   records = new Map();
 
-  constructor(directory, { notify, onError, maxRetained = 48, maxAgeMs = 7 * 86400_000 }) {
+  constructor(
+    directory,
+    {
+      notify,
+      onError,
+      maxRetained = LIMITS.maxRetainedJobs,
+      maxAgeMs = LIMITS.maxJobAgeMs,
+      isPinned = () => false,
+    },
+  ) {
     if (typeof directory !== 'string' || !directory) throw new TypeError('INVALID_JOBS_DIRECTORY');
     if (!Number.isSafeInteger(maxRetained) || maxRetained < 1) throw new TypeError('INVALID_MAX_RETAINED');
     if (!Number.isFinite(maxAgeMs) || maxAgeMs <= 0) throw new TypeError('INVALID_MAX_AGE_MS');
-    Object.assign(this, { directory, maxRetained, maxAgeMs });
+    Object.assign(this, { directory, maxRetained, maxAgeMs, isPinned });
     mkdirSync(directory, { recursive: true, mode: 0o700 });
     this.owner = new DatabaseSync(join(directory, '.workspace-jobs-lock.sqlite'));
     try {
@@ -61,6 +71,15 @@ export class JobStore {
       throw error;
     }
     this.records.set(entry.id, entry);
+    return entry;
+  }
+
+  update(id, updater) {
+    const current = this.records.get(id);
+    if (!current) throw new Error('WORKSPACE_JOB_NOT_FOUND');
+    const next = updater(current);
+    this.save(next);
+    return next;
   }
 
   forget(entry) {
@@ -70,9 +89,7 @@ export class JobStore {
 
   prune(now = Date.now()) {
     const finished = [...this.records.values()]
-      // An agent receipt owns its pending wake and any un-released worktree.
-      .filter(entry => entry.state !== 'running' && !(entry.subagent &&
-        (entry.noticeAttempts !== undefined || (entry.subagent.worktree && !entry.subagent.cleaned))))
+      .filter(entry => entry.state !== 'running' && !this.isPinned(entry))
       .sort((a, b) => (b.endedAt ?? b.startedAt) - (a.endedAt ?? a.startedAt));
     for (const [index, entry] of finished.entries()) {
       if (index >= this.maxRetained || now - (entry.endedAt ?? entry.startedAt) > this.maxAgeMs) this.forget(entry);

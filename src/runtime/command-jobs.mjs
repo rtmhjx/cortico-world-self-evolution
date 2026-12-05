@@ -1,9 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { basename } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { DEFAULT_WAIT_LIMIT, validWaitLimit } from '../config.mjs';
+import { DEFAULT_WAIT_LIMIT, LIMITS, validWaitLimit } from '../config.mjs';
 import { JobStore } from './job-store.mjs';
 import { createCapture } from './output.mjs';
+
+const entryKind = entry => (entry?.subagent ? 'subagent' : 'job');
+const defaultPinned = entry => Boolean(entry.subagent?.worktree && !entry.subagent.cleaned);
 
 async function waitForResult(work, ms, signal) {
   const stop = new AbortController();
@@ -24,10 +27,10 @@ export class CommandJobs {
   running = new Map();
   retryDelay = 1000;
 
-  constructor({ directory, notify, onError = console.error, maxWaitMs = DEFAULT_WAIT_LIMIT, ...retention } = {}) {
+  constructor({ directory, notify, onError = console.error, maxWaitMs = DEFAULT_WAIT_LIMIT, isPinned = defaultPinned, ...retention } = {}) {
     if (!validWaitLimit(maxWaitMs)) throw new TypeError('INVALID_MAX_WAIT_MS');
     Object.assign(this, { notify, onError, maxWaitMs });
-    this.store = new JobStore(directory, { ...retention, notify, onError });
+    this.store = new JobStore(directory, { ...retention, notify, onError, isPinned });
     this.scheduleDelivery();
   }
 
@@ -48,7 +51,7 @@ export class CommandJobs {
       receipt.outputTail = active?.capture.tailText() ?? '';
       receipt.notifyOnCompletion = typeof this.notify === 'function';
       receipt.hint = receipt.notifyOnCompletion
-        ? `End this turn to await the workspace.${entry.subagent ? 'subagent' : 'job'} completion event.`
+        ? `End this turn to await the workspace.${entryKind(entry)} completion event.`
         : 'Completion notifications are disabled. Read this job later for its result.';
     } else if (entry.outputBytes !== undefined) {
       receipt.outputBytes = entry.outputBytes;
@@ -64,7 +67,9 @@ export class CommandJobs {
       this.timer = undefined;
       this.sending = this.deliver().catch(this.onError).finally(() => {
         this.sending = undefined;
-        this.scheduleDelivery(this.retryDelay);
+        // Dispatch newly completed receipts immediately without inheriting backoff from older failures.
+        const hasFresh = [...this.store.records.values()].some(entry => entry.noticeAttempts === 0);
+        this.scheduleDelivery(hasFresh ? 0 : this.retryDelay);
       });
     }, delay);
     this.timer.unref();
@@ -74,15 +79,17 @@ export class CommandJobs {
     let failed = false;
     for (const entry of [...this.store.records.values()]) {
       if (this.closing) break;
-      if (entry.noticeAttempts === undefined || !this.store.records.has(entry.id)) continue;
+      const current = this.store.records.get(entry.id);
+      if (!current || current.noticeAttempts === undefined) continue;
       try {
-        const attempts = entry.noticeAttempts + 1;
-        this.store.save({ ...entry, noticeAttempts: attempts });
-        const accepted = await this.notify(this.view(entry), { retry: attempts > 1 });
+        const attempts = current.noticeAttempts + 1;
+        const next = { ...current, noticeAttempts: attempts };
+        this.store.save(next);
+        const accepted = await this.notify(this.view(next), { retry: attempts > 1 });
         if (accepted === false) throw new Error('WORKSPACE_JOB_NOTICE_NOT_ACCEPTED');
         // Retention can evict a receipt while the host is accepting its event.
-        const current = this.store.records.get(entry.id);
-        if (current) this.store.save({ ...current, noticeAttempts: undefined });
+        const latest = this.store.records.get(entry.id);
+        if (latest) this.store.save({ ...latest, noticeAttempts: undefined });
       } catch (error) {
         failed = true;
         this.onError(error);
@@ -92,13 +99,22 @@ export class CommandJobs {
     this.store.prune();
   }
 
-  operate({ action, id } = {}, subagent = false) {
-    if (action === 'list') {
-      return { jobs: [...this.store.records.values()].filter(e => Boolean(e.subagent) === subagent)
-        .sort((a, b) => b.startedAt - a.startedAt).map(e => this.view(e)) };
-    }
+  getEntry(id, kind = 'job') {
     const entry = this.store.records.get(id);
-    if (!entry || Boolean(entry.subagent) !== subagent) throw new Error('WORKSPACE_JOB_NOT_FOUND');
+    if (!entry || entryKind(entry) !== kind) throw new Error('WORKSPACE_JOB_NOT_FOUND');
+    return entry;
+  }
+
+  operate({ action, id } = {}, kind = 'job') {
+    if (action === 'list') {
+      return {
+        jobs: [...this.store.records.values()]
+          .filter(entry => entryKind(entry) === kind)
+          .sort((a, b) => b.startedAt - a.startedAt)
+          .map(entry => this.view(entry)),
+      };
+    }
+    const entry = this.getEntry(id, kind);
     if (action === 'read') return this.readReceipt(entry);
     if (action !== 'cancel') throw new Error('WORKSPACE_JOB_INVALID_ACTION');
     const active = this.running.get(id);
@@ -107,32 +123,45 @@ export class CommandJobs {
   }
 
   updateSubagent(id, fields) {
-    const entry = this.store.records.get(id);
-    Object.assign(entry.subagent, fields);
-    this.store.save(entry);
+    return this.store.update(id, current => ({
+      ...current,
+      subagent: { ...current.subagent, ...fields },
+    }));
   }
 
   get activeSubagents() {
-    return [...this.running.keys()].filter(id => this.store.records.get(id)?.subagent).length;
+    return [...this.running.keys()].filter(id => entryKind(this.store.records.get(id)) === 'subagent').length;
   }
 
-  finish(entry, outcome) {
-    const { capture, controller: { signal } } = this.running.get(entry.id);
+  finish(entryOrId, outcome) {
+    const id = typeof entryOrId === 'string' ? entryOrId : entryOrId.id;
+    const active = this.running.get(id);
+    const current = this.store.records.get(id) ?? entryOrId;
+    const { capture, controller: { signal } } = active;
     let result = outcome.result;
     if ('error' in outcome) {
       result = { error: String(outcome.error?.message ?? outcome.error) };
       if (signal.aborted && outcome.error === signal.reason) result.reason = 'aborted';
     }
-    entry.result = result;
-    if (Number.isInteger(result.code)) entry.code = result.code;
-    entry.state = terminalState(result, this.closing);
-    for (const key of ['oomKilled', 'suspectedOom']) if (result[key] === true) entry[key] = true;
-    if (typeof result.diagnostic === 'string') entry.diagnostic = result.diagnostic;
-    entry.endedAt = Date.now();
-    entry.outputBytes = capture.bytes;
-    if (entry.subagent) entry.outputTail = capture.tailText();
-    if (this.notify || this.closing) entry.noticeAttempts = 0;
-    this.store.save(entry);
+    let storedResult = result;
+    if (current.subagent && result && 'output' in result) {
+      const { output: _dropped, ...rest } = result;
+      storedResult = rest;
+    }
+    const next = {
+      ...current,
+      result: storedResult,
+      ...(Number.isInteger(result.code) && { code: result.code }),
+      state: terminalState(result, this.closing),
+      ...(result.oomKilled === true && { oomKilled: true }),
+      ...(result.suspectedOom === true && { suspectedOom: true }),
+      ...(typeof result.diagnostic === 'string' && { diagnostic: result.diagnostic }),
+      endedAt: Date.now(),
+      outputBytes: capture.bytes,
+      ...(current.subagent && { outputTail: capture.tailText() }),
+      ...((this.notify || this.closing) && { noticeAttempts: 0 }),
+    };
+    this.store.save(next);
     this.store.prune();
     this.scheduleDelivery();
   }
@@ -143,13 +172,13 @@ export class CommandJobs {
     signal?.throwIfAborted();
 
     const commandName = basename(meta.command);
-    const preview = (meta.preview || commandName).slice(0, 120);
+    const preview = (meta.preview || commandName).slice(0, LIMITS.previewMaxChars);
     const entry = { id: randomUUID(), command: commandName, preview, state: 'running', startedAt: Date.now() };
-    if (meta.subagent) entry.subagent = meta.subagent;
+    if (meta.subagent) entry.subagent = { ...meta.subagent };
     this.store.save(entry);
     const controller = new AbortController();
     const { promise: done, resolve: release } = Promise.withResolvers();
-    const active = { controller, done, capture: createCapture(0, 4000) };
+    const active = { controller, done, capture: createCapture(0, LIMITS.subagentTailBytes) };
     this.running.set(entry.id, active);
     const work = Promise.resolve()
       .then(() => execute(controller.signal, active.capture.push, entry.id))
@@ -157,19 +186,19 @@ export class CommandJobs {
     const complete = () => { this.running.delete(entry.id); release(); };
 
     if (waitMs > 0) {
-      const first = await waitForResult(work, waitMs, signal);
-      if (first !== undefined) {
+      const settled = await waitForResult(work, waitMs, signal);
+      if (settled !== undefined) {
         try {
-          if (this.closing) this.finish(entry, first);
+          if (this.closing) this.finish(entry.id, settled);
           else this.store.forget(entry);
-          if ('error' in first) throw first.error;
-          return first.result;
+          if ('error' in settled) throw settled.error;
+          return settled.result;
         } finally { complete(); }
       }
     }
 
     const receipt = this.readReceipt(entry);
-    work.then(outcome => this.finish(entry, outcome)).catch(this.onError).finally(complete);
+    work.then(outcome => this.finish(entry.id, outcome)).catch(this.onError).finally(complete);
     return receipt;
   }
 

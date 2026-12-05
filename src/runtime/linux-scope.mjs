@@ -5,7 +5,7 @@ import { promisify } from 'node:util';
 const exec = promisify(execFile);
 
 const scopeLauncher = String.raw`
-printf '%s\n' "$1" > /proc/self/oom_score_adj || :
+{ printf '%s\n' "$1" > /proc/self/oom_score_adj; } 2>/dev/null || :
 shift
 printf '1' >&3 || exit 125
 exec "$@" 3>&-

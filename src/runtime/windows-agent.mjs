@@ -1,41 +1,83 @@
 import { execFile } from 'node:child_process';
-import { mkdtemp, rm, rmdir } from 'node:fs/promises';
-import { rmSync, rmdirSync } from 'node:fs';
+import { rmSync } from 'node:fs';
+import { mkdtemp, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { windowsSystemPath } from './env.mjs';
 
+const exec = promisify(execFile);
+const launcherDirs = new Set();
+let exitCleanupRegistered = false;
 let launcher;
 
-async function compileLauncher() {
+function registerExitCleanup() {
+  if (exitCleanupRegistered) return;
+  exitCleanupRegistered = true;
+  process.once('exit', () => {
+    for (const dir of launcherDirs) {
+      try { rmSync(dir, { recursive: true, force: true }); } catch { /* Windows may still be releasing the image on host exit. */ }
+    }
+  });
+}
+
+async function isLiveFile(file) {
+  try { return (await stat(file)).isFile(); }
+  catch { return false; }
+}
+
+async function compileLauncher(processEnv) {
   const dir = await mkdtemp(join(tmpdir(), 'cortico-agent-'));
   const exe = join(dir, 'supervisor.exe');
-  const compiler = join(process.env.SystemRoot, 'Microsoft.NET', 'Framework', 'v4.0.30319', 'csc.exe');
+  const compiler = windowsSystemPath(processEnv, 'Microsoft.NET', 'Framework', 'v4.0.30319', 'csc.exe');
   const source = fileURLToPath(new URL('../../assets/WindowsAgent.cs', import.meta.url));
   try {
-    await promisify(execFile)(compiler, ['/nologo', '/target:exe', '/out:' + exe, source],
-      { cwd: dir, windowsHide: true, timeout: 30000 });
+    await exec(compiler, ['/nologo', '/target:exe', '/out:' + exe, source],
+      { cwd: dir, env: processEnv, windowsHide: true, timeout: 30000 });
+    if (!(await isLiveFile(exe))) throw new Error('Compiled supervisor executable was not produced');
   } catch (error) {
-    await rm(exe, { force: true });
-    await rmdir(dir);
-    throw error;
+    await rm(dir, { recursive: true, force: true }).catch(() => {});
+    throw new Error(`WORKSPACE_SUBAGENT_WINDOWS_SUPERVISOR_UNAVAILABLE: ${error.message}`, { cause: error });
   }
-  process.once('exit', () => {
-    try { rmSync(exe); rmdirSync(dir); } catch { /* Windows may still be releasing the image on host exit. */ }
-  });
+  launcherDirs.add(dir);
+  registerExitCleanup();
   return exe;
 }
 
-export async function windowsAgentCommand([file, ...args], signal) {
-  signal?.throwIfAborted();
-  launcher ??= compileLauncher().catch(error => { launcher = undefined; throw error; });
+function raceSignal(promise, signal) {
+  if (!signal) return promise;
+  signal.throwIfAborted();
   const cancelled = Promise.withResolvers();
   const stop = () => cancelled.reject(signal.reason);
-  signal?.addEventListener('abort', stop, { once: true });
-  try {
-    // A space-free prefix lets the supervisor forward native and cmd.exe arguments verbatim.
-    return { file: await Promise.race([launcher, cancelled.promise]),
-      args: [String(process.pid), Buffer.from(file).toString('base64'), ...args], argv0: 'workspace-agent' };
-  } finally { signal?.removeEventListener('abort', stop); }
+  signal.addEventListener('abort', stop, { once: true });
+  return Promise.race([promise, cancelled.promise]).finally(() => signal.removeEventListener('abort', stop));
+}
+
+async function ensureLauncher(processEnv, signal) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    signal?.throwIfAborted();
+    if (!launcher) {
+      const pending = compileLauncher(processEnv).catch(error => {
+        if (launcher === pending) launcher = undefined;
+        throw error;
+      });
+      launcher = pending;
+    }
+    const current = launcher;
+    const exe = await raceSignal(current, signal);
+    if (await isLiveFile(exe)) return exe;
+    if (launcher === current) launcher = undefined;
+  }
+  throw new Error('WORKSPACE_SUBAGENT_WINDOWS_SUPERVISOR_UNAVAILABLE: compiled supervisor executable is missing');
+}
+
+export async function windowsAgentCommand([file, ...args], signal, processEnv) {
+  const exe = await ensureLauncher(processEnv, signal);
+  // A space-free prefix lets the supervisor forward native and cmd.exe arguments verbatim.
+  return {
+    file: exe,
+    args: [String(process.pid), Buffer.from(file).toString('base64'), ...args],
+    argv0: 'workspace-agent',
+  };
 }

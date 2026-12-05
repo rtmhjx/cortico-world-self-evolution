@@ -3,10 +3,11 @@ import { existsSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, isAbsolute, join } from 'node:path';
+import { getEnv, windowsSystemPath } from './env.mjs';
 
 export function pathDirectories(env) {
-  const pathKey = Object.keys(env).find(key => key.toUpperCase() === 'PATH');
-  return (pathKey ? env[pathKey] ?? '' : '')
+  const value = getEnv(env, 'PATH');
+  return (value ?? '')
     .split(delimiter)
     .map(entry => entry.trim().replace(/^"+|"+$/g, ''))
     .filter(entry => entry && isAbsolute(entry));
@@ -20,7 +21,7 @@ export function resolveWorkspaceShell(env = process.env) {
     return '/bin/sh';
   }
   for (const dir of directories) if (existsSync(join(dir, 'pwsh.exe'))) return join(dir, 'pwsh.exe');
-  return join(env.SystemRoot ?? process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  return windowsSystemPath(env, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
 }
 
 export function scriptArguments(script, { platform = process.platform, loginShell = true, tmpDir = tmpdir() } = {}) {

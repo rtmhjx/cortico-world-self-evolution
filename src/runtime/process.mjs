@@ -1,39 +1,58 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { stat } from 'node:fs/promises';
-import { join } from 'node:path';
-import { createCapture } from './output.mjs';
+import { normalizeSpawnEnv, windowsSystemPath } from './env.mjs';
 import { buildIsolatedCommand, classifyExitDiagnostic, findSystemdRun, systemdCommand } from './linux-scope.mjs';
+import { createCapture } from './output.mjs';
+import { requireDirectory } from './paths.mjs';
 
 let systemdRun;
 
+export function buildSpawnEnv(processEnv, envDenylist) {
+  return normalizeSpawnEnv(processEnv, envDenylist);
+}
+
+function stopWindowsJob(child) {
+  if (child.exitCode !== null || child.signalCode !== null || child.kill()) return true;
+  if (!child.pid) return false;
+  // child.kill() can return false when supervisor.exe exited right before TerminateProcess.
+  return new Promise(resolve => {
+    const finish = ok => {
+      child.off('exit', onExit);
+      child.off('close', onExit);
+      child.off('error', onError);
+      resolve(ok);
+    };
+    const onExit = () => finish(child.exitCode !== null || child.signalCode !== null);
+    const onError = () => finish(false);
+    child.once('exit', onExit);
+    child.once('close', onExit);
+    child.once('error', onError);
+    if (child.exitCode !== null || child.signalCode !== null) onExit();
+  });
+}
+
 export function killTree(child, { unit, processEnv } = {}) {
-  const scopeStop = unit && systemdCommand('systemctl', ['--user', 'stop', unit, '--no-block'], processEnv);
   if (!child.pid) return undefined;
   if (process.platform === 'win32') {
-    const taskkill = join(processEnv?.SystemRoot ?? process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'taskkill.exe');
+    const taskkill = windowsSystemPath(processEnv, 'System32', 'taskkill.exe');
     return new Promise(resolve => {
       const killer = spawn(taskkill, ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
       killer.once('error', () => { child.kill(); resolve(false); });
       killer.once('close', code => resolve(code === 0));
     });
   }
-  try { process.kill(-child.pid, 'SIGKILL'); return Promise.resolve(true); }
-  catch {
+  const scopeStop = unit ? systemdCommand('systemctl', ['--user', 'stop', unit], processEnv) : undefined;
+  try {
+    process.kill(-child.pid, 'SIGKILL');
+    return scopeStop ? scopeStop.then(() => true) : Promise.resolve(true);
+  } catch {
     child.kill('SIGKILL');
     return scopeStop ? scopeStop.then(res => res !== null) : Promise.resolve(false);
   }
 }
 
-export function buildSpawnEnv(processEnv, envDenylist) {
-  if (!envDenylist?.length) return processEnv;
-  const normalize = key => process.platform === 'win32' ? key.toUpperCase() : key;
-  const blocked = new Set(envDenylist.map(normalize));
-  return Object.fromEntries(Object.entries(processEnv ?? process.env).filter(([k]) => !blocked.has(normalize(k))));
-}
-
-function captureOutput(child, unit, onChunk) {
-  const capture = createCapture();
+function captureOutput(child, unit, onChunk, captureOptions) {
+  const capture = createCapture(captureOptions?.head, captureOptions?.tail);
   let scopeStarted = false;
   child.stdio[3]?.once('data', () => {
     scopeStarted = true;
@@ -52,14 +71,12 @@ function captureOutput(child, unit, onChunk) {
   return () => ({ scopeStarted, ...capture.result() });
 }
 
-export async function spawnCommand(wrapped, { cwd, processEnv, envDenylist, timeoutMs, signal, onChunk, stdin,
-  windowsVerbatimArguments, ownProcessTree, beforeSpawn } = {}) {
+export async function spawnCommand(wrapped, {
+  cwd, processEnv, envDenylist, timeoutMs, signal, onChunk, stdin,
+  windowsVerbatimArguments, ownProcessTree, beforeSpawn, captureOptions,
+} = {}) {
   signal?.throwIfAborted();
-  const cwdStat = await stat(cwd).catch(error => {
-    if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') throw new Error(`WORKSPACE_CWD_NOT_FOUND: ${cwd}`, { cause: error });
-    throw error;
-  });
-  if (!cwdStat.isDirectory()) throw new Error(`WORKSPACE_CWD_NOT_FOUND: ${cwd}`);
+  await requireDirectory(cwd);
 
   const unit = wrapped.unitName && `${wrapped.unitName}.scope`;
   const env = buildSpawnEnv(processEnv, envDenylist);
@@ -69,7 +86,7 @@ export async function spawnCommand(wrapped, { cwd, processEnv, envDenylist, time
   if (windowsJob) {
     const { windowsAgentCommand } = await import('./windows-agent.mjs');
     beforeSpawn?.();
-    ({ file, args, argv0 } = await windowsAgentCommand(wrapped.argv, signal));
+    ({ file, args, argv0 } = await windowsAgentCommand(wrapped.argv, signal, env));
   }
   signal?.throwIfAborted();
   beforeSpawn?.();
@@ -83,26 +100,42 @@ export async function spawnCommand(wrapped, { cwd, processEnv, envDenylist, time
     child.stdin.end(stdin, 'utf8');
   }
 
-  const output = captureOutput(child, unit, onChunk);
+  const output = captureOutput(child, unit, onChunk, captureOptions);
   let reason = null;
   let termination;
   let scopeExitResult;
+  let scopeCleanup;
+  let groupReaped = false;
   // A CLI can exit while its children still own its pipes. Reap the group on exit, before waiting for close.
   if (ownProcessTree && !windowsJob) {
     child.once('exit', code => {
       if (unit && !reason) {
         scopeExitResult = code === 0 ? Promise.resolve(null) :
           systemdCommand('systemctl', ['--user', 'show', unit, '-p', 'Result', '--value'], processEnv);
-        void scopeExitResult.then(() => systemdCommand('systemctl', ['--user', 'stop', unit, '--no-block'], processEnv));
+        scopeCleanup = scopeExitResult.then(() => systemdCommand('systemctl', ['--user', 'stop', unit], processEnv));
       }
-      try { process.kill(-child.pid, 'SIGKILL'); } catch (error) { if (error.code !== 'ESRCH') termination = false; }
+      try {
+        process.kill(-child.pid, 'SIGKILL');
+        groupReaped = true;
+      } catch (error) {
+        if (error.code === 'ESRCH') groupReaped = true;
+        else if (termination === undefined) termination = false;
+      }
     });
   }
 
   const stop = why => {
     if (reason) return;
     reason = why;
-    termination = windowsJob ? (child.exitCode !== null || child.signalCode !== null || child.kill()) : killTree(child, { unit, processEnv });
+    if (windowsJob) {
+      termination = stopWindowsJob(child);
+    } else if (groupReaped) {
+      termination = scopeCleanup
+        ? scopeCleanup.then(() => true)
+        : (unit ? systemdCommand('systemctl', ['--user', 'stop', unit], processEnv).then(() => true) : true);
+    } else {
+      termination = killTree(child, { unit, processEnv });
+    }
   };
   const onAbort = () => stop('aborted');
   signal?.addEventListener('abort', onAbort, { once: true });
@@ -124,7 +157,8 @@ export async function spawnCommand(wrapped, { cwd, processEnv, envDenylist, time
     clearTimeout(timer);
     signal?.removeEventListener('abort', onAbort);
   }
-  return { code, signal: exitSignal, reason, scopeResult: await scopeExitResult, ...output() };
+  const [, scopeResult] = await Promise.all([scopeCleanup, scopeExitResult]);
+  return { code, signal: exitSignal, reason, scopeResult, ...output() };
 }
 
 export async function executeCommand(argv, options = {}) {
@@ -143,7 +177,7 @@ export async function executeCommand(argv, options = {}) {
     const unit = `${scoped.unitName}.scope`;
     if (result.code !== 0 || result.reason) {
       scopeResult = result.scopeResult ?? await systemdCommand('systemctl', ['--user', 'show', unit, '-p', 'Result', '--value'], processEnv);
-      void systemdCommand('systemctl', ['--user', 'reset-failed', unit], processEnv);
+      await systemdCommand('systemctl', ['--user', 'reset-failed', unit], processEnv);
     }
     if (result.scopeStarted || scopeResult) enforcement = scoped.enforcement;
     if (!result.scopeStarted && !result.reason && !result.signal && result.code !== 137 && scopeResult !== 'oom-kill') {

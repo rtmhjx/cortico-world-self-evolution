@@ -50,18 +50,32 @@ static class WindowsAgent {
     static extern uint WaitForMultipleObjects(uint count, IntPtr[] handles, bool waitAll, uint timeout);
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool GetExitCodeProcess(IntPtr process, out uint code);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool CloseHandle(IntPtr handle);
 
     static int Main(string[] args) {
         try {
+            if (args.Length < 2) {
+                throw new ArgumentException("Expected owner PID and base64 executable path.");
+            }
             var job = CreateJobObject(IntPtr.Zero, null);
             var limits = new ExtendedLimits();
             limits.Basic.Flags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
             if (job == IntPtr.Zero || !SetInformationJobObject(job, 9, ref limits, Marshal.SizeOf(limits)) ||
-                !AssignProcessToJobObject(job, Process.GetCurrentProcess().Handle))
-                throw new Win32Exception(Marshal.GetLastWin32Error());
+                !AssignProcessToJobObject(job, Process.GetCurrentProcess().Handle)) {
+                var err = Marshal.GetLastWin32Error();
+                if (job != IntPtr.Zero) CloseHandle(job);
+                throw new Win32Exception(err);
+            }
+            // Keep job open once assigned so KILL_ON_JOB_CLOSE fires on process exit after returning code.
 
+            var rawLine = Environment.CommandLine;
             var prefix = "workspace-agent " + args[0] + " " + args[1];
-            var commandLine = Environment.CommandLine.Substring(prefix.Length).TrimStart(' ');
+            if (!rawLine.StartsWith(prefix, StringComparison.Ordinal) ||
+                (rawLine.Length > prefix.Length && !char.IsWhiteSpace(rawLine[prefix.Length]))) {
+                throw new InvalidOperationException("Unexpected supervisor command-line prefix.");
+            }
+            var commandLine = rawLine.Substring(prefix.Length).TrimStart();
             var file = Encoding.UTF8.GetString(Convert.FromBase64String(args[1]));
             using (var owner = Process.GetProcessById(int.Parse(args[0]))) {
                 if (owner.HasExited) return 1;
@@ -70,16 +84,25 @@ static class WindowsAgent {
                     Stdout = GetStdHandle(-11), Stderr = GetStdHandle(-12) };
                 startup.Size = Marshal.SizeOf(startup);
                 ProcessInfo child;
-                var line = new StringBuilder("\"" + file + "\" " + commandLine);
+                var line = new StringBuilder(commandLine.Length == 0 ? "\"" + file + "\"" : "\"" + file + "\" " + commandLine);
                 if (!CreateProcess(file, line, IntPtr.Zero, IntPtr.Zero, true, 0x08000000,
                         IntPtr.Zero, null, ref startup, out child))
                     throw new Win32Exception(Marshal.GetLastWin32Error());
-                var ended = WaitForMultipleObjects(2, new[] { child.Process, owner.Handle }, false, uint.MaxValue);
-                if (ended == 1) return 1;
-                uint code;
-                if (ended != 0 || !GetExitCodeProcess(child.Process, out code))
-                    throw new Win32Exception(Marshal.GetLastWin32Error());
-                return unchecked((int)code);
+                try {
+                    if (child.Thread != IntPtr.Zero) {
+                        CloseHandle(child.Thread);
+                        child.Thread = IntPtr.Zero;
+                    }
+                    var ended = WaitForMultipleObjects(2, new[] { child.Process, owner.Handle }, false, uint.MaxValue);
+                    if (ended == 1) return 1;
+                    uint code;
+                    if (ended != 0 || !GetExitCodeProcess(child.Process, out code))
+                        throw new Win32Exception(Marshal.GetLastWin32Error());
+                    return unchecked((int)code);
+                } finally {
+                    if (child.Thread != IntPtr.Zero) CloseHandle(child.Thread);
+                    if (child.Process != IntPtr.Zero) CloseHandle(child.Process);
+                }
             }
         } catch (Exception error) {
             Console.Error.WriteLine("Workspace agent supervisor: " + error.Message);

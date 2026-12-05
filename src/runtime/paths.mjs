@@ -4,19 +4,34 @@ import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep 
 // A drive-less absolute Windows path refers to the host's current drive.
 export const resolveFromRoot = (root, path) => isAbsolute(path) ? resolve(path) : resolve(root, path);
 
+export const samePath = (a, b) => relative(a, b) === '';
+
 export function isInside(root, target) {
   const rel = relative(root, target);
   return !isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + sep);
 }
 
 // New files do not have a realpath yet. Resolve the nearest existing parent.
-async function canonical(path) {
+export async function canonical(path) {
   try { return await realpath(path); }
   catch (error) {
     if (error.code !== 'ENOENT') throw error;
     const parent = dirname(path);
     return parent === path ? path : join(await canonical(parent), basename(path));
   }
+}
+
+export async function requireDirectory(path) {
+  let st;
+  try { st = await stat(path); }
+  catch (error) {
+    if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') {
+      throw new Error(`WORKSPACE_CWD_NOT_FOUND: ${path}`, { cause: error });
+    }
+    throw error;
+  }
+  if (!st.isDirectory()) throw new Error(`WORKSPACE_CWD_NOT_FOUND: ${path}`);
+  return path;
 }
 
 export async function workspacePaths({ root, unrestricted, protectedPaths = [], processEnv = process.env }) {

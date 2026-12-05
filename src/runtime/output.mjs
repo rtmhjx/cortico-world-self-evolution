@@ -1,10 +1,12 @@
-export function createCapture(head = 4000, tail = 12000) {
+import { LIMITS } from '../config.mjs';
+
+export function createCapture(head = LIMITS.outputHeadBytes, tail = LIMITS.outputTailBytes) {
   const first = Buffer.allocUnsafe(head);
   let firstLength = 0;
   const last = Buffer.allocUnsafe(tail);
   let lastLength = 0;
   let total = 0;
-  function tailBytes(n = 4000) {
+  function tailBytes(n = LIMITS.subagentTailBytes) {
     if (n <= 0) return Buffer.alloc(0);
     const end = last.subarray(0, lastLength);
     const bytes = lastLength >= n ? end : Buffer.concat([first.subarray(0, firstLength), end]);

@@ -3,12 +3,40 @@ import { isAbsolute, join } from 'node:path';
 export const ID = 'workspace';
 const toggles = { read: 'allowRead', write: 'allowWrite', execute: 'allowExecute' };
 export const PERMS = Object.keys(toggles);
-export const DEFAULT_WAIT_LIMIT = 600000;
-export const validWaitLimit = ms => Number.isSafeInteger(ms) && ms >= 0 && ms <= 3600000;
-export const defaultWait = limit => Math.min(60000, limit);
 export const AGENTS = ['codex', 'claude', 'opencode', 'gemini', 'custom'];
-export const MAX_TIMEOUT_MS = 2 ** 31 - 1;
-export const validTimeout = ms => Number.isSafeInteger(ms) && ms >= 100 && ms <= MAX_TIMEOUT_MS;
+
+export const LIMITS = Object.freeze({
+  waitMs: Object.freeze({ min: 0, max: 3_600_000, defaultMax: 600_000, defaultSyncCap: 60_000 }),
+  timeoutMs: Object.freeze({ min: 100, max: 2 ** 31 - 1, defaultSubagent: 1_800_000 }),
+  subagentConcurrent: Object.freeze({ min: 1, max: 16, default: 3 }),
+  listPageSize: 48,
+  maxRetainedJobs: 48,
+  maxJobAgeMs: 7 * 86400_000,
+  outputHeadBytes: 4000,
+  outputTailBytes: 12000,
+  subagentTailBytes: 4000,
+  previewMaxChars: 120,
+  errorMaxChars: 1000,
+  probeTimeoutMs: 15_000,
+  readBytes: Object.freeze({ min: 4, max: 262_144, default: 65_536 }),
+  dirEntriesMax: 1000,
+  changedFilesMax: 100,
+});
+
+export const DEFAULT_WAIT_LIMIT = LIMITS.waitMs.defaultMax;
+export const MAX_TIMEOUT_MS = LIMITS.timeoutMs.max;
+
+export const inIntRange = (value, { min, max }) =>
+  Number.isSafeInteger(value) && value >= min && value <= max;
+
+export function assertIntRange(value, range, message, ErrorType = RangeError) {
+  if (!inIntRange(value, range)) throw new ErrorType(message);
+  return value;
+}
+
+export const validWaitLimit = ms => inIntRange(ms, LIMITS.waitMs);
+export const defaultWait = limit => Math.min(LIMITS.waitMs.defaultSyncCap, limit);
+export const validTimeout = ms => inIntRange(ms, LIMITS.timeoutMs);
 
 export function permits(cfg, permission) {
   const { permissions = PERMS } = cfg ?? {};
@@ -36,23 +64,39 @@ export function customCommandArgs(text) {
 }
 
 export function subagentSettings({
-  allowSubagent = false, subagentAllowedAgents = AGENTS, subagentMaxConcurrent = 3,
-  subagentDefaultTimeoutMs = 1800000, subagentCustomCommand = '',
+  allowSubagent = false,
+  subagentAllowedAgents = AGENTS,
+  subagentMaxConcurrent = LIMITS.subagentConcurrent.default,
+  subagentDefaultTimeoutMs = LIMITS.timeoutMs.defaultSubagent,
+  subagentCustomCommand = '',
 } = {}) {
   if (typeof allowSubagent !== 'boolean') throw new Error('allowSubagent must be a boolean');
   if (typeof subagentAllowedAgents === 'string') {
-    subagentAllowedAgents = subagentAllowedAgents.trim() ? subagentAllowedAgents.split(',').map(v => v.trim()) : [];
+    subagentAllowedAgents = subagentAllowedAgents.split(',').map(v => v.trim()).filter(Boolean);
   }
   if (!Array.isArray(subagentAllowedAgents) || subagentAllowedAgents.some(a => !AGENTS.includes(a))) {
     throw new Error('subagentAllowedAgents must be a list of known adapter names');
   }
-  if (!Number.isInteger(subagentMaxConcurrent) || subagentMaxConcurrent < 1 || subagentMaxConcurrent > 16) {
-    throw new Error('subagentMaxConcurrent must be an integer from 1 to 16');
-  }
-  if (!validTimeout(subagentDefaultTimeoutMs)) throw new Error(`subagentDefaultTimeoutMs must be 100..${MAX_TIMEOUT_MS}`);
+  assertIntRange(
+    subagentMaxConcurrent,
+    LIMITS.subagentConcurrent,
+    `subagentMaxConcurrent must be an integer from ${LIMITS.subagentConcurrent.min} to ${LIMITS.subagentConcurrent.max}`,
+    Error,
+  );
+  assertIntRange(
+    subagentDefaultTimeoutMs,
+    LIMITS.timeoutMs,
+    `subagentDefaultTimeoutMs must be ${LIMITS.timeoutMs.min}..${LIMITS.timeoutMs.max}`,
+    Error,
+  );
   customCommandArgs(subagentCustomCommand);
-  return { allowSubagent, subagentAllowedAgents: [...new Set(subagentAllowedAgents)], subagentMaxConcurrent,
-    subagentDefaultTimeoutMs, subagentCustomCommand };
+  return {
+    allowSubagent,
+    subagentAllowedAgents: [...new Set(subagentAllowedAgents)],
+    subagentMaxConcurrent,
+    subagentDefaultTimeoutMs,
+    subagentCustomCommand,
+  };
 }
 
 export function defaults() {
@@ -76,7 +120,7 @@ export function settings(ctx) {
   const cfg = { ...defaults(), ...ctx?.cfg };
   const { mode, maxWaitMs, protectedPaths, isolateScope, loginShell, envDenylist } = cfg;
   if (!['danger-full-access', 'workspace-write'].includes(mode)) throw new Error('Unsupported workspace mode');
-  if (!validWaitLimit(maxWaitMs)) throw new Error('maxWaitMs must be an integer from 0 to 3600000');
+  assertIntRange(maxWaitMs, LIMITS.waitMs, `maxWaitMs must be an integer from ${LIMITS.waitMs.min} to ${LIMITS.waitMs.max}`, Error);
   for (const key of [...Object.values(toggles), 'unconfinedExecute', 'loginShell']) {
     if (typeof cfg[key] !== 'boolean') throw new Error(`${key} must be a boolean`);
   }
