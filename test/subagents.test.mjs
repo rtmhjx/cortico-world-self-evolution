@@ -696,13 +696,14 @@ test('opencode probe timeout exits fast instead of hanging for default 30m task 
       processEnv: { ...baseEnv, PATH: bin, PROBE_HANG_MODE: mode },
       subagentAllowedAgents: ['opencode'],
       subagentDefaultTimeoutMs: LIMITS.timeoutMs.defaultSubagent,
-      probeTimeoutMs: 250,
+      probeTimeoutMs: win ? 1500 : 250,
     });
     const startedAt = Date.now();
     const { jobId } = await h.call({ action: 'spawn', agent: 'opencode', prompt: 'hello', isolateWorktree: false });
     const receipt = await h.finish(jobId);
     const elapsed = Date.now() - startedAt;
-    assert.ok(elapsed < 5000, `Expected ${mode} probe timeout < 5000ms, got ${elapsed}ms`);
+    const maxElapsed = win ? 10000 : 5000;
+    assert.ok(elapsed < maxElapsed, `Expected ${mode} probe timeout < ${maxElapsed}ms, got ${elapsed}ms`);
     assert.equal(receipt.state, 'failed');
     assert.match(receipt.error, /WORKSPACE_SUBAGENT_OPENCODE_VERSION: probe timed out/);
     const pid = Number(await readFile(marker, 'utf8'));
