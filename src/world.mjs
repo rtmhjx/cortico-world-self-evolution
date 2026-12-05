@@ -45,11 +45,11 @@ const TOOL_SUMMARIES = {
 };
 
 const ENV_TOOL_LINES = {
-  workspace_read: '- `workspace_read`：读取本机文件或目录；修改已有文件前必须先读以获取 `version`。',
-  workspace_write: '- `workspace_write`：新建本机文件，或持已读 `version` 整份原子替换（勿用 Shell 重定向写代码）。',
+  workspace_read: '- `workspace_read`：读本机文件或目录；改已有文件前先读以拿 `version`。',
+  workspace_write: '- `workspace_write`：新建文件，或持已读 `version` 整份原子替换（勿用 Shell 重定向写代码）。',
   workspace_edit: '- `workspace_edit`：持已读 `version` 做单处或多处原子精确替换（勿用 `sed`）。',
-  workspace_job: '- `workspace_job`：在收到 `workspace.job` 事件或需核查进度时查看、读取输出或取消后台作业。',
-  workspace_subagent: '- `workspace_subagent`：先 detect，再用 spawn 派发编码任务。拿到 ID 就结束本轮，等 `workspace.subagent` 唤醒后 read 验收，勿轮询。',
+  workspace_job: '- `workspace_job`：收到 `workspace.job` 或查进度时列出、读输出或取消后台作业。',
+  workspace_subagent: '- `workspace_subagent`：先 `detect`，再 `spawn` 派编码任务，拿到 ID 即结束本轮等 `workspace.subagent` 唤醒；醒后 `read` 验收，提交或迁出改动后 `cleanup`，勿轮询。',
 };
 
 function envToolLine(name, shellName) {
@@ -57,7 +57,7 @@ function envToolLine(name, shellName) {
   const scriptHint = /^pwsh(?:\.exe)?$|^powershell\.exe$/i.test(shellName)
     ? `\`script\` 直接运行 \`${shellName}\`（串联用 \`; if ($?) { ... }\`，PowerShell 5 不支持 \`&&\`）；`
     : `\`script\` 直接运行 \`${shellName}\`；`;
-  return `- \`workspace_run\`：以宿主账户权限运行本机命令或外部 CLI（${scriptHint}无管道或含引号中文参数优先用 \`command\` + \`args\`）；耗时任务传 \`waitMs: 0\` 后立即结束本轮等待 \`workspace.job\` 事件唤醒，严禁轮询。`;
+  return `- \`workspace_run\`：以宿主账户权限跑本机命令或外部 CLI（${scriptHint}无管道或含引号中文参数优先用 \`command\` + \`args\`）；耗时任务传 \`waitMs: 0\` 后结束本轮等 \`workspace.job\` 唤醒，勿轮询。`;
 }
 
 async function deliverCompletion(host, job, { retry = false } = {}, toolEnabled) {

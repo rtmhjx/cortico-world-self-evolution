@@ -2,7 +2,7 @@
   "tools": [
     {
       "name": "workspace_read",
-      "description": "Read a UTF-8 file in 64 KiB pages, or list a directory, anywhere the OS account can access. Relative paths start at the workspace root. For the next page pass offset=nextOffset.",
+      "description": "Read a UTF-8 file in 64 KiB pages, or list a directory, anywhere the OS account can access. Relative paths start at the workspace root. Pass offset=nextOffset while complete is false.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -33,7 +33,7 @@
     },
     {
       "name": "workspace_write",
-      "description": "Write a whole UTF-8 file anywhere the OS account can access. Without version: create it (fails if it exists; creates parent folders). With version from workspace_read: replace the file atomically.",
+      "description": "Create a UTF-8 file anywhere the OS account can access (creates parent folders; fails if it exists), or pass version from workspace_read to replace atomically.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -63,7 +63,7 @@
     },
     {
       "name": "workspace_edit",
-      "description": "Replace exact text in a file anywhere the OS account can access. Each oldString must occur exactly once in the version you read. All edits apply atomically or none do.",
+      "description": "Atomically replace exact text in a file anywhere the OS account can access. Each oldString must match once in the read version; all edits apply or none do.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -112,7 +112,7 @@
     },
     {
       "name": "workspace_run",
-      "description": "Run a command with the OS account's full rights (NOT sandboxed; default cwd is the workspace root). Use script (the host shell) for pipes, or command + args to avoid quoting. Waits up to waitMs (default 60000); if still running it returns a job id and wakes this session when done. End the turn instead of polling.",
+      "description": "Run a host command with full OS account rights (NOT sandboxed; default cwd is workspace root). Use script (the host shell) for pipes, or command + args to avoid quoting. Waits up to waitMs (default 60000); longer tasks return a job id and wake on workspace.job. End the turn instead of polling.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -154,7 +154,7 @@
     },
     {
       "name": "workspace_job",
-      "description": "List, read or cancel background jobs started by workspace_run. Reading a running job shows its latest output.",
+      "description": "List, read live or final output, or cancel background jobs started by workspace_run.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -185,7 +185,7 @@
     },
     {
       "name": "workspace_subagent",
-      "description": "Detect coding CLIs or spawn a background task (agent, prompt). End the turn and await workspace.subagent. Use id to read its handoff, cancel or clean up a finished worktree. Isolation defaults on in Git.",
+      "description": "Delegate coding tasks to local CLIs (detect, spawn, list, read, cancel, cleanup). Spawn takes agent + prompt (defaults to an isolated Git worktree from HEAD); end the turn and wait for workspace.subagent, then read handoff and cleanup after committing or moving changes.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -270,7 +270,7 @@
       "key": "worlds.workspace.envPrompt",
       "title": "自我进化 · 环境提示词",
       "role": "envPrompt",
-      "content": "你已挂载本机「自我进化」（Self Evolution，World ID：`workspace`）工作区底座（模式：`{{workspace.mode}}`，访问范围：{{workspace.scope}}，默认工作目录：`{{workspace.root}}`，宿主 Shell：`{{workspace.shell}}`，编码子代理：`{{workspace.subagent}}`）。\n当用户提及「自我进化」「Self Evolution」，或需要读写本机文件、运行终端命令与后台任务时，使用下列已启用的 `workspace_*` 工具（注意区分 Persona 记忆工具；JSON 中的 Windows 路径请使用 `\\\\` 或 `/`）。\n\n{{workspace.tools}}\n\n{{workspace.skillNote}}\n"
+      "content": "「自我进化」（Self Evolution，`workspace`）操作本机文件与命令（模式 `{{workspace.mode}}`，范围：{{workspace.scope}}，默认目录 `{{workspace.root}}`，Shell `{{workspace.shell}}`，编码子代理：{{workspace.subagent}}）。Persona 记忆走独立记忆工具；JSON 中的 Windows 路径用 `\\\\` 或 `/`。\n\n{{workspace.tools}}\n\n{{workspace.skillNote}}\n"
     }
   ]
 }
