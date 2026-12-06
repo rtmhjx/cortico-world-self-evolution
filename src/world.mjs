@@ -109,7 +109,7 @@ function create(ctx) {
       const cfg = settings(ctx);
       return { cfg, specs: getWorkspaceSpecs(cfg) };
     } catch (error) {
-      const unrestricted = ctx?.cfg?.mode !== 'workspace-write';
+      const unrestricted = ctx?.cfg?.mode === 'danger-full-access';
       return { cfg: { mode: unrestricted ? 'danger-full-access' : 'workspace-write', unrestricted }, specs: [], error };
     }
   }
@@ -210,7 +210,7 @@ export default {
   preflight(ctx) { settings(ctx); },
   describe: {
     // Cortico checks every reachable tool name against this static catalog.
-    tools: getWorkspaceSpecs({ allowSubagent: true }).map(({ name, description, parameters, tags }) => ({
+    tools: getWorkspaceSpecs({ unrestricted: false, allowSubagent: true }).map(({ name, description, parameters, tags }) => ({
       name,
       description,
       parameters,

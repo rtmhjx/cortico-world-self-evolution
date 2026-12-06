@@ -8,11 +8,12 @@
 
 ## 核心特性对比
 
-| 维度 | 常见轻量文件 / Shell 插件 | `cortico-world-self-evolution` v2.1.0 |
+| 维度 | 常见轻量文件 / Shell 插件 | `cortico-world-self-evolution` v2.2.0 |
 | --- | --- | --- |
 | **依赖体积** | 依赖大量打包器或原生插件，跨平台安装易卡在编译环节 | **零第三方 npm 依赖**，安装包直接加载 |
-| **工具面密度** | 工具繁多、含顶层 `oneOf` 等复杂组合 Schema，拒收率高 | 默认 5 个工具（`read / write / edit / run / job`），开启编码子代理后共 6 个 |
-| **任务模型** | 同步阻塞超时或靠模型死循环空轮询烧光上下文 | `workspace_run` 超时或 `waitMs: 0` 自动转持久化后台作业，完工由 `workspace.job` 唤醒原会话 |
+| **安全起步** | 默认直接放开宿主全局读写与命令执行，误操作风险高 | **默认 `workspace-write` 自身工作区受限**，且默认关闭命令与子代理；开箱即用，完整权限由用户按需手动开启 |
+| **工具面密度** | 工具繁多、含顶层 `oneOf` 等复杂组合 Schema，拒收率高 | 默认 3 个文件工具（`read / write / edit`）；按需开启执行解锁 `run / job`（5 个），再开启编码子代理共 6 个 |
+| **任务模型** | 同步阻塞超时或靠模型死循环空轮询烧光上下文 | 开启 `allowExecute` 后，`workspace_run` 超时或 `waitMs: 0` 自动转持久化后台作业，完工由 `workspace.job` 唤醒原会话 |
 | **外部 CLI 调度** | 主对话干重活时聊天卡死 | 可显式开启 `workspace_subagent` 调度编码 CLI，按任务隔离 Git worktree，完工后由 `workspace.subagent` 回读交接摘要 |
 | **编辑安全** | `sed` / 重定向易转义炸裂、丢失可执行权限或卡死 CRLF | `workspace_read` 返回 `version`；`workspace_write` / `workspace_edit` 原子替换保留权限并自动兼容 CRLF |
 | **中小模型适配** | 只丢工具定义，小模型高频踩引号、轮询、报错不知所措坑 | 内置含最小 JSON 示例与「报错 → 下一步」速查表的 [`skills/workspace/SKILL.md`](skills/workspace/SKILL.md) |
@@ -21,8 +22,8 @@
 
 ## 安全模型（请务必阅读）
 
-1. **`danger-full-access`（默认模式）**：等同于运行宿主的**操作系统账户全部权限**。文件工具可读写该账户有权访问的任意路径，`workspace_run` 以该账户完整权限执行任意本机进程与网络访问，无 World 层审批弹窗。`permissions` 数组在此模式下同样生效，可用于收敛暴露的工具子集（如仅 `["read"]` 只读）。
-2. **`workspace-write`（目录受限模式）**：**仅限制文件工具**（`workspace_read`、`workspace_write`、`workspace_edit` 及 `workspace_run` / `workspace_subagent` 的 `cwd` 参数）在解析软链接后的真实路径必须位于 `root` 内。**`workspace_run` 与编码子代理子进程没有 OS 沙箱隔离**，仍拥有宿主 OS 账户的完整权限；因此若在 `workspace-write` 模式下保留 `"execute"` 权限，必须显式配置 `"unconfinedExecute": true` 确认知晓该边界，否则 `preflight` 会直接拒绝启动（安全优先配置可从 `permissions` 中移除 `"execute"`）。该模式下由于 `SKILL.md` 位于 `root` 之外，`workspace_read` 描述不会附加外部 `SKILL.md` 路径提示。
+1. **`workspace-write`（默认安全起步模式）**：默认启用。将所有文件工具（`workspace_read`、`workspace_write`、`workspace_edit`）及 `workspace_run` / `workspace_subagent` 的 `cwd` 参数，在解析软链接后的真实路径严格限制在 `root`（默认即当前 bot 自身工作区根目录 `botDir`）内；**且默认关闭 `allowExecute` 与 `allowSubagent`**，开箱即可通过 `preflight()` 与 `start()`。注意：**`workspace_run` 与编码子代理子进程没有 OS 沙箱隔离**，仍拥有宿主 OS 账户的完整权限；因此若要在 `workspace-write` 模式下手动开启 `allowExecute: true`，必须同时显式配置 `"unconfinedExecute": true` 确认知晓该边界，否则 `preflight` 会直接拒绝启动。该模式下由于内置 `SKILL.md` 位于 `root` 之外，`workspace.skillNote` 默认为空。
+2. **`danger-full-access`（手动开启的完整工作区模式）**：需用户在 WebUI 或配置中**手动切换**。等同于运行宿主的**操作系统账户全部权限**，文件工具可读写该账户有权访问的任意路径；再按需开启 `allowExecute: true` 后，`workspace_run` 以该账户完整权限执行任意本机进程与网络访问，无 World 层审批弹窗。`permissions` 数组在此模式下同样生效，可用于收敛暴露的工具子集（如仅 `["read"]` 只读）。
 3. **`protectedPaths` 只是文件工具护栏**：`protectedPaths`（会在启动时 `realpath` 规范化，防止通过软链接绕过）仅拦截 `workspace_write` 与 `workspace_edit` 对受保护目录的写入；**通过 `workspace_run` 或子代理执行的子进程不受 `protectedPaths` 约束**。
 4. **子进程环境变量继承**：子进程默认继承宿主进程环境变量（可能包含各类 API Key / Token）。如需剥离敏感变量，请配置 `envDenylist`。
 5. **存储与文件系统注意事项**：
@@ -50,15 +51,27 @@ pnpm add cortico-world-self-evolution
 ### WebUI 可视化配置（免手改 JSON）
 
 安装并加载后，进入 WebUI 左侧 **World → 自我进化**：
-- **状态灯与徽标**显示工作区状态、当前模式、已启用工具数（`N/6`）、子代理开关与宿主 Shell。
-- **模式与工具权限**：直接下拉切换 `danger-full-access` / `workspace-write`，用开关单独启停读取（`allowRead`）、写改（`allowWrite`）、命令执行（`allowExecute`）与受限目录命令确认（`unconfinedExecute`）。修改后点击「重启」按钮即可生效并同步刷新系统前缀。
-- **异步编码子代理**：按需开启 `allowSubagent`（需同时保留 `execute` 权限），配置白名单适配器、并发上限、默认超时与 `custom` 命令 JSON 数组，保存后重启生效。
+- **状态灯与徽标**显示工作区状态、当前模式（默认 `workspace-write`）、已启用工具数（默认 `3/6`，按需开启执行/子代理后变为 `5/6` 或 `6/6`）、子代理开关（默认关闭）与宿主 Shell。
+- **模式与工具权限**：默认以 `workspace-write`（仅限自身工作区 `botDir`）安全起步，且默认关闭 `allowExecute`。需要完整宿主路径与命令执行时，在下拉框手动切换为 `danger-full-access` 并打开 `allowExecute`（或在 `workspace-write` 下同时勾选 `allowExecute` 与 `unconfinedExecute`）；也可用开关单独启停读取（`allowRead`）与写改（`allowWrite`）。修改后点击「重启」按钮即可生效并同步刷新系统前缀。
+- **异步编码子代理**：默认关闭；需先手动启用 `allowExecute`（搭配 `danger-full-access` 或 `unconfinedExecute: true`），再开启 `allowSubagent` 并配置白名单适配器、并发上限、默认超时与 `custom` 命令 JSON 数组，保存后重启生效。
 - **目录与执行参数**：使用原生目录选择器（`x-path`）挑选 `root` 与 `jobsDir`，以秒为单位调整同步等待上限（`maxWaitMs`），或切换 `loginShell`。
-- **环境提示词（`ENV_PROMPT.md`）**：激活后自动向模型 `ENVIRONMENT` 系统前缀注入「自我进化」工具清单、协作纪律与内置 `SKILL.md` 路径，支持在 WebUI 提示词页签预览与按部署覆盖编辑。
+- **环境提示词（`ENV_PROMPT.md`）**：激活后自动向模型 `ENVIRONMENT` 系统前缀注入「自我进化」工具清单、协作纪律与（完整模式下可见的）内置 `SKILL.md` 路径，支持在 WebUI 提示词页签预览与按部署覆盖编辑。
 
 ### `config.json` 配置示例
 
-本 World 导出 ID 为 `workspace`：
+本 World 导出 ID 为 `workspace`。**最小安全起步配置**（默认 `workspace-write`，仅限自身工作区 `botDir` 读写，关闭命令与子代理）：
+
+```json
+{
+  "worlds": {
+    "workspace": {
+      "enabled": true
+    }
+  }
+}
+```
+
+如需**手动开启完整工作区、本机命令执行与异步编码子代理**：
 
 ```json
 {
@@ -69,6 +82,7 @@ pnpm add cortico-world-self-evolution
       "allowRead": true,
       "allowWrite": true,
       "allowExecute": true,
+      "allowSubagent": true,
       "permissions": ["read", "write", "execute"]
     }
   }
@@ -80,11 +94,11 @@ pnpm add cortico-world-self-evolution
 | 配置项 | 类型与默认值 | 说明 |
 | --- | --- | --- |
 | `enabled` | `boolean`（默认 `false`） | 是否启用本 World |
-| `mode` | `"danger-full-access"`（默认）\| `"workspace-write"` | 文件工具路径范围策略 |
+| `mode` | `"workspace-write"`（默认）\| `"danger-full-access"` | 文件工具路径范围策略；默认仅限自身工作区 `root` 内，手动切换 `danger-full-access` 解锁完整宿主工作区 |
 | `allowRead` | `boolean`（默认 `true`） | WebUI 开关：是否启用 `workspace_read`（与 `permissions` 取交集） |
 | `allowWrite` | `boolean`（默认 `true`） | WebUI 开关：是否启用 `workspace_write` / `workspace_edit`（与 `permissions` 取交集） |
-| `allowExecute` | `boolean`（默认 `true`） | WebUI 开关：是否启用 `workspace_run` / `workspace_job`（与 `permissions` 取交集） |
-| `allowSubagent` | `boolean`（默认 `false`） | 位于 WebUI「异步编码子代理」组；还需有效的 `execute` 权限，保存后重启 World 生效 |
+| `allowExecute` | `boolean`（默认 `false`） | WebUI 开关：默认关闭；手动开启后启用 `workspace_run` / `workspace_job`（与 `permissions` 取交集；`workspace-write` 下需同时勾选 `unconfinedExecute`） |
+| `allowSubagent` | `boolean`（默认 `false`） | 位于 WebUI「异步编码子代理」组；默认关闭，手动开启且需同时启用 `allowExecute`（及 `danger-full-access` 或 `unconfinedExecute: true`），保存后重启 World 生效 |
 | `subagentAllowedAgents` | `string \| string[]`（默认包含全部 5 个适配器） | WebUI 填逗号分隔的名称，配置文件也接受字符串数组；`detect` 与 `spawn` 仅使用名单中的适配器，留空禁止全部 |
 | `subagentMaxConcurrent` | `integer`（默认 `3`） | 每个作业目录可同时运行 1–16 个子代理，满额时拒绝新任务 |
 | `subagentDefaultTimeoutMs` | `integer`（默认 `1800000`） | 从后台准备到 CLI 退出的超时，单次可传 `timeoutMs`，范围 100–2147483647 毫秒 |
@@ -92,8 +106,8 @@ pnpm add cortico-world-self-evolution
 | `root` | `string`（默认 `""`） | 工作区根目录绝对路径；留空默认取宿主 `botDir` |
 | `jobsDir` | `string`（默认 `""`） | 后台作业持久化目录绝对路径；留空默认取 `<dataDir>/workspace-jobs` |
 | `maxWaitMs` | `integer`（默认 `600000`） | `workspace_run` 单次同步等待上限（`0` ~ `3600000` 毫秒，WebUI 按秒显示） |
-| `permissions` | `string[]`（默认 `["read", "write", "execute"]`） | 在两种 `mode` 下均生效，与 `allowRead` / `allowWrite` / `allowExecute` 共同决定暴露的工具子集（旧版 `"network"` 已废弃，保留兼容忽略并告警） |
-| `unconfinedExecute` | `boolean`（默认 `false`） | 当 `mode: "workspace-write"` 且最终启用了 `"execute"` 权限时，必须显式设为 `true` |
+| `permissions` | `string[]`（默认 `["read", "write", "execute"]`） | 在两种 `mode` 下均生效，作为权限上限与 `allowRead` / `allowWrite` / `allowExecute` 取交集决定暴露的工具子集，用户仅凭 WebUI 开关即可按需解锁（旧版 `"network"` 已废弃，保留兼容忽略并告警） |
+| `unconfinedExecute` | `boolean`（默认 `false`） | 当处于 `workspace-write` 模式且手动开启了 `allowExecute` 时，必须显式设为 `true` |
 | `protectedPaths` | `string[]`（默认 `[]`） | 禁止文件工具写入/编辑的宿主机绝对路径列表（兼容旧环境变量 `TINA_PROTECTED_WRITE_PATHS` / `TINA_ALLOW_PROTECTED_WRITES`，环境变量已标记 deprecated） |
 | `loginShell` | `boolean`（默认 `true`） | POSIX 下 `script` 模式是否使用 `-lc` 登录 Shell（设为 `false` 改用 `-c`） |
 | `isolateScope` | `boolean`（可选，不在 `defaults()` 中） | Linux 下启用 `systemd-run --user --scope` 内存隔离（兼容 `TINA_WORKSPACE_ISOLATE_SCOPE=1`） |
@@ -119,16 +133,16 @@ pnpm add cortico-world-self-evolution
 | `workspace_read` | 按 64 KiB 分页读取 UTF-8 文件（返回 `text / version / nextOffset / complete`，`offset` 是字节位置，续页使用返回的 `nextOffset`；也可从任一完整字符的起始字节直接读，`version` 可选），或列出目录内容（子目录以 `/` 结尾） |
 | `workspace_write` | 写入完整 UTF-8 文件：不传 `version` 时独占新建并自动创建父目录（已存在则报 `WORKSPACE_EXISTS`）；传 `version` 时校验版本并原子覆盖 |
 | `workspace_edit` | 按 `version` 执行 `edits[]` 单处或多处精确替换（支持 CRLF 自动回退匹配，原子生效并保留原文件权限位） |
-| `workspace_run` | 以宿主 OS 账户权限执行 `script`（Linux Bash / Windows PowerShell）或 `command` + `args`；采集保留头 4 KB + 尾 12 KB，超时或 `waitMs: 0` 转后台作业 |
-| `workspace_job` | 对后台作业执行 `list`（含命令 `preview`）/ `read`（运行中可实时查看 `outputTail` 与 `outputBytes`）/ `cancel` |
+| `workspace_run` | 手动开启 `allowExecute` 后可用：以宿主 OS 账户权限执行 `script`（Linux Bash / Windows PowerShell）或 `command` + `args`；采集保留头 4 KB + 尾 12 KB，超时或 `waitMs: 0` 转后台作业 |
+| `workspace_job` | 手动开启 `allowExecute` 后可用：对后台作业执行 `list`（含命令 `preview`）/ `read`（运行中可实时查看 `outputTail` 与 `outputBytes`）/ `cancel` |
 | `workspace.job` 事件 | 后台作业结束后以 `flush` 触发唤醒原会话（事件摘要携带退出码与命令预览），持久异常积压带保留数量与保留天数硬兜底清理 |
-| `workspace_subagent` | 开启时提供 `detect / spawn / list / read / cancel / cleanup`；普通 `workspace_job` 只管理命令作业 |
+| `workspace_subagent` | 手动开启 `allowExecute` 与 `allowSubagent` 后可用：提供 `detect / spawn / list / read / cancel / cleanup`；普通 `workspace_job` 只管理命令作业 |
 | `workspace.subagent` 事件 | 每个编码任务结束后通过持久化作业的 `flush` 通知唤醒主路，附任务 ID、适配器、状态和可用的退出码 |
 
 ### 派发和验收编码任务
 
 #### 最小 4 步流程
-1. **探测适配器（`detect`）**：在 WebUI 开启 `allowSubagent` 并配置白名单后重启 World，调用 `{"action":"detect"}` 查看实际可用的适配器名称与本机路径。探测不启动 CLI，也不检查登录态；Codex、Claude Code、OpenCode、Gemini CLI 均走各自无头入口，认证与计费由本机 CLI 配置决定。
+1. **探测适配器（`detect`）**：在 WebUI 开启 `allowExecute`（搭配 `danger-full-access` 或 `unconfinedExecute: true`）与 `allowSubagent` 并配置白名单后重启 World，调用 `{"action":"detect"}` 查看实际可用的适配器名称与本机路径。探测不启动 CLI，也不检查登录态；Codex、Claude Code、OpenCode、Gemini CLI 均走各自无头入口，认证与计费由本机 CLI 配置决定。
 2. **派发任务（`spawn`）**：调用 `{"action":"spawn","agent":"codex","cwd":"my-repo","prompt":"修复日期解析并补回归测试","isolateWorktree":true}`。收到 `subagentId` / `jobId`（同一 UUID）即结束本轮，Git 检出与 CLI 执行均在后台完成。
 3. **回读验收（`read`）**：收到 `workspace.subagent` 唤醒后调用 `{"action":"read","id":"<subagentId>"}`，检查 `state`、`code`、`elapsedMs`、实际 `cwd`、`worktree`、`outputTail`（尾部 4000 字节）与 `outputBytes`。有 Git 基线时，交接还保存 `branch / base`、`headBranch / head`、相对启动提交的变更文件列表（含未跟踪文件，最多 100 项并附总计数 `changedFileCount`）与 `diffShortstat`；无基线或采集失败时相应字段为 `null`。共享目录模式下，摘要也会包含该目录中他人的改动。
 4. **中止与清理（`cancel` / `cleanup`）**：需要中止时调用 `cancel` 并等待终态通知；验收并保存修改后调用 `{"action":"cleanup","id":"<subagentId>"}`。运行中、重启后进程状态未知、worktree 含未提交/未跟踪/忽略文件或目录属主校验不符时均拒绝删除。干净的临时 worktree 会被移除，有新提交的分支保留；worktree 清理后，任务交接摘要仍可在作业保留期内回读。

@@ -2,6 +2,16 @@
 
 All notable changes to `cortico-world-self-evolution` are documented in this file.
 
+## [2.2.0] - 2026-12-06
+
+### Breaking
+- **Safe-by-default workspace startup (`workspace-write`, execute/subagent off)**: `defaults()` now starts with `mode: 'workspace-write'`, `allowRead: true`, `allowWrite: true`, `allowExecute: false`, `unconfinedExecute: false`, and `allowSubagent: false` while retaining `permissions: ['read', 'write', 'execute']` as the capability ceiling. Out-of-the-box deployments pass `preflight()` and `start()` immediately with file tools (`workspace_read`, `workspace_write`, `workspace_edit`) strictly confined inside `root` (`botDir`).
+- **Manual opt-in for full host workspace, shell execution, and coding agents**: To unlock host-wide paths and shell commands, operators manually switch `mode` to `danger-full-access` and enable `allowExecute: true` in the WebUI/config (or enable `allowExecute: true` alongside explicit `unconfinedExecute: true` in `workspace-write`), and optionally enable `allowSubagent: true` to expose `workspace_subagent` with Git worktree isolation and completion handoffs.
+
+### Changed
+- **Default tool catalog & fallback parity**: Updated `getWorkspaceSpecs()` default `unrestricted` to `false` (and `describe.tools` explicitly) so `describe.json` matches default `workspace-write` descriptions for file tools while still declaring all 6 reachable tools; updated `currentState()` error fallback to default to `workspace-write` unless `ctx.cfg.mode === 'danger-full-access'`.
+- **WebUI guidance, docs, and manifest**: Updated bilingual WebUI descriptions (`mode`, `allowExecute`, `allowSubagent`), `README.md`, `ENV_PROMPT.md`, and `package.json` metadata to reflect safe self-workspace startup and manual opt-in controls. Pure local zero-dependency World extension with zero external authentication dependencies.
+
 ## [2.1.0] - 2026-12-05
 
 ### Added

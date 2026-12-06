@@ -75,7 +75,7 @@ test('the two switches gate discovery, cached handlers, low-level dispatch, prom
       }
     } finally { await ws.dispose(); }
   }
-  ctx.cfg.allowSubagent = true;
+  Object.assign(ctx.cfg, { mode: 'danger-full-access', allowExecute: true, allowSubagent: true });
   assert.equal(instance.tools().length, 6);
   await instance.start(host);
   area.after(() => instance.stop());
@@ -85,7 +85,7 @@ test('the two switches gate discovery, cached handlers, low-level dispatch, prom
   assert.equal(instance.envPromptVars()['workspace.subagent'], '已开启');
   assert.match(instance.envPromptVars()['workspace.tools'], /workspace_subagent/);
   for (const patch of [{ allowSubagent: false }, { allowExecute: false }, { permissions: ['write'] }]) {
-    Object.assign(ctx.cfg, world.defaults(), { allowSubagent: true }, patch);
+    Object.assign(ctx.cfg, world.defaults(), { mode: 'danger-full-access', allowExecute: true, allowSubagent: true }, patch);
     off();
     for (const action of ['detect', 'spawn', 'list', 'read', 'cancel', 'cleanup']) {
       await assert.rejects(cached({ action }), /WORKSPACE_SUBAGENT_DISABLED/);
@@ -95,12 +95,12 @@ test('the two switches gate discovery, cached handlers, low-level dispatch, prom
     await assert.rejects(cachedRun({ command: process.execPath, args: ['--version'] }), /PERMISSION_DENIED/);
     await assert.rejects(cachedJobs({ action: 'list' }), /PERMISSION_DENIED/);
   }
-  Object.assign(ctx.cfg, world.defaults(), { allowSubagent: true });
+  Object.assign(ctx.cfg, world.defaults(), { mode: 'danger-full-access', allowExecute: true, allowSubagent: true });
   const detecting = cached({ action: 'detect' });
   ctx.cfg.allowSubagent = false;
   await assert.rejects(detecting, /WORKSPACE_SUBAGENT_DISABLED/);
   await instance.stop();
-  Object.assign(ctx.cfg, world.defaults(), { allowSubagent: true });
+  Object.assign(ctx.cfg, world.defaults(), { mode: 'danger-full-access', allowExecute: true, allowSubagent: true });
   await instance.start(host);
   assert.deepEqual(JSON.parse(await find().handler({ action: 'list' })), { subagents: [] });
   await assert.rejects(cached({ action: 'list' }), /WORKSPACE_UNAVAILABLE/);
@@ -196,7 +196,7 @@ test('completion retries render the tool hint after the host history lookup', as
   const jobsDir = join(root, 'jobs');
   await mkdir(jobsDir);
   const id = 'aa130157-bbf4-4bc7-a484-e1b668aec173';
-  const ctx = { botDir: root, cfg: { jobsDir, allowSubagent: true } };
+  const ctx = { botDir: root, cfg: { jobsDir, mode: 'danger-full-access', allowExecute: true, allowSubagent: true } };
   await writeFile(join(jobsDir, id + '.json'), JSON.stringify({ id, state: 'completed', startedAt: Date.now(),
     endedAt: Date.now(), noticeAttempts: 1, subagent: { agent: 'custom' } }));
   const instance = world.create(ctx);
@@ -254,7 +254,7 @@ test('atomic admission, cancellation, timeout, explicit empty whitelist and sepa
 
 test('completion wakes via flush with a durable ID, deduplicates after restart, and keeps prompts out of notices', async t => {
   const area = tempArea(t);
-  const ctx = { botDir: area.root, dataDir: area.root, cfg: { allowSubagent: true, subagentCustomCommand: JSON.stringify(custom) } };
+  const ctx = { botDir: area.root, dataDir: area.root, cfg: { mode: 'danger-full-access', allowExecute: true, allowSubagent: true, subagentCustomCommand: JSON.stringify(custom) } };
   const events = notices();
   const rejected = notices();
   const instance = world.create(ctx);
@@ -287,7 +287,7 @@ test('completion wakes via flush with a durable ID, deduplicates after restart, 
 
 test('turning off after shutdown reports interruption without advertising the disabled tool or re-running the task', async t => {
   const { root, after } = tempArea(t);
-  const ctx = { botDir: root, dataDir: root, cfg: { allowSubagent: true, subagentCustomCommand: JSON.stringify(custom) } };
+  const ctx = { botDir: root, dataDir: root, cfg: { mode: 'danger-full-access', allowExecute: true, allowSubagent: true, subagentCustomCommand: JSON.stringify(custom) } };
   const events = notices();
   const host = { async pushEvent(e) { events.send(e.meta.jobId, e); return { cursor: 1 }; } };
   const instance = world.create(ctx);

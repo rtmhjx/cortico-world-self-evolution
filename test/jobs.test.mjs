@@ -481,7 +481,11 @@ test('v2.0.2 jobsDir records load cleanly into v2.1.0, stay isolated from subage
 
   const events = [];
   const queries = [];
-  const instance = world.create({ botDir, dataDir, cfg: { allowSubagent: true } });
+  const instance = world.create({
+    botDir,
+    dataDir,
+    cfg: { mode: 'danger-full-access', allowExecute: true, allowSubagent: true },
+  });
   const host = {
     store: {
       async range(q) { queries.push(q); return []; },

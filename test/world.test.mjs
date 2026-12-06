@@ -39,13 +39,17 @@ function makeHost() {
 }
 
 test('T-world-1: danger-full-access respects permissions subset (e.g. read-only or write-only)', async t => {
-  const ctxRead = await makeCtx(t, { permissions: ['read'] });
+  const ctxRead = await makeCtx(t, { mode: 'danger-full-access', permissions: ['read'] });
   const instanceRead = world.create(ctxRead);
   assert.deepEqual(instanceRead.tools().map(tool => tool.name), ['workspace_read']);
 
-  const ctxWrite = await makeCtx(t, { permissions: ['write'] });
+  const ctxWrite = await makeCtx(t, { mode: 'danger-full-access', permissions: ['write'] });
   const instanceWrite = world.create(ctxWrite);
   assert.deepEqual(instanceWrite.tools().map(tool => tool.name), ['workspace_write', 'workspace_edit']);
+
+  const ctxAll = await makeCtx(t, { mode: 'danger-full-access', allowExecute: true, permissions: ['read', 'execute'] });
+  const instanceAll = world.create(ctxAll);
+  assert.deepEqual(instanceAll.tools().map(tool => tool.name), ['workspace_read', 'workspace_run', 'workspace_job']);
 });
 
 test('T-world-2: legacy network permission, search:true, and download:{enabled:true} pass preflight and warn on start', async t => {
@@ -68,10 +72,10 @@ test('T-world-2: legacy network permission, search:true, and download:{enabled:t
 });
 
 test('T-world-3: workspace-write with execute requires explicit unconfinedExecute:true and delivers job events with code & preview', async t => {
-  const ctxBlocked = await makeCtx(t, { mode: 'workspace-write' });
+  const ctxBlocked = await makeCtx(t, { mode: 'workspace-write', allowExecute: true });
   assert.throws(() => world.preflight(ctxBlocked), /unconfinedExecute/);
 
-  const ctxAllowed = await makeCtx(t, { mode: 'workspace-write', unconfinedExecute: true });
+  const ctxAllowed = await makeCtx(t, { mode: 'workspace-write', allowExecute: true, unconfinedExecute: true });
   assert.doesNotThrow(() => world.preflight(ctxAllowed));
 
   const instance = world.create(ctxAllowed);
@@ -146,24 +150,29 @@ test('T-world-5: start -> stop -> start works repeatedly and stale handlers thro
 test('T-world-6: world.describe and describe.json match default tools() and ENV_PROMPT.md without drift', async t => {
   const ctx = await makeCtx(t, world.defaults());
   const instance = world.create(ctx);
-  const liveTools = instance.tools().map(({ name, description, parameters, tags }) => ({
+  const extract = list => list.map(({ name, description, parameters, tags }) => ({
     name,
     description,
     parameters,
     tags,
   }));
+  const liveTools = extract(instance.tools());
   const declaredTools = world.describe.tools.map(({ name, description, parameters, tags, summary }) => {
     assert.equal(typeof summary?.zh, 'string');
     assert.equal(typeof summary?.en, 'string');
     assert.ok(summary.zh.length > 0 && summary.en.length > 0);
     return { name, description, parameters, tags };
   });
-  assert.deepEqual(liveTools, declaredTools.filter(tool => tool.name !== 'workspace_subagent'));
-  assert.deepEqual(liveTools.map(tool => tool.name), getWorkspaceSpecs().map(spec => spec.name));
+  assert.deepEqual(liveTools, declaredTools.filter(tool => ['workspace_read', 'workspace_write', 'workspace_edit'].includes(tool.name)));
+  assert.deepEqual(declaredTools.map(tool => tool.name), getWorkspaceSpecs({ allowSubagent: true }).map(spec => spec.name));
+
+  ctx.cfg.allowExecute = true;
+  ctx.cfg.unconfinedExecute = true;
+  assert.deepEqual(extract(instance.tools()), declaredTools.filter(tool => tool.name !== 'workspace_subagent'));
+  assert.deepEqual(instance.tools().map(tool => tool.name), getWorkspaceSpecs().map(spec => spec.name));
+
   ctx.cfg.allowSubagent = true;
-  assert.deepEqual(instance.tools().map(({ name, description, parameters, tags }) => ({
-    name, description, parameters, tags,
-  })), declaredTools);
+  assert.deepEqual(extract(instance.tools()), declaredTools);
 
   const describeFile = JSON.parse(await readFile(join(repoRoot, 'describe.json'), 'utf8'));
   assert.deepEqual(describeFile.tools, JSON.parse(JSON.stringify(world.describe.tools)));
@@ -225,32 +234,126 @@ test('T-world-7: declarative webUi() exposes lamps, badges, config groups matchi
 test('T-world-8: live pre-activation ctx.cfg toggles update tools() and envPromptVars() accurately', async t => {
   const ctx = await makeCtx(t, world.defaults());
   const instance = world.create(ctx);
-  assert.equal(instance.tools().length, 5);
-  const fullVars = instance.envPromptVars();
-  assert.match(fullVars['workspace.skillNote'], /SKILL\.md/);
-  assert.match(fullVars['workspace.tools'], /`script` 直接运行/);
-  assert.match(fullVars['workspace.tools'], /`command` \+ `args`/);
-
-  // Mutate shared ctx.cfg in-place (simulating WebUI config save before activation)
-  ctx.cfg.mode = 'workspace-write';
-  ctx.cfg.allowExecute = false;
   assert.deepEqual(
     instance.tools().map(tool => tool.name),
     ['workspace_read', 'workspace_write', 'workspace_edit'],
   );
-  const restrictedVars = instance.envPromptVars();
-  assert.equal(restrictedVars['workspace.mode'], 'workspace-write');
-  assert.equal(restrictedVars['workspace.skillNote'], '');
-  assert.doesNotMatch(restrictedVars['workspace.tools'], /workspace_run/);
+  const defaultVars = instance.envPromptVars();
+  assert.equal(defaultVars['workspace.mode'], 'workspace-write');
+  assert.equal(defaultVars['workspace.skillNote'], '');
+  assert.equal(defaultVars['workspace.subagent'], '已关闭');
+  assert.doesNotMatch(defaultVars['workspace.tools'], /workspace_run/);
+
+  // Mutate shared ctx.cfg in-place (simulating WebUI opt-in before activation)
+  ctx.cfg.mode = 'danger-full-access';
+  ctx.cfg.allowExecute = true;
+  assert.equal(instance.tools().length, 5);
+  const fullVars = instance.envPromptVars();
+  assert.equal(fullVars['workspace.mode'], 'danger-full-access');
+  assert.match(fullVars['workspace.skillNote'], /SKILL\.md/);
+  assert.match(fullVars['workspace.tools'], /`script` 直接运行/);
+  assert.match(fullVars['workspace.tools'], /`command` \+ `args`/);
+
+  ctx.cfg.allowSubagent = true;
+  assert.equal(instance.tools().length, 6);
+  assert.equal(instance.envPromptVars()['workspace.subagent'], '已开启');
 
   ctx.cfg.allowRead = false;
   ctx.cfg.allowWrite = false;
+  ctx.cfg.allowExecute = false;
   assert.deepEqual(instance.tools(), []);
   assert.equal(instance.envPromptVars(), null);
 });
 
+test('T-world-9: defaults() starts safely in workspace-write without execute or subagent, and unlocks full workspace + subagent on opt-in', async t => {
+  const d = world.defaults();
+  assert.equal(d.mode, 'workspace-write');
+  assert.equal(d.allowRead, true);
+  assert.equal(d.allowWrite, true);
+  assert.equal(d.allowExecute, false);
+  assert.equal(d.unconfinedExecute, false);
+  assert.equal(d.allowSubagent, false);
+  assert.deepEqual(d.permissions, ['read', 'write', 'execute']);
+
+  for (const cfg of [{}, world.defaults()]) {
+    const ctx = await makeCtx(t, cfg);
+    assert.doesNotThrow(() => world.preflight(ctx));
+    const instance = world.create(ctx);
+    const host = makeHost();
+    await instance.start(host);
+    ctx.after(() => instance.stop());
+
+    const tools = instance.tools();
+    assert.deepEqual(tools.map(tool => tool.name), ['workspace_read', 'workspace_write', 'workspace_edit']);
+    const ui = instance.webUi('en');
+    assert.equal(ui.badges.find(b => b.label === 'Mode').value, 'workspace-write');
+    assert.equal(ui.badges.find(b => b.label === 'Tools').value, '3/6');
+    assert.equal(ui.badges.find(b => b.label === 'Coding agents').value, 'Off');
+
+    const writeTool = tools.find(tool => tool.name === 'workspace_write');
+    const readTool = tools.find(tool => tool.name === 'workspace_read');
+    const editTool = tools.find(tool => tool.name === 'workspace_edit');
+    await assert.rejects(
+      writeTool.handler({ path: join(ctx.dir, 'outside.txt'), text: 'blocked' }),
+      /WORKSPACE_PATH_OUTSIDE/,
+    );
+    await assert.rejects(
+      readTool.handler({ path: join(ctx.dir, 'outside.txt') }),
+      /WORKSPACE_PATH_OUTSIDE/,
+    );
+    const created = JSON.parse(await writeTool.handler({ path: 'safe.txt', text: 'hello' }));
+    assert.equal(created.created, true);
+    const edited = JSON.parse(await editTool.handler({
+      path: 'safe.txt',
+      version: created.version,
+      edits: [{ oldString: 'hello', newString: 'safe-v220' }],
+    }));
+    assert.equal(edited.replacements, 1);
+    const readBack = JSON.parse(await readTool.handler({ path: 'safe.txt' }));
+    assert.equal(readBack.text, 'safe-v220');
+  }
+
+  // Error fallback in currentState() also defaults to workspace-write unless mode === 'danger-full-access'
+  const invalidCtx = await makeCtx(t, { maxWaitMs: -1 });
+  const invalidUi = world.create(invalidCtx).webUi('zh');
+  assert.equal(invalidUi.lamps[0].state, 'error');
+  assert.equal(invalidUi.badges.find(b => b.label === '模式').value, 'workspace-write');
+
+  // Manual opt-in to full workspace + execute unlocks 5 tools; adding allowSubagent unlocks all 6 tools
+  const fullCtx = await makeCtx(t, { mode: 'danger-full-access', allowExecute: true });
+  assert.doesNotThrow(() => world.preflight(fullCtx));
+  const fullInstance = world.create(fullCtx);
+  await fullInstance.start(makeHost());
+  fullCtx.after(() => fullInstance.stop());
+  assert.deepEqual(
+    fullInstance.tools().map(tool => tool.name),
+    ['workspace_read', 'workspace_write', 'workspace_edit', 'workspace_run', 'workspace_job'],
+  );
+  const outsidePath = join(fullCtx.dir, 'outside-allowed.txt');
+  const writeOutside = JSON.parse(await fullInstance.tools().find(tool => tool.name === 'workspace_write')
+    .handler({ path: outsidePath, text: 'full-access-ok' }));
+  assert.equal(writeOutside.created, true);
+  const runResult = JSON.parse(await fullInstance.tools().find(tool => tool.name === 'workspace_run')
+    .handler({ command: process.execPath, args: ['-e', 'process.stdout.write("run-ok")'] }));
+  assert.equal(runResult.code, 0);
+  assert.equal(runResult.output, 'run-ok');
+
+  const agentCtx = await makeCtx(t, { mode: 'danger-full-access', allowExecute: true, allowSubagent: true });
+  assert.doesNotThrow(() => world.preflight(agentCtx));
+  const agentInstance = world.create(agentCtx);
+  await agentInstance.start(makeHost());
+  agentCtx.after(() => agentInstance.stop());
+  assert.deepEqual(
+    agentInstance.tools().map(tool => tool.name),
+    ['workspace_read', 'workspace_write', 'workspace_edit', 'workspace_run', 'workspace_job', 'workspace_subagent'],
+  );
+  const detected = JSON.parse(await agentInstance.tools().find(tool => tool.name === 'workspace_subagent')
+    .handler({ action: 'detect' }));
+  assert.ok(Array.isArray(detected.agents));
+});
+
 test('a restarted World uses the host receipt to deduplicate an already delivered event', async t => {
-  const ctx = await makeCtx(t);
+  const ctx = await makeCtx(t, { mode: 'danger-full-access', allowExecute: true });
   const dir = join(ctx.dataDir, 'workspace-jobs');
   await mkdir(dir);
   const id = randomUUID();

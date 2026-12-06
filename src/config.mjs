@@ -101,8 +101,8 @@ export function subagentSettings({
 
 export function defaults() {
   return {
-    enabled: false, mode: 'danger-full-access', root: '', jobsDir: '', maxWaitMs: DEFAULT_WAIT_LIMIT,
-    allowRead: true, allowWrite: true, allowExecute: true, permissions: [...PERMS],
+    enabled: false, mode: 'workspace-write', root: '', jobsDir: '', maxWaitMs: DEFAULT_WAIT_LIMIT,
+    allowRead: true, allowWrite: true, allowExecute: false, permissions: [...PERMS],
     protectedPaths: [], unconfinedExecute: false, loginShell: true, envDenylist: [],
     ...subagentSettings(),
   };

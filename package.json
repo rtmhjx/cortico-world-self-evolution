@@ -1,8 +1,8 @@
 {
   "name": "cortico-world-self-evolution",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "type": "module",
-  "description": "Cortico / Coopanion World for Linux and Windows with atomic file edits, shell commands, durable background jobs and opt-in coding agents with Git worktree isolation and completion handoffs.",
+  "description": "Cortico / Coopanion World for Linux and Windows starting safely in workspace-write mode with atomic file edits, plus opt-in full-host access, shell commands, durable background jobs and coding agents with Git worktree isolation and completion handoffs.",
   "author": "rtmhjx (https://github.com/rtmhjx)",
   "main": "./src/world.mjs",
   "exports": "./src/world.mjs",
@@ -49,11 +49,11 @@
     "locales": {
       "zh": {
         "displayName": "自我进化",
-        "description": "为 Cortico / Coopanion 提供宿主文件读写、版本校验原子批改、命令执行和后台作业完工唤醒。编码子代理默认关闭，开启后可在独立 Git worktree 中运行本机 CLI 并交接成果。"
+        "description": "为 Cortico / Coopanion 提供默认仅限自身工作区（workspace-write）安全起步的宿主文件读写与版本校验原子批改；支持在 WebUI 手动开启完整工作区（danger-full-access）、命令执行、后台作业完工唤醒，以及在独立 Git worktree 中运行本机 CLI 并交接成果的异步编码子代理。"
       },
       "en": {
         "displayName": "Self Evolution",
-        "description": "Host file editing, shell execution and durable background jobs for Cortico / Coopanion. Opt-in coding agents can run installed CLIs in separate Git worktrees and wake the main session for review."
+        "description": "Starts safely in workspace-write mode with atomic file edits for Cortico / Coopanion. Manually opt into full-host workspace access, shell execution with durable background jobs, and coding agents in separate Git worktrees with completion handoffs."
       }
     }
   },

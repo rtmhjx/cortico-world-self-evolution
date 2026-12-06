@@ -2,7 +2,7 @@
   "tools": [
     {
       "name": "workspace_read",
-      "description": "Read a UTF-8 file in 64 KiB pages, or list a directory, anywhere the OS account can access. Relative paths start at the workspace root. Pass offset=nextOffset while complete is false.",
+      "description": "Read a UTF-8 file in 64 KiB pages, or list a directory, inside the workspace root. Relative paths start at the workspace root. Pass offset=nextOffset while complete is false.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -33,7 +33,7 @@
     },
     {
       "name": "workspace_write",
-      "description": "Create a UTF-8 file anywhere the OS account can access (creates parent folders; fails if it exists), or pass version from workspace_read to replace atomically.",
+      "description": "Create a UTF-8 file inside the workspace root (creates parent folders; fails if it exists), or pass version from workspace_read to replace atomically.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -63,7 +63,7 @@
     },
     {
       "name": "workspace_edit",
-      "description": "Atomically replace exact text in a file anywhere the OS account can access. Each oldString must match once in the read version; all edits apply or none do.",
+      "description": "Atomically replace exact text in a file inside the workspace root. Each oldString must match once in the read version; all edits apply or none do.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -270,7 +270,7 @@
       "key": "worlds.workspace.envPrompt",
       "title": "自我进化 · 环境提示词",
       "role": "envPrompt",
-      "content": "「自我进化」（Self Evolution，`workspace`）操作本机文件与命令（模式 `{{workspace.mode}}`，范围：{{workspace.scope}}，默认目录 `{{workspace.root}}`，Shell `{{workspace.shell}}`，编码子代理：{{workspace.subagent}}）。Persona 记忆走独立记忆工具；JSON 中的 Windows 路径用 `\\\\` 或 `/`。\n\n{{workspace.tools}}\n\n{{workspace.skillNote}}\n"
+      "content": "「自我进化」（Self Evolution，`workspace`）按已启用权限操作文件与命令（模式 `{{workspace.mode}}`，范围：{{workspace.scope}}，默认目录 `{{workspace.root}}`，Shell `{{workspace.shell}}`，编码子代理：{{workspace.subagent}}）。Persona 记忆走独立记忆工具；JSON 中的 Windows 路径用 `\\\\` 或 `/`。\n\n{{workspace.tools}}\n\n{{workspace.skillNote}}\n"
     }
   ]
 }

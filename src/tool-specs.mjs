@@ -5,7 +5,7 @@ const obj = (properties, required = []) =>
   ({ type: 'object', properties, ...(required.length ? { required } : {}), additionalProperties: false });
 
 export function getWorkspaceSpecs(cfg = {}) {
-  const { unrestricted = true, shell = 'the host shell', maxWaitMs = DEFAULT_WAIT_LIMIT,
+  const { unrestricted = false, shell = 'the host shell', maxWaitMs = DEFAULT_WAIT_LIMIT,
     defaultWaitMs = defaultWait(maxWaitMs), skillPath } = cfg;
   const perms = new Set(PERMS.filter(p => permits(cfg, p)));
   const scope = unrestricted ? 'anywhere the OS account can access' : 'inside the workspace root';

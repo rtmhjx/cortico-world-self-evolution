@@ -10,12 +10,12 @@ function workspaceConfigGroups(zh) {
   return [
     group(owner, zh ? '模式与工具权限' : 'Mode & Tool Permissions',
       zh
-        ? '控制文件工具的路径访问范围与暴露给模型的工具子集。修改后点击底部「重启」按钮即可生效并同步刷新系统提示词。'
-        : 'Control file path boundaries and which workspace tools are exposed to the model. Restart this World after changes to refresh the runtime and system prefix.', {
+        ? '默认以自身工作区（workspace-write）安全起步且默认关闭命令执行；如需开启完整工作区或本机命令，请手动切换以下选项后点击底部「重启」生效。'
+        : 'Starts safely in workspace-write with command execution off by default. Manually switch these options and restart this World to unlock the full workspace or host commands.', {
       'worlds.workspace.mode': field('string', zh ? '访问模式' : 'Access Mode',
         zh
-          ? 'danger-full-access：宿主 OS 账户可访问的任意路径；workspace-write：限制文件读写与默认 cwd 位于工作区根目录内。'
-          : 'danger-full-access: anywhere the host OS account can access; workspace-write: confine file tools and cwd inside the workspace root.', { enum: ['danger-full-access', 'workspace-write'], 'x-warning': true }),
+          ? '默认 workspace-write（仅限当前 bot 自身工作区根目录内读写）；如需开启完整工作区并访问宿主任意路径，请手动切换为 danger-full-access。'
+          : 'Defaults to workspace-write (confines file tools and default cwd inside this bot’s own workspace root). Manually switch to danger-full-access to unlock the full host workspace.', { enum: ['danger-full-access', 'workspace-write'], 'x-warning': true }),
       'worlds.workspace.allowRead': field('boolean', zh ? '允许读取与列目录（workspace_read）' : 'Allow Read & List (workspace_read)',
         zh
           ? '启用分页读取 UTF-8 文件与列出目录内容（受 permissions 数组上限约束）。'
@@ -26,18 +26,18 @@ function workspaceConfigGroups(zh) {
           : 'Expose workspace_write and workspace_edit for atomic file creation, replacement, and exact edits.'),
       'worlds.workspace.allowExecute': field('boolean', zh ? '允许运行本机命令（workspace_run / workspace_job）' : 'Allow Command Execution (workspace_run / workspace_job)',
         zh
-          ? '启用宿主 Shell 脚本、命令执行与后台异步作业管理（子进程拥有宿主 OS 账户完整权限，无沙箱隔离）。'
-          : 'Expose workspace_run and workspace_job. Commands run with the full rights of the host OS account (no OS sandbox).', { 'x-warning': true }),
+          ? '默认关闭。手动开启后启用宿主 Shell 脚本、命令执行与后台异步作业管理（子进程拥有宿主 OS 账户完整权限，无沙箱隔离；在 workspace-write 下还需勾选下方 unconfinedExecute）。'
+          : 'Off by default. Manually enable to expose workspace_run and workspace_job (commands run with full host OS account rights without an OS sandbox; in workspace-write mode, also check unconfinedExecute below).', { 'x-warning': true }),
       'worlds.workspace.unconfinedExecute': field('boolean', zh ? '确认受限目录下仍允许无沙箱命令执行' : 'Confirm Unsandboxed Execute in workspace-write',
         zh
-          ? '仅在 workspace-write 模式下同时开启「允许运行本机命令」时必填：确认知晓 workspace_run 子进程不受目录沙箱限制。'
+          ? '仅在 workspace-write 模式下同时手动开启「允许运行本机命令」时必填：确认知晓 workspace_run 子进程不受目录沙箱限制。'
           : 'Required only when mode is workspace-write and command execution is enabled: acknowledge that workspace_run is not OS-sandboxed.', { 'x-warning': true }),
     }),
     group(`${owner}:subagents`, zh ? '异步编码子代理' : 'Background Coding Agents',
-      zh ? '开启后可将编码任务异步交给本机 CLI 处理，保存后重启 World 生效。' :
-        'Delegate coding tasks asynchronously to installed local CLIs. Restart this World to apply changes.', {
+      zh ? '默认关闭；手动开启后可将编码任务异步交给本机 CLI 处理，保存后重启 World 生效。' :
+        'Off by default. Manually enable to delegate coding tasks asynchronously to installed local CLIs, then restart this World.', {
       'worlds.workspace.allowSubagent': field('boolean', zh ? '允许编码子代理' : 'Allow coding agents',
-        zh ? '默认关闭；启用后需同时保留命令执行权限。' : 'Off by default; also requires active command execution permission.', { 'x-warning': true }),
+        zh ? '默认关闭，需手动开启；同时还需手动启用上方「允许运行本机命令」（及 danger-full-access 或 unconfinedExecute）后方可使用。' : 'Off by default; manually enable along with command execution above (and danger-full-access or unconfinedExecute) to expose workspace_subagent.', { 'x-warning': true }),
       'worlds.workspace.subagentAllowedAgents': field('string', zh ? '允许的适配器' : 'Allowed adapters',
         zh ? `用逗号分隔适配器名称（可选：${AGENTS.join(', ')}）；留空则禁止全部。` :
           `Comma-separated adapter names from ${AGENTS.join(', ')}; leave blank to allow none.`),
