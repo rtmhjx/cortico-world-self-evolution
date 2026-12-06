@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { basename } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { DEFAULT_WAIT_LIMIT, LIMITS, validWaitLimit } from '../config.mjs';
+import { DEFAULT_WAIT_LIMIT, LIMITS, validIdleAlert, validWaitLimit } from '../config.mjs';
 import { JobStore } from './job-store.mjs';
 import { createCapture } from './output.mjs';
 
@@ -29,9 +29,19 @@ export class CommandJobs {
 
   freshNotice = false;
 
-  constructor({ directory, notify, onError = console.error, maxWaitMs = DEFAULT_WAIT_LIMIT, isPinned = defaultPinned, ...retention } = {}) {
+  constructor({
+    directory,
+    notify,
+    onStall,
+    onError = console.error,
+    maxWaitMs = DEFAULT_WAIT_LIMIT,
+    idleAlertMs = 0,
+    isPinned = defaultPinned,
+    ...retention
+  } = {}) {
     if (!validWaitLimit(maxWaitMs)) throw new TypeError('INVALID_MAX_WAIT_MS');
-    Object.assign(this, { notify, onError, maxWaitMs });
+    if (!validIdleAlert(idleAlertMs)) throw new TypeError('INVALID_IDLE_ALERT_MS');
+    Object.assign(this, { notify, onStall, onError, maxWaitMs, idleAlertMs });
     this.store = new JobStore(directory, { ...retention, notify, onError, isPinned });
     this.scheduleDelivery();
   }
@@ -51,6 +61,10 @@ export class CommandJobs {
       const active = this.running.get(entry.id);
       receipt.outputBytes = active?.capture.bytes ?? 0;
       receipt.outputTail = active?.capture.tailText() ?? '';
+      if (active) {
+        receipt.idleMs = Math.max(0, Date.now() - active.lastOutputAt);
+        if (active.stalledNotified) receipt.stalled = true;
+      }
       receipt.notifyOnCompletion = typeof this.notify === 'function';
       receipt.hint = receipt.notifyOnCompletion
         ? `End this turn to await the workspace.${entryKind(entry)} completion event.`
@@ -142,6 +156,8 @@ export class CommandJobs {
   finish(entryOrId, outcome) {
     const id = typeof entryOrId === 'string' ? entryOrId : entryOrId.id;
     const active = this.running.get(id);
+    clearTimeout(active?.watchdog);
+    if (active) active.watchdog = undefined;
     const current = this.store.records.get(id) ?? entryOrId;
     const { capture, controller: { signal } } = active;
     let result = outcome.result;
@@ -185,12 +201,58 @@ export class CommandJobs {
     this.store.save(entry);
     const controller = new AbortController();
     const { promise: done, resolve: release } = Promise.withResolvers();
-    const active = { controller, done, capture: createCapture(0, LIMITS.subagentTailBytes) };
+    const active = {
+      controller,
+      done,
+      capture: createCapture(0, LIMITS.subagentTailBytes),
+      lastOutputAt: Date.now(),
+      stalledNotified: false,
+      stalledCount: 0,
+      backgrounded: false,
+      watchdog: undefined,
+    };
     this.running.set(entry.id, active);
+    const armWatchdog = () => {
+      clearTimeout(active.watchdog);
+      active.watchdog = undefined;
+      if (!active.backgrounded || this.idleAlertMs <= 0 || this.closing || active.stalledNotified || this.running.get(entry.id) !== active) {
+        return;
+      }
+      const remaining = Math.max(0, this.idleAlertMs - (Date.now() - active.lastOutputAt));
+      active.watchdog = setTimeout(() => {
+        active.watchdog = undefined;
+        if (this.closing || active.stalledNotified || this.running.get(entry.id) !== active) return;
+        const current = this.store.records.get(entry.id);
+        if (!current || current.state !== 'running') return;
+        const idleMs = Date.now() - active.lastOutputAt;
+        if (idleMs < this.idleAlertMs) { armWatchdog(); return; }
+        active.stalledNotified = true;
+        active.stalledCount += 1;
+        const snapshot = { ...this.view(current), idleMs, stalled: true, stalledCount: active.stalledCount };
+        Promise.resolve().then(() => this.onStall?.(snapshot)).catch(this.onError);
+      }, remaining);
+      active.watchdog.unref();
+    };
+    const onChunk = (chunk, skipped = 0) => {
+      active.capture.push(chunk, skipped);
+      const byteLen = chunk == null ? 0 : (typeof chunk === 'string'
+        ? Buffer.byteLength(chunk)
+        : (chunk.byteLength ?? Buffer.byteLength(String(chunk))));
+      if (byteLen > 0) {
+        active.lastOutputAt = Date.now();
+        active.stalledNotified = false;
+        if (active.backgrounded) armWatchdog();
+      }
+    };
     const work = Promise.resolve()
-      .then(() => execute(controller.signal, active.capture.push, entry.id))
+      .then(() => execute(controller.signal, onChunk, entry.id))
       .then(result => ({ result }), error => ({ error }));
-    const complete = () => { this.running.delete(entry.id); release(); };
+    const complete = () => {
+      clearTimeout(active.watchdog);
+      active.watchdog = undefined;
+      this.running.delete(entry.id);
+      release();
+    };
 
     if (waitMs > 0) {
       const settled = await waitForResult(work, waitMs, signal);
@@ -204,6 +266,8 @@ export class CommandJobs {
       }
     }
 
+    active.backgrounded = true;
+    armWatchdog();
     const receipt = this.readReceipt(entry);
     work.then(outcome => this.finish(entry.id, outcome)).catch(this.onError).finally(complete);
     return receipt;
@@ -214,7 +278,11 @@ export class CommandJobs {
     this.closing = true;
     clearTimeout(this.timer);
     const active = [...this.running.values()];
-    for (const job of active) job.controller.abort();
+    for (const job of active) {
+      clearTimeout(job.watchdog);
+      job.watchdog = undefined;
+      job.controller.abort();
+    }
     this.closePromise = Promise.allSettled([...active.map(job => job.done), this.sending, drain])
       .then(() => { this.store.close(); });
     return this.closePromise;

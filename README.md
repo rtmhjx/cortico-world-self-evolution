@@ -54,7 +54,7 @@ pnpm add cortico-world-self-evolution
 - **状态灯与徽标**显示工作区状态、当前模式（默认 `workspace-write`）、已启用工具数（默认 `3/6`，按需开启执行/子代理后变为 `5/6` 或 `6/6`）、子代理开关（默认关闭）与宿主 Shell。
 - **模式与工具权限**：默认以 `workspace-write`（仅限自身工作区 `botDir`）安全起步，且默认关闭 `allowExecute`。需要完整宿主路径与命令执行时，在下拉框手动切换为 `danger-full-access` 并打开 `allowExecute`（或在 `workspace-write` 下同时勾选 `allowExecute` 与 `unconfinedExecute`）；也可用开关单独启停读取（`allowRead`）与写改（`allowWrite`）。修改后点击「重启」按钮即可生效并同步刷新系统前缀。
 - **异步编码子代理**：默认关闭；需先手动启用 `allowExecute`（搭配 `danger-full-access` 或 `unconfinedExecute: true`），再开启 `allowSubagent` 并配置白名单适配器、并发上限、默认超时与 `custom` 命令 JSON 数组，保存后重启生效。
-- **目录与执行参数**：使用原生目录选择器（`x-path`）挑选 `root` 与 `jobsDir`，以秒为单位调整同步等待上限（`maxWaitMs`），或切换 `loginShell`。
+- **目录与执行参数**：使用原生目录选择器（`x-path`）挑选 `root` 与 `jobsDir`，以秒为单位调整同步等待上限（`maxWaitMs`），配置命令默认硬超时（`defaultTimeoutMs`）与后台静默无输出提醒阈值（`idleAlertMs`），或切换 `loginShell`。
 - **环境提示词（`ENV_PROMPT.md`）**：激活后自动向模型 `ENVIRONMENT` 系统前缀注入「自我进化」工具清单、协作纪律与（完整模式下可见的）内置 `SKILL.md` 路径，支持在 WebUI 提示词页签预览与按部署覆盖编辑。
 
 ### `config.json` 配置示例
@@ -106,6 +106,8 @@ pnpm add cortico-world-self-evolution
 | `root` | `string`（默认 `""`） | 工作区根目录绝对路径；留空默认取宿主 `botDir` |
 | `jobsDir` | `string`（默认 `""`） | 后台作业持久化目录绝对路径；留空默认取 `<dataDir>/workspace-jobs` |
 | `maxWaitMs` | `integer`（默认 `600000`） | `workspace_run` 单次同步等待上限（`0` ~ `3600000` 毫秒，WebUI 按秒显示） |
+| `defaultTimeoutMs` | `integer`（默认 `1800000`） | `workspace_run` 未传 `timeoutMs` 时的默认硬超时（`0` 关闭，非零范围 `100` ~ `2147483647` 毫秒，默认 30 分钟）；到期强杀进程树并推送 `timed-out` |
+| `idleAlertMs` | `integer`（默认 `600000`） | 后台命令与编码子代理持续无新输出时的温和提醒阈值（`0` 关闭，非零范围 `100` ~ `2147483647` 毫秒，默认 10 分钟）；每次静默期仅推一次中性唤醒且绝不强杀进程 |
 | `permissions` | `string[]`（默认 `["read", "write", "execute"]`） | 在两种 `mode` 下均生效，作为权限上限与 `allowRead` / `allowWrite` / `allowExecute` 取交集决定暴露的工具子集，用户仅凭 WebUI 开关即可按需解锁（旧版 `"network"` 已废弃，保留兼容忽略并告警） |
 | `unconfinedExecute` | `boolean`（默认 `false`） | 当处于 `workspace-write` 模式且手动开启了 `allowExecute` 时，必须显式设为 `true` |
 | `protectedPaths` | `string[]`（默认 `[]`） | 禁止文件工具写入/编辑的宿主机绝对路径列表（兼容旧环境变量 `TINA_PROTECTED_WRITE_PATHS` / `TINA_ALLOW_PROTECTED_WRITES`，环境变量已标记 deprecated） |
@@ -133,11 +135,11 @@ pnpm add cortico-world-self-evolution
 | `workspace_read` | 按 64 KiB 分页读取 UTF-8 文件（返回 `text / version / nextOffset / complete`，`offset` 是字节位置，续页使用返回的 `nextOffset`；也可从任一完整字符的起始字节直接读，`version` 可选），或列出目录内容（子目录以 `/` 结尾） |
 | `workspace_write` | 写入完整 UTF-8 文件：不传 `version` 时独占新建并自动创建父目录（已存在则报 `WORKSPACE_EXISTS`）；传 `version` 时校验版本并原子覆盖 |
 | `workspace_edit` | 按 `version` 执行 `edits[]` 单处或多处精确替换（支持 CRLF 自动回退匹配，原子生效并保留原文件权限位） |
-| `workspace_run` | 手动开启 `allowExecute` 后可用：以宿主 OS 账户权限执行 `script`（Linux Bash / Windows PowerShell）或 `command` + `args`；采集保留头 4 KB + 尾 12 KB，超时或 `waitMs: 0` 转后台作业 |
-| `workspace_job` | 手动开启 `allowExecute` 后可用：对后台作业执行 `list`（含命令 `preview`）/ `read`（运行中可实时查看 `outputTail` 与 `outputBytes`）/ `cancel` |
-| `workspace.job` 事件 | 后台作业结束后以 `flush` 触发唤醒原会话（事件摘要携带退出码与命令预览），持久异常积压带保留数量与保留天数硬兜底清理 |
+| `workspace_run` | 手动开启 `allowExecute` 后可用：以宿主 OS 账户权限执行 `script`（Linux Bash / Windows PowerShell）或 `command` + `args`；采集保留头 4 KB + 尾 12 KB，超时（默认 30 分钟硬超时兜底）或 `waitMs: 0` 转后台作业 |
+| `workspace_job` | 手动开启 `allowExecute` 后可用：对后台作业执行 `list`（含命令 `preview`）/ `read`（运行中可实时查看 `outputTail`、`outputBytes`、`idleMs` 与 `stalled`）/ `cancel` |
+| `workspace.job` 事件 | 后台作业结束后以 `flush` 触发唤醒原会话（事件摘要携带退出码与命令预览），并在静默无输出满 `idleAlertMs` 时发送中性仍在运行提醒（不强杀进程，且 `senderKey` 与完工事件隔离）；持久异常积压带保留数量与保留天数硬兜底清理 |
 | `workspace_subagent` | 手动开启 `allowExecute` 与 `allowSubagent` 后可用：提供 `detect / spawn / list / read / cancel / cleanup`；普通 `workspace_job` 只管理命令作业 |
-| `workspace.subagent` 事件 | 每个编码任务结束后通过持久化作业的 `flush` 通知唤醒主路，附任务 ID、适配器、状态和可用的退出码 |
+| `workspace.subagent` 事件 | 每个编码任务结束后通过持久化作业的 `flush` 通知唤醒主路，附任务 ID、适配器、状态和可用的退出码；静默无输出满 `idleAlertMs` 时同样发送中性仍在运行提醒（不强杀进程，且不干扰最终完工唤醒） |
 
 ### 派发和验收编码任务
 

@@ -4,6 +4,10 @@ All notable changes to `cortico-world-self-evolution` are documented in this fil
 
 ## [2.2.0] - 2026-12-06
 
+### Added
+- **Default hard timeout for `workspace_run` (`defaultTimeoutMs`)**: Added `LIMITS.timeoutMs.defaultCommand` (`1_800_000` ms / 30 min) and config option `defaultTimeoutMs` (allows `0` to disable, otherwise `100..2147483647`). Calls to `workspace_run` that omit `timeoutMs` now inherit this default deadline and terminate the process tree with a `timed-out` event instead of hanging indefinitely.
+- **Non-intrusive silent-output stall watchdog (`idleAlertMs`)**: Added `LIMITS.idleAlertMs` (default `600_000` ms / 10 min; `0` disables) for background `workspace_run` jobs and `workspace_subagent` tasks. When a backgrounded task emits no new output for `idleAlertMs`, it sends a single neutral still-running check-in event (`state: 'running'`, `stalled: true`, `idleMs`) via an isolated `senderKey` (`:stalled:<n>`) without killing the process or colliding with completion delivery, re-arming only if new output arrives later; `read` receipts also expose `idleMs` and `stalled` while running.
+
 ### Breaking
 - **Safe-by-default workspace startup (`workspace-write`, execute/subagent off)**: `defaults()` now starts with `mode: 'workspace-write'`, `allowRead: true`, `allowWrite: true`, `allowExecute: false`, `unconfinedExecute: false`, and `allowSubagent: false` while retaining `permissions: ['read', 'write', 'execute']` as the capability ceiling. Out-of-the-box deployments pass `preflight()` and `start()` immediately with file tools (`workspace_read`, `workspace_write`, `workspace_edit`) strictly confined inside `root` (`botDir`).
 - **Manual opt-in for full host workspace, shell execution, and coding agents**: To unlock host-wide paths and shell commands, operators manually switch `mode` to `danger-full-access` and enable `allowExecute: true` in the WebUI/config (or enable `allowExecute: true` alongside explicit `unconfinedExecute: true` in `workspace-write`), and optionally enable `allowSubagent: true` to expose `workspace_subagent` with Git worktree isolation and completion handoffs.

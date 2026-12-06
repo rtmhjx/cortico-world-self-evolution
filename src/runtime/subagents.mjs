@@ -120,6 +120,8 @@ export function subagentTool(jobs, cwdFor, config) {
         headBranch: result.headBranch ?? null,
         outputTail: receipt.outputTail ?? '',
         outputBytes: receipt.outputBytes ?? 0,
+        ...(receipt.idleMs !== undefined && { idleMs: receipt.idleMs }),
+        ...(receipt.stalled && { stalled: true }),
         ...(result.error && { error: result.error }),
         ...(result.changesError && { changesError: result.changesError }),
         ...(result.diagnostic && { diagnostic: result.diagnostic }),

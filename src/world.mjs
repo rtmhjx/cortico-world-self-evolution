@@ -81,6 +81,34 @@ async function deliverCompletion(host, job, { retry = false } = {}, toolEnabled)
   if (!Number.isSafeInteger(event?.cursor)) throw new Error('Workspace job event has no host receipt');
 }
 
+async function deliverStall(host, job, toolEnabled) {
+  if (typeof host?.pushEvent !== 'function') return;
+  const type = job.subagent ? 'workspace.subagent' : 'workspace.job';
+  const senderKey = `${type}:${job.id}:stalled:${job.stalledCount}`;
+  const idleSec = job.idleMs >= 10_000 ? Math.round(job.idleMs / 1000) : Number((job.idleMs / 1000).toFixed(1));
+  const previewSuffix = job.preview ? ` (${job.preview})` : '';
+  const hint = toolEnabled()
+    ? (job.subagent ? ' Check workspace_subagent if needed.' : ' Check workspace_job if needed.')
+    : '';
+  await host.pushEvent({
+    source: ID,
+    type,
+    senderKey,
+    origin: 'external',
+    ts: new Date().toISOString(),
+    text: (job.subagent
+      ? `Coding agent ${job.subagent.agent} (${job.id}) is still running with no new output for ${idleSec}s.`
+      : `Workspace job ${job.id} is still running with no new output for ${idleSec}s${previewSuffix}.`) + hint,
+    meta: {
+      jobId: job.id,
+      state: 'running',
+      stalled: true,
+      idleMs: job.idleMs,
+      ...(job.subagent && { subagentId: job.id, agent: job.subagent.agent }),
+    },
+  }, { trigger: 'flush' });
+}
+
 function create(ctx) {
   let owner;
   let active;
@@ -184,6 +212,9 @@ function create(ctx) {
             onJobComplete: (job, attempt) => owner === lease ?
               deliverCompletion(host, job, attempt, () => owner === lease &&
                 (job.subagent ? runCfg.allowSubagent && subagentGate() : executeGate())) : false,
+            onJobStall: job => owner === lease ?
+              deliverStall(host, job, () => owner === lease &&
+                (job.subagent ? runCfg.allowSubagent && subagentGate() : executeGate())) : false,
             onJobError: error => host?.log?.warn('workspace.job', { error: String(error) }),
           });
           if (owner !== lease) { await runtime.dispose(); return; }
@@ -221,14 +252,14 @@ export default {
       type: 'workspace.job',
       trigger: 'flush',
       description: {
-        zh: '后台命令已结束，按作业 ID 读取结果。',
-        en: 'A background command ended. Read its result by job ID.',
+        zh: '后台命令已结束（或静默无输出提醒仍在运行），按作业 ID 读取状态或结果。',
+        en: 'A background command ended (or sent a silent still-running check-in). Read its state or result by job ID.',
       },
     }, {
       type: 'workspace.subagent', trigger: 'flush',
       description: {
-        zh: '编码子代理任务已结束，携带作业 ID、适配器、状态与可用的退出码。',
-        en: 'A coding agent ended. Includes the job ID, adapter, state and available exit code.',
+        zh: '编码子代理任务已结束（或静默无输出提醒仍在运行），携带作业 ID、适配器、状态与可用的退出码。',
+        en: 'A coding agent ended (or sent a silent still-running check-in). Includes the job ID, adapter, state and available exit code.',
       },
     }],
   },

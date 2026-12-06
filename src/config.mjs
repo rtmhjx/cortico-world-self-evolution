@@ -7,7 +7,8 @@ export const AGENTS = ['codex', 'claude', 'opencode', 'gemini', 'custom'];
 
 export const LIMITS = Object.freeze({
   waitMs: Object.freeze({ min: 0, max: 3_600_000, defaultMax: 600_000, defaultSyncCap: 60_000 }),
-  timeoutMs: Object.freeze({ min: 100, max: 2 ** 31 - 1, defaultSubagent: 1_800_000 }),
+  timeoutMs: Object.freeze({ min: 100, max: 2 ** 31 - 1, defaultCommand: 1_800_000, defaultSubagent: 1_800_000 }),
+  idleAlertMs: Object.freeze({ min: 100, max: 2 ** 31 - 1, default: 600_000 }),
   subagentConcurrent: Object.freeze({ min: 1, max: 16, default: 3 }),
   listPageSize: 48,
   maxRetainedJobs: 48,
@@ -37,6 +38,8 @@ export function assertIntRange(value, range, message, ErrorType = RangeError) {
 export const validWaitLimit = ms => inIntRange(ms, LIMITS.waitMs);
 export const defaultWait = limit => Math.min(LIMITS.waitMs.defaultSyncCap, limit);
 export const validTimeout = ms => inIntRange(ms, LIMITS.timeoutMs);
+export const validDefaultTimeout = ms => ms === 0 || validTimeout(ms);
+export const validIdleAlert = ms => ms === 0 || inIntRange(ms, LIMITS.idleAlertMs);
 
 export function permits(cfg, permission) {
   const { permissions = PERMS } = cfg ?? {};
@@ -102,6 +105,7 @@ export function subagentSettings({
 export function defaults() {
   return {
     enabled: false, mode: 'workspace-write', root: '', jobsDir: '', maxWaitMs: DEFAULT_WAIT_LIMIT,
+    defaultTimeoutMs: LIMITS.timeoutMs.defaultCommand, idleAlertMs: LIMITS.idleAlertMs.default,
     allowRead: true, allowWrite: true, allowExecute: false, permissions: [...PERMS],
     protectedPaths: [], unconfinedExecute: false, loginShell: true, envDenylist: [],
     ...subagentSettings(),
@@ -118,9 +122,15 @@ function hostPath(cfg, key, fallback) {
 
 export function settings(ctx) {
   const cfg = { ...defaults(), ...ctx?.cfg };
-  const { mode, maxWaitMs, protectedPaths, isolateScope, loginShell, envDenylist } = cfg;
+  const { mode, maxWaitMs, defaultTimeoutMs, idleAlertMs, protectedPaths, isolateScope, loginShell, envDenylist } = cfg;
   if (!['danger-full-access', 'workspace-write'].includes(mode)) throw new Error('Unsupported workspace mode');
   assertIntRange(maxWaitMs, LIMITS.waitMs, `maxWaitMs must be an integer from ${LIMITS.waitMs.min} to ${LIMITS.waitMs.max}`, Error);
+  if (!validDefaultTimeout(defaultTimeoutMs)) {
+    throw new Error(`defaultTimeoutMs must be 0 or an integer from ${LIMITS.timeoutMs.min} to ${LIMITS.timeoutMs.max}`);
+  }
+  if (!validIdleAlert(idleAlertMs)) {
+    throw new Error(`idleAlertMs must be 0 or an integer from ${LIMITS.idleAlertMs.min} to ${LIMITS.idleAlertMs.max}`);
+  }
   for (const key of [...Object.values(toggles), 'unconfinedExecute', 'loginShell']) {
     if (typeof cfg[key] !== 'boolean') throw new Error(`${key} must be a boolean`);
   }
@@ -143,7 +153,8 @@ export function settings(ctx) {
     throw new Error('envDenylist must be an array of non-empty variable names');
   }
   return {
-    mode, unrestricted, permissions, maxWaitMs, protectedPaths, loginShell, isolateScope, envDenylist, ...subagentSettings(cfg),
+    mode, unrestricted, permissions, maxWaitMs, defaultTimeoutMs, idleAlertMs,
+    protectedPaths, loginShell, isolateScope, envDenylist, ...subagentSettings(cfg),
     root: hostPath(cfg, 'root', ctx?.botDir || ''),
     jobsDir: hostPath(cfg, 'jobsDir', ctx?.dataDir ? join(ctx.dataDir, 'workspace-jobs') : ''),
     deprecated: [

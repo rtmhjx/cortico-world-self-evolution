@@ -4,7 +4,10 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { tempArea } from '../test-support/workspace.mjs';
 import { join } from 'node:path';
 import test from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { LIMITS } from '../src/config.mjs';
+import { openWorkspace } from '../src/runtime/index.mjs';
 import { getWorkspaceSpecs } from '../src/tool-specs.mjs';
 import world from '../src/world.mjs';
 
@@ -371,4 +374,167 @@ test('a restarted World uses the host receipt to deduplicate an already delivere
   assert.equal(JSON.parse(await readFile(file, 'utf8')).noticeAttempts, undefined);
   assert.deepEqual(queries, [{ source: 'workspace', senderKey: 'workspace.job:' + id, limit: 1 }]);
   assert.deepEqual(host.events, []);
+});
+
+test('T-world-10: defaultTimeoutMs and idleAlertMs validate bounds, defaults, and webUi schema parity', async t => {
+  const defaults = world.defaults();
+  assert.equal(defaults.defaultTimeoutMs, 1_800_000);
+  assert.equal(defaults.idleAlertMs, 600_000);
+  assert.equal(LIMITS.timeoutMs.defaultCommand, 1_800_000);
+  assert.equal(LIMITS.idleAlertMs.default, 600_000);
+
+  for (const valid of [0, 100, 2 ** 31 - 1]) {
+    assert.doesNotThrow(() => world.preflight({ cfg: { defaultTimeoutMs: valid, idleAlertMs: valid } }));
+  }
+  for (const invalid of [-1, 1, 99, 100.5, 2 ** 31, '600000', null, false]) {
+    assert.throws(() => world.preflight({ cfg: { defaultTimeoutMs: invalid } }), /defaultTimeoutMs/);
+    assert.throws(() => world.preflight({ cfg: { idleAlertMs: invalid } }), /idleAlertMs/);
+    const { dir } = await makeCtx(t);
+    await assert.rejects(openWorkspace({ root: dir, defaultTimeoutMs: invalid }), /defaultTimeoutMs/);
+    await assert.rejects(openWorkspace({ root: dir, idleAlertMs: invalid }), /idleAlertMs/);
+  }
+
+  for (const lang of ['zh', 'en']) {
+    const runtimeProps = world.create({ cfg: defaults }).webUi(lang).config
+      .find(g => g.id === 'world:workspace:runtime').schema.properties;
+    assert.equal(runtimeProps['worlds.workspace.defaultTimeoutMs'].type, 'integer');
+    assert.equal(runtimeProps['worlds.workspace.defaultTimeoutMs'].minimum, 0);
+    assert.equal(runtimeProps['worlds.workspace.idleAlertMs'].type, 'integer');
+    assert.equal(runtimeProps['worlds.workspace.idleAlertMs'].minimum, 0);
+  }
+});
+
+test('workspace_run enforces defaultTimeoutMs fallback (killing process tree) and allows disabling via 0', async t => {
+  // 1) Omitting timeoutMs inherits defaultTimeoutMs and kills process tree with timed-out workspace.job event
+  const ctx = await makeCtx(t, { mode: 'danger-full-access', allowExecute: true, defaultTimeoutMs: 200, idleAlertMs: 0 });
+  const instance = world.create(ctx);
+  const host = makeHost();
+  await instance.start(host);
+  ctx.after(() => instance.stop());
+  const runTool = instance.tools().find(s => s.name === 'workspace_run').handler;
+  const jobTool = instance.tools().find(s => s.name === 'workspace_job').handler;
+
+  const pidFile = join(ctx.dir, 'child.pid');
+  const script = `const fs=require('node:fs');fs.writeFileSync(${JSON.stringify(pidFile)},String(process.pid));setInterval(()=>{},5000);`;
+  const started = JSON.parse(await runTool({ command: process.execPath, args: ['-e', script], waitMs: 0 }));
+  await t.waitFor(() => assert.equal(host.events.length, 1), { timeout: 10000 });
+  assert.equal(host.events[0].type, 'workspace.job');
+  assert.equal(host.events[0].meta.jobId, started.id);
+  assert.equal(host.events[0].meta.state, 'timed-out');
+  const pid = Number(await readFile(pidFile, 'utf8'));
+  assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+  assert.equal(JSON.parse(await jobTool({ action: 'read', id: started.id })).state, 'timed-out');
+
+  // Explicit timeoutMs takes priority over defaultTimeoutMs
+  const overridden = JSON.parse(await runTool({
+    command: process.execPath,
+    args: ['-e', 'setTimeout(() => process.stdout.write("override-ok"), 280)'],
+    timeoutMs: 3000,
+  }));
+  assert.equal(overridden.code, 0);
+  assert.equal(overridden.output, 'override-ok');
+
+  // 2) defaultTimeoutMs: 0 disables automatic timeout unless caller passes timeoutMs
+  const noTimeoutCtx = await makeCtx(t, { mode: 'danger-full-access', allowExecute: true, defaultTimeoutMs: 0, idleAlertMs: 0 });
+  const noTimeoutInstance = world.create(noTimeoutCtx);
+  const noTimeoutHost = makeHost();
+  await noTimeoutInstance.start(noTimeoutHost);
+  noTimeoutCtx.after(() => noTimeoutInstance.stop());
+  const runNoTimeout = noTimeoutInstance.tools().find(s => s.name === 'workspace_run').handler;
+
+  const completed = JSON.parse(await runNoTimeout({
+    command: process.execPath,
+    args: ['-e', 'setTimeout(() => process.stdout.write("still-alive"), 260)'],
+    waitMs: 0,
+  }));
+  await t.waitFor(() => assert.equal(noTimeoutHost.events.length, 1), { timeout: 10000 });
+  assert.equal(noTimeoutHost.events[0].meta.jobId, completed.id);
+  assert.equal(noTimeoutHost.events[0].meta.state, 'completed');
+});
+
+test('background workspace_run wakes neutrally on silence, resets on resumed output, and still delivers final completion', async t => {
+  const ctx = await makeCtx(t, { mode: 'danger-full-access', allowExecute: true, idleAlertMs: 150, defaultTimeoutMs: 10_000 });
+  const instance = world.create(ctx);
+  const host = makeHost();
+  await instance.start(host);
+  ctx.after(() => instance.stop());
+
+  const runTool = instance.tools().find(s => s.name === 'workspace_run').handler;
+  const jobTool = instance.tools().find(s => s.name === 'workspace_job').handler;
+  const step1 = join(ctx.dir, 'step1');
+  const step2 = join(ctx.dir, 'step2');
+  const script = `
+    const fs = require('node:fs');
+    let phase = 0;
+    const t = setInterval(() => {
+      if (phase === 0 && fs.existsSync(${JSON.stringify(step1)})) {
+        phase = 1;
+        process.stdout.write('resumed-output\\n');
+      } else if (phase === 1 && fs.existsSync(${JSON.stringify(step2)})) {
+        clearInterval(t);
+        process.stdout.write('all-done\\n');
+      }
+    }, 20);
+  `;
+
+  const started = JSON.parse(await runTool({ command: process.execPath, args: ['-e', script], waitMs: 0 }));
+  await t.waitFor(() => assert.equal(host.events.length, 1), { timeout: 10000 });
+
+  const firstStall = host.events[0];
+  assert.equal(firstStall.type, 'workspace.job');
+  assert.equal(firstStall.senderKey, `workspace.job:${started.id}:stalled:1`);
+  assert.deepEqual(
+    { jobId: firstStall.meta.jobId, state: firstStall.meta.state, stalled: firstStall.meta.stalled },
+    { jobId: started.id, state: 'running', stalled: true },
+  );
+  assert.ok(firstStall.meta.idleMs >= 150);
+  assert.match(firstStall.text, new RegExp(`Workspace job ${started.id} is still running with no new output for .* Check workspace_job if needed\\.`));
+  assert.doesNotMatch(firstStall.text, /\b(hung|stuck|dead|kill|cancel|abort|failed)\b/i);
+
+  // Confirm no duplicate stall alert during continuous silence
+  await sleep(180);
+  assert.equal(host.events.length, 1);
+
+  const stalledRead = JSON.parse(await jobTool({ action: 'read', id: started.id }));
+  assert.equal(stalledRead.state, 'running');
+  assert.equal(stalledRead.stalled, true);
+  assert.ok(stalledRead.idleMs >= 150);
+
+  // Resume output -> resets stalled flag and re-arms watchdog for second silent stretch
+  await writeFile(step1, 'ok');
+  await t.waitFor(async () => {
+    const view = JSON.parse(await jobTool({ action: 'read', id: started.id }));
+    assert.match(view.outputTail, /resumed-output/);
+    assert.equal(view.stalled, undefined);
+  }, { timeout: 10000 });
+
+  await t.waitFor(() => assert.equal(host.events.length, 2), { timeout: 10000 });
+  const secondStall = host.events[1];
+  assert.equal(secondStall.senderKey, `workspace.job:${started.id}:stalled:2`);
+  assert.equal(secondStall.meta.stalled, true);
+  assert.equal(secondStall.meta.state, 'running');
+
+  // Exit -> final completed event arrives cleanly with distinct completion senderKey
+  await writeFile(step2, 'ok');
+  await t.waitFor(() => assert.equal(host.events.length, 3), { timeout: 10000 });
+  const doneEvent = host.events[2];
+  assert.equal(doneEvent.senderKey, `workspace.job:${started.id}`);
+  assert.equal(doneEvent.meta.state, 'completed');
+  assert.equal(doneEvent.meta.code, 0);
+
+  // idleAlertMs: 0 emits no stall events for a silent background job
+  const quietCtx = await makeCtx(t, { mode: 'danger-full-access', allowExecute: true, idleAlertMs: 0, defaultTimeoutMs: 10_000 });
+  const quietInstance = world.create(quietCtx);
+  const quietHost = makeHost();
+  await quietInstance.start(quietHost);
+  quietCtx.after(() => quietInstance.stop());
+  const quietRun = quietInstance.tools().find(s => s.name === 'workspace_run').handler;
+  const quietJob = JSON.parse(await quietRun({
+    command: process.execPath,
+    args: ['-e', 'setTimeout(() => process.stdout.write("quiet-done"), 250)'],
+    waitMs: 0,
+  }));
+  await t.waitFor(() => assert.equal(quietHost.events.length, 1), { timeout: 10000 });
+  assert.equal(quietHost.events[0].senderKey, `workspace.job:${quietJob.id}`);
+  assert.equal(quietHost.events[0].meta.state, 'completed');
 });

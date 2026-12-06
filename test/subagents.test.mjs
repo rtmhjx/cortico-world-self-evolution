@@ -754,3 +754,86 @@ test('cleanup recovers worktrees left locked=initializing by SIGKILL during prep
   }
   assert.ok(call);
 });
+
+test('silent subagent emits neutral workspace.subagent stall wakeup, exposes idleMs/stalled on read, and completes/cancels cleanly', async t => {
+  const area = tempArea(t);
+  const root = await realpath(await mkdir(join(area.root, 'repo'), { recursive: true }));
+  const jobsDir = join(area.root, 'jobs');
+  const script = join(area.root, 'silent-agent.mjs');
+  await writeFile(script, `
+    import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+    const task = readFileSync(0, 'utf8');
+    if (task === 'hold-until-file') {
+      const doneFile = ${JSON.stringify(join(root, 'release-agent'))};
+      const timer = setInterval(() => {
+        if (existsSync(doneFile)) {
+          clearInterval(timer);
+          process.stdout.write('agent-finished');
+        }
+      }, 20);
+    } else {
+      writeFileSync(${JSON.stringify(join(root, 'hold.pid'))}, String(process.pid));
+      setInterval(() => {}, 60000);
+    }
+  `);
+
+  const events = [];
+  const ctx = {
+    botDir: root,
+    dataDir: area.root,
+    cfg: {
+      mode: 'danger-full-access',
+      allowExecute: true,
+      allowSubagent: true,
+      jobsDir,
+      idleAlertMs: 150,
+      subagentCustomCommand: JSON.stringify([process.execPath, script]),
+    },
+  };
+  const instance = world.create(ctx);
+  const host = {
+    store: { async range() { return []; } },
+    async pushEvent(event) { events.push(event); return { cursor: events.length }; },
+  };
+  await instance.start(host);
+  area.after(() => instance.stop());
+
+  const subTool = args => instance.tools().find(s => s.name === tool).handler(args).then(JSON.parse);
+
+  // 1) Silent run triggers stall alert, read exposes idleMs/stalled, releasing completes with final event
+  const first = await subTool(launch('hold-until-file', { isolateWorktree: false }));
+  await t.waitFor(() => assert.ok(events.some(e => e.meta.jobId === first.subagentId && e.meta.stalled === true)), { timeout: 10000 });
+  const stallEv = events.find(e => e.meta.jobId === first.subagentId && e.meta.stalled === true);
+  assert.equal(stallEv.type, 'workspace.subagent');
+  assert.equal(stallEv.senderKey, `workspace.subagent:${first.subagentId}:stalled:1`);
+  assert.deepEqual(
+    { jobId: stallEv.meta.jobId, subagentId: stallEv.meta.subagentId, agent: stallEv.meta.agent, state: stallEv.meta.state, stalled: stallEv.meta.stalled },
+    { jobId: first.subagentId, subagentId: first.subagentId, agent: 'custom', state: 'running', stalled: true },
+  );
+  assert.ok(stallEv.meta.idleMs >= 150);
+  assert.match(stallEv.text, /Coding agent custom .* is still running with no new output for .* Check workspace_subagent if needed\./);
+  assert.doesNotMatch(stallEv.text, /\b(hung|stuck|dead|kill|cancel|abort|failed)\b/i);
+
+  const runningRead = await subTool({ action: 'read', id: first.subagentId });
+  assert.equal(runningRead.state, 'running');
+  assert.equal(runningRead.stalled, true);
+  assert.ok(runningRead.idleMs >= 150);
+
+  await writeFile(join(root, 'release-agent'), 'go');
+  await t.waitFor(() => assert.ok(events.some(e => e.meta.jobId === first.subagentId && e.meta.state === 'completed')), { timeout: 10000 });
+  const doneEv = events.find(e => e.meta.jobId === first.subagentId && e.meta.state === 'completed');
+  assert.equal(doneEv.senderKey, `workspace.subagent:${first.subagentId}`);
+  const doneRead = await subTool({ action: 'read', id: first.subagentId });
+  assert.equal(doneRead.state, 'completed');
+  assert.equal(doneRead.stalled, undefined);
+  assert.equal(doneRead.idleMs, undefined);
+  assert.equal(doneRead.outputTail, 'agent-finished');
+
+  // 2) Cancelled stalled subagent also delivers terminal cancelled event cleanly
+  const second = await subTool(launch('hold-forever', { isolateWorktree: false }));
+  await t.waitFor(() => assert.ok(events.some(e => e.meta.jobId === second.subagentId && e.meta.stalled === true)), { timeout: 10000 });
+  await subTool({ action: 'cancel', id: second.subagentId });
+  await t.waitFor(() => assert.ok(events.some(e => e.meta.jobId === second.subagentId && e.meta.state === 'cancelled')), { timeout: 10000 });
+  const cancelledEv = events.find(e => e.meta.jobId === second.subagentId && e.meta.state === 'cancelled');
+  assert.equal(cancelledEv.senderKey, `workspace.subagent:${second.subagentId}`);
+});

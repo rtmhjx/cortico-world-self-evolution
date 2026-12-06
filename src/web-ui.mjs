@@ -55,8 +55,8 @@ function workspaceConfigGroups(zh) {
     }),
     group(`${owner}:runtime`, zh ? '目录与执行参数' : 'Directories & Execution',
       zh
-        ? '配置默认工作目录、后台作业持久化目录（请使用本地磁盘，勿放 NFS/SMB）与单次等待时长上限。'
-        : 'Configure the default workspace root, durable job directory (local disk only, avoid NFS/SMB), and synchronous wait limit.', {
+        ? '配置默认工作目录、后台作业持久化目录（请使用本地磁盘，勿放 NFS/SMB）、单次等待上限与后台防卡死参数。'
+        : 'Configure the default workspace root, durable job directory (local disk only, avoid NFS/SMB), synchronous wait limit, and stall-guard parameters.', {
       'worlds.workspace.root': field('string', zh ? '工作区根目录' : 'Workspace Root',
         zh
           ? '本机绝对路径；留空时默认使用当前部署目录（botDir）。相对路径与默认命令 cwd 均以此为起点。'
@@ -70,6 +70,16 @@ function workspaceConfigGroups(zh) {
           ? `workspace_run 转入后台前的最大同步等待秒数（0–${LIMITS.waitMs.max / 1000} 秒，默认 ${LIMITS.waitMs.defaultMax / 1000} 秒）。`
           : `Maximum synchronous wait before workspace_run backgrounds a command (0–${LIMITS.waitMs.max / 1000} s, default ${LIMITS.waitMs.defaultMax / 1000} s).`,
         { minimum: LIMITS.waitMs.min, maximum: LIMITS.waitMs.max, multipleOf: 1000, 'x-scale': 1000, 'x-suffix': 's' }),
+      'worlds.workspace.defaultTimeoutMs': field('integer', zh ? '命令默认硬超时（毫秒）' : 'Command Default Hard Timeout (ms)',
+        zh
+          ? `workspace_run 未传 timeoutMs 时的默认硬超时；默认 ${LIMITS.timeoutMs.defaultCommand} 毫秒（30 分钟），填 0 关闭，非零范围 ${LIMITS.timeoutMs.min}–${LIMITS.timeoutMs.max}；到期强杀进程树并推送 timed-out 事件。`
+          : `Default hard timeout when workspace_run omits timeoutMs; defaults to ${LIMITS.timeoutMs.defaultCommand} ms (30 minutes), 0 disables, non-zero range ${LIMITS.timeoutMs.min}–${LIMITS.timeoutMs.max}. Expiry kills the process tree and emits timed-out.`,
+        { minimum: 0, maximum: LIMITS.timeoutMs.max }),
+      'worlds.workspace.idleAlertMs': field('integer', zh ? '后台静默无输出提醒阈值（毫秒）' : 'Background Idle Alert Threshold (ms)',
+        zh
+          ? `后台命令与编码子代理持续无新输出达到该阈值时发送一次中性运行中提醒（默认 ${LIMITS.idleAlertMs.default} 毫秒 / 10 分钟，填 0 关闭，非零范围 ${LIMITS.idleAlertMs.min}–${LIMITS.idleAlertMs.max}）；绝不因静默强杀进程。`
+          : `Emit one neutral still-running reminder when a background command or coding agent has no new output for this duration (defaults to ${LIMITS.idleAlertMs.default} ms / 10 minutes, 0 disables, non-zero range ${LIMITS.idleAlertMs.min}–${LIMITS.idleAlertMs.max}); never kills processes on silence.`,
+        { minimum: 0, maximum: LIMITS.idleAlertMs.max }),
       'worlds.workspace.loginShell': field('boolean', zh ? '使用登录 Shell（loginShell）' : 'Use Login Shell',
         zh
           ? 'Linux 下执行 script 时是否使用 -lc 加载登录态 PATH 环境（关闭则使用 -c）。'

@@ -592,3 +592,110 @@ test('persistent store save failure backs off instead of hot-looping notice deli
   assert.ok(errors >= 1 && errors <= 2, `expected 1-2 backed-off save errors in 1.2s, got ${errors}`);
   assert.equal(notifies, 0);
 });
+
+test('CommandJobs stall watchdog alerts once per silence, resets on non-empty output, and cleans timers', async t => {
+  const { root: dir, after } = tempArea(t);
+  const stalls = [];
+  const completions = [];
+  const jobs = new CommandJobs({
+    directory: dir,
+    idleAlertMs: 120,
+    notify: entry => { completions.push(entry); return true; },
+    onStall: snapshot => { stalls.push(snapshot); },
+  });
+  after(() => jobs.close());
+
+  let emit;
+  const work = Promise.withResolvers();
+  const started = await jobs.run({ command: 'node', preview: 'silent-worker' }, 0, undefined, (_signal, onChunk) => {
+    emit = onChunk;
+    return work.promise;
+  });
+  assert.equal(started.stalled, undefined);
+  assert.ok(Number.isInteger(started.idleMs) && started.idleMs >= 0);
+
+  // Empty chunk must not reset silence timer; after idleAlertMs exactly one stall fires
+  await sleep(50);
+  emit(Buffer.alloc(0));
+  await until(t, () => stalls.length === 1);
+  assert.equal(stalls[0].id, started.id);
+  assert.equal(stalls[0].state, 'running');
+  assert.equal(stalls[0].stalled, true);
+  assert.equal(stalls[0].stalledCount, 1);
+  assert.ok(stalls[0].idleMs >= 120);
+
+  // Remains quiet -> no duplicate stall alerts in the same silent period
+  await sleep(160);
+  assert.equal(stalls.length, 1);
+
+  const runningRead = jobs.operate({ action: 'read', id: started.id });
+  assert.equal(runningRead.stalled, true);
+  assert.ok(runningRead.idleMs >= 120);
+
+  // Non-empty output clears stalled flag and re-arms watchdog for a second silent period
+  emit(Buffer.from('progress-line\n'));
+  const resetRead = jobs.operate({ action: 'read', id: started.id });
+  assert.equal(resetRead.stalled, undefined);
+  assert.ok(resetRead.idleMs < 120);
+
+  await until(t, () => stalls.length === 2);
+  assert.equal(stalls[1].stalledCount, 2);
+
+  // Finishing delivers completion cleanly and clears watchdog
+  work.resolve({ code: 0, output: 'done' });
+  await until(t, () => completions.length === 1);
+  assert.equal(completions[0].state, 'completed');
+  const finalRead = jobs.operate({ action: 'read', id: started.id });
+  assert.equal(finalRead.stalled, undefined);
+  assert.equal(finalRead.idleMs, undefined);
+
+  // Inline completion within waitMs must never fire onStall even if silent past idleAlertMs
+  const inlineRes = await jobs.run({ command: 'node', preview: 'inline' }, 400, undefined, async () => {
+    await sleep(180);
+    return { code: 0 };
+  });
+  assert.deepEqual(inlineRes, { code: 0 });
+  assert.equal(stalls.length, 2);
+
+  // Continuous non-empty chunks spaced below idleAlertMs keep resetting the timer without firing onStall
+  let chattyEmit;
+  const chattyWork = Promise.withResolvers();
+  const chatty = await jobs.run({ command: 'node', preview: 'chatty' }, 0, undefined, (_signal, onChunk) => {
+    chattyEmit = onChunk;
+    return chattyWork.promise;
+  });
+  for (let i = 0; i < 4; i++) {
+    await sleep(60);
+    chattyEmit(Buffer.from(`tick-${i}\n`));
+  }
+  assert.equal(stalls.length, 2);
+  assert.equal(jobs.operate({ action: 'read', id: chatty.id }).stalled, undefined);
+  chattyWork.resolve({ code: 0 });
+  await until(t, () => completions.some(c => c.id === chatty.id));
+  assert.equal(stalls.length, 2);
+
+  // Closing before idleAlertMs cancels pending watchdog without leaking callbacks
+  const closingWork = Promise.withResolvers();
+  await jobs.run({ command: 'node', preview: 'close-early' }, 0, undefined, () => closingWork.promise);
+  await sleep(30);
+  closingWork.resolve({ code: 0 });
+  await jobs.close();
+  await sleep(180);
+  assert.equal(stalls.length, 2);
+  assert.equal(jobs.running.size, 0);
+
+  // idleAlertMs: 0 disables stall alerts
+  const disabledStalls = [];
+  const disabledJobs = new CommandJobs({
+    directory: tempArea(t).root,
+    idleAlertMs: 0,
+    onStall: s => disabledStalls.push(s),
+  });
+  after(() => disabledJobs.close());
+  const dWork = Promise.withResolvers();
+  await disabledJobs.run({ command: 'node', preview: 'no-alert' }, 0, undefined, () => dWork.promise);
+  await sleep(160);
+  dWork.resolve({ code: 0 });
+  await disabledJobs.close();
+  assert.equal(disabledStalls.length, 0);
+});
