@@ -11,9 +11,9 @@ const READ_FLAGS = constants.O_RDONLY | NOFOLLOW;
 const MAX_LINE_BYTES = 8 * 1024 * 1024;
 const MAX_EDIT_BYTES = 8 * 1024 * 1024;
 const ALLOWED_ENV = new Set(['PATH', 'HOME', 'LANG', 'LC_ALL', 'NODE_NO_WARNINGS', 'LANE_ROOT', 'HOSTNAME', 'TERM', 'TZ', 'SYSTEMROOT', 'WINDIR']);
-const SECRET_KEY_RE = /(?:API_?KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|PRIVATE|COOKIE|BEARER|DATABASE_URL|CORTICO_)/i;
-const SECRET_VAL_RE = /(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|\bsk-[A-Za-z0-9_-]{8,}|\b(?:ghp|gho|ghs|ghu)_[A-Za-z0-9]{8,}|\bAKIA[0-9A-Z]{12,}|\bAIza[0-9A-Z_-]{16,}|\beyJ[A-Za-z0-9_-]{8,}\.eyJ)/i;
-const WIN_RESERVED_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
+const SECRET_KEY_RE = /(?:API_?KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|PRIVATE|COOKIE|BEARER|DATABASE_URL|CORTICO_|AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN|(?:^|_)PAT(?:_|$))/i;
+const SECRET_VAL_RE = /(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|\bsk-[A-Za-z0-9_-]{8,}|\b(?:ghp|gho|ghs|ghu)_[A-Za-z0-9]{8,}|\bgithub_pat_[A-Za-z0-9_]{8,}|\bxox[baprs]-[A-Za-z0-9-]{8,}|\b(?:AKIA|ASIA)[0-9A-Z]{12,}|\bAIza[0-9A-Za-z_-]{16,}|\beyJ[A-Za-z0-9_-]{8,}\.eyJ|\bBearer\s+[A-Za-z0-9._~+/=-]{8,})/i;
+const WIN_RESERVED_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\s*(?:\.|$))/i;
 
 const isInside = (root, target) => {
   const rel = relative(root, target);
@@ -25,6 +25,7 @@ const makeErr = (code, msg) => Object.assign(new Error(`${code}: ${msg}`), { cod
 function winPathInvalid(p) {
   if (process.platform !== 'win32') return false;
   if (/^[A-Za-z]:(?![\\/])/.test(p)) return true;
+  if (/^[\\/]{2}[.?](?:[\\/]|$)/.test(p)) return true;
   const parsed = win32.parse(p);
   if (/^[A-Za-z]:$/.test(parsed.root) || parsed.root.startsWith('\\\\.\\')) return true;
   return p.slice(parsed.root.length).split(/[\\/]+/).filter(Boolean)
@@ -45,11 +46,27 @@ export function scrubAndVerifyEnv(envObj = process.env) {
 
 async function canonicalNearest(target, seen = new Set()) {
   try { return await realpath(target); } catch (err) {
+    if (err?.code === 'ERR_ACCESS_DENIED') {
+      throw makeErr('WORKSPACE_PATH_OUTSIDE', 'path escapes permitted sandbox root');
+    }
     if (err?.code === 'ENOENT') {
-      const link = await lstat(target).catch(() => null);
+      let link = null;
+      try {
+        link = await lstat(target);
+      } catch (lstatErr) {
+        if (lstatErr?.code === 'ERR_ACCESS_DENIED') {
+          throw makeErr('WORKSPACE_PATH_OUTSIDE', 'path escapes permitted sandbox root');
+        }
+      }
       if (link?.isSymbolicLink() && !seen.has(target) && seen.size < 32) {
         seen.add(target);
-        return canonicalNearest(resolve(dirname(target), await readlink(target)), seen);
+        const linkTarget = await readlink(target).catch(readErr => {
+          if (readErr?.code === 'ERR_ACCESS_DENIED') {
+            throw makeErr('WORKSPACE_PATH_OUTSIDE', 'path escapes permitted sandbox root');
+          }
+          throw readErr;
+        });
+        return canonicalNearest(resolve(dirname(target), linkTarget), seen);
       }
     } else if (err?.code !== 'ENOTDIR') throw err;
     const parent = dirname(target);
@@ -107,10 +124,31 @@ export function createLaneRunner({ laneRoot, mode = 'sandbox' } = {}) {
     }
     const candidate = trimmed ? (isAbsolute(trimmed) ? resolve(trimmed) : resolve(realRoot, trimmed)) : realRoot;
     if (!isInside(realRoot, candidate)) throw makeErr('WORKSPACE_PATH_OUTSIDE', `path "${rawPath}" outside LANE_ROOT`);
-    if (!allowRoot && relative(realRoot, candidate) === '') throw makeErr('WORKSPACE_INVALID_PATH', 'cannot target root directly');
+    const relCandidate = relative(realRoot, candidate);
+    if (!allowRoot && relCandidate === '') throw makeErr('WORKSPACE_INVALID_PATH', 'cannot target root directly');
+    if (relCandidate) {
+      let cur = realRoot;
+      for (const seg of relCandidate.split(sep).filter(Boolean)) {
+        cur = join(cur, seg);
+        let st;
+        try {
+          st = await lstat(cur);
+        } catch (err) {
+          if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') break;
+          if (err?.code === 'ERR_ACCESS_DENIED') throw makeErr('WORKSPACE_PATH_OUTSIDE', 'access denied inside LANE_ROOT');
+          throw err;
+        }
+        if (st.isSymbolicLink()) {
+          throw makeErr('WORKSPACE_PATH_OUTSIDE', `symbolic link "${rawPath}" rejected inside LANE_ROOT`);
+        }
+      }
+    }
     const real = await canonicalNearest(candidate);
     if (winPathInvalid(real) || !isInside(realRoot, real) || hasGitSegment(relative(realRoot, real))) {
       throw makeErr('WORKSPACE_PATH_OUTSIDE', `resolved path "${rawPath}" escapes LANE_ROOT or touches .git`);
+    }
+    if (!allowRoot && relative(realRoot, real) === '') {
+      throw makeErr('WORKSPACE_PATH_OUTSIDE', `resolved path "${rawPath}" targets LANE_ROOT`);
     }
     return real;
   }

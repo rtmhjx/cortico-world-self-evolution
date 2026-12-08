@@ -180,9 +180,10 @@ function hostPath(cfg, key, fallback) {
 const samePathName = (a, b) => Boolean(a) && Boolean(b) && relative(resolve(a), resolve(b)) === '';
 
 // Deployment roots are read+write guarded unless the operator opts out. The
-// current root, the package directory and subagent worktrees stay reachable
-// inside the guarded root that contains them; a deeper guarded root (for
-// example <botDir>/memory) still wins over an exemption on its parent.
+// current root, the built-in SKILL.md manual inside packageDir, and subagent
+// worktrees stay reachable inside the guarded root that contains them; a deeper
+// guarded root (for example <botDir>/memory) still wins over an exemption on
+// its parent.
 function deploymentGuardPaths({ botDir, dataDir, packageDir, root, jobsDir }) {
   const guardedPaths = [];
   if (botDir) {
@@ -196,7 +197,8 @@ function deploymentGuardPaths({ botDir, dataDir, packageDir, root, jobsDir }) {
   }
   if (dataDir) guardedPaths.push(dataDir);
   if (packageDir) guardedPaths.push(packageDir);
-  const guardedExemptPaths = [root, packageDir, jobsDir ? join(jobsDir, 'worktrees') : ''].filter(Boolean);
+  const builtinSkill = packageDir ? join(packageDir, 'skills', 'workspace', 'SKILL.md') : '';
+  const guardedExemptPaths = [root, builtinSkill, jobsDir ? join(jobsDir, 'worktrees') : ''].filter(Boolean);
   return { guardedPaths, guardedExemptPaths };
 }
 
@@ -276,6 +278,7 @@ export function settings(ctx) {
     root,
     botDir,
     packageDir,
+    unrestricted,
     permissions,
     guardedPaths,
     guardedExemptPaths,

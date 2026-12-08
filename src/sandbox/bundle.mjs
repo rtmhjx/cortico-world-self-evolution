@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { copyFile, lstat, mkdir, readdir, readFile, readlink, realpath, rm, writeFile } from 'node:fs/promises';
-import { devNull } from 'node:os';
+import { copyFile, cp, lstat, mkdir, mkdtemp, readdir, readFile, readlink, realpath, rm, writeFile } from 'node:fs/promises';
+import { devNull, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { normalizeSpawnEnv } from '../runtime/env.mjs';
@@ -11,22 +11,117 @@ import { findExecutable } from '../runtime/subagent-adapters.mjs';
 
 const execFileAsync = promisify(execFile);
 const MAX_REPORT_BYTES = 64 * 1024;
+const EMPTY_TREE_HASH = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 const sha256Buf = buf => createHash('sha256').update(buf).digest('hex');
 
 function makeGitEnv(processEnv = process.env) {
   return normalizeSpawnEnv(processEnv, undefined, {
     stripGit: true,
-    extra: { LC_ALL: 'C', LANG: 'C.UTF-8', GIT_TERMINAL_PROMPT: '0' },
+    extra: {
+      LC_ALL: 'C',
+      LANG: 'C.UTF-8',
+      GIT_TERMINAL_PROMPT: '0',
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_CONFIG_GLOBAL: devNull,
+      GIT_CONFIG_SYSTEM: devNull,
+      GIT_ATTR_NOSYSTEM: '1',
+    },
   });
 }
 
 async function runGit(gitExe, cwd, args, gitEnv) {
   const { stdout = '' } = await execFileAsync(
     gitExe,
-    ['--no-optional-locks', '-c', `core.hooksPath=${devNull}`, '-c', 'core.fsmonitor=false', ...args],
+    [
+      '--no-optional-locks',
+      '-c', `core.hooksPath=${devNull}`,
+      '-c', 'core.fsmonitor=false',
+      '-c', 'diff.external=false',
+      ...args,
+    ],
     { cwd, env: gitEnv, windowsHide: true, maxBuffer: 32 * 1024 * 1024, timeout: 20_000 },
   );
   return String(stdout);
+}
+
+async function hasSymlinkSegment(rootDir, relPath) {
+  const parts = String(relPath).split(/[\\/]+/).filter(Boolean);
+  let cur = rootDir;
+  for (const part of parts) {
+    cur = join(cur, part);
+    const st = await lstat(cur).catch(() => null);
+    if (!st) return false;
+    if (st.isSymbolicLink()) return true;
+  }
+  return false;
+}
+
+async function assertNoSymlinksRecursive(targetPath) {
+  const st = await lstat(targetPath).catch(() => null);
+  if (!st) return;
+  if (st.isSymbolicLink()) {
+    throw new Error(`WORKSPACE_LANE_UNSAFE_PATCH: symlink inside git metadata (${targetPath})`);
+  }
+  if (st.isDirectory()) {
+    const entries = await readdir(targetPath, { withFileTypes: true });
+    for (const entry of entries) {
+      await assertNoSymlinksRecursive(join(targetPath, entry.name));
+    }
+  }
+}
+
+async function withCleanGitContext(realWork, baselineGitDir, fn, gitEnv) {
+  const srcGitDir = baselineGitDir || join(realWork, '.git');
+  const srcStat = await lstat(srcGitDir).catch(() => null);
+  if (!srcStat || srcStat.isSymbolicLink() || !srcStat.isDirectory()) {
+    throw new Error('WORKSPACE_LANE_UNSAFE_PATCH: git metadata directory is missing or symlinked');
+  }
+  if (!baselineGitDir) {
+    for (const sub of ['HEAD', 'refs', 'packed-refs', 'objects']) {
+      await assertNoSymlinksRecursive(join(srcGitDir, sub));
+    }
+    const altStat = await lstat(join(srcGitDir, 'objects', 'info', 'alternates')).catch(() => null);
+    if (altStat) {
+      throw new Error('WORKSPACE_LANE_UNSAFE_PATCH: git alternates are forbidden in untrusted lane');
+    }
+  }
+
+  const tmpRoot = await mkdtemp(join(tmpdir(), 'cortico-bundle-git-'));
+  const cleanGitDir = join(tmpRoot, 'git');
+  const tmpIndex = join(tmpRoot, 'index');
+  try {
+    await mkdir(cleanGitDir, { recursive: true, mode: 0o700 });
+    const cleanConfig = [
+      '[core]',
+      '\trepositoryformatversion = 0',
+      '\tfilemode = true',
+      '\tbare = false',
+      `\thooksPath = ${devNull}`,
+      '\tfsmonitor = false',
+      '\tautocrlf = false',
+      '[diff]',
+      '\texternal = false',
+      '',
+    ].join('\n');
+    await writeFile(join(cleanGitDir, 'config'), cleanConfig, { mode: 0o600 });
+    for (const entry of ['HEAD', 'refs', 'packed-refs']) {
+      const srcEntry = join(srcGitDir, entry);
+      const st = await lstat(srcEntry).catch(() => null);
+      if (st) {
+        await cp(srcEntry, join(cleanGitDir, entry), { recursive: true, dereference: false });
+      }
+    }
+    const isolatedEnv = {
+      ...gitEnv,
+      GIT_DIR: cleanGitDir,
+      GIT_OBJECT_DIRECTORY: join(srcGitDir, 'objects'),
+      GIT_WORK_TREE: realWork,
+      GIT_INDEX_FILE: tmpIndex,
+    };
+    return await fn(isolatedEnv);
+  } finally {
+    await rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+  }
 }
 
 export function buildManifestCore({
@@ -117,6 +212,7 @@ async function readSandboxSelfReports(workDir, explicitReports = [], secretValue
 export async function generateLaneBundle({
   laneDir,
   workDir,
+  baselineGitDir,
   laneId,
   baseCommit,
   engineInfo,
@@ -137,12 +233,21 @@ export async function generateLaneBundle({
   const gitExe = await findExecutable('git', gitEnv, false);
   if (!gitExe) throw new Error('WORKSPACE_SANDBOX_GIT_REQUIRED: git binary is required to build lane bundle');
 
-  await runGit(gitExe, realWork, ['add', '-A', '--', '.'], gitEnv);
-  const [patchText, statusZ, shortstat] = await Promise.all([
-    runGit(gitExe, realWork, ['diff', '--cached', '--binary', '--no-ext-diff', 'HEAD'], gitEnv),
-    runGit(gitExe, realWork, ['diff', '--cached', '--name-status', '-z', '--no-renames', 'HEAD'], gitEnv),
-    runGit(gitExe, realWork, ['diff', '--cached', '--shortstat', 'HEAD'], gitEnv),
-  ]);
+  const { patchText, statusZ, shortstat } = await withCleanGitContext(realWork, baselineGitDir, async isolatedEnv => {
+    const hasHead = await runGit(gitExe, realWork, ['rev-parse', '--verify', '--quiet', 'HEAD'], isolatedEnv)
+      .then(out => out.trim(), () => '');
+    const baseRef = hasHead ? 'HEAD' : EMPTY_TREE_HASH;
+    if (hasHead) {
+      await runGit(gitExe, realWork, ['read-tree', 'HEAD'], isolatedEnv);
+    }
+    await runGit(gitExe, realWork, ['add', '-A', '--', '.'], isolatedEnv);
+    const [pText, sZ, sStat] = await Promise.all([
+      runGit(gitExe, realWork, ['diff', '--cached', '--binary', '--no-ext-diff', '--no-textconv', baseRef], isolatedEnv),
+      runGit(gitExe, realWork, ['diff', '--cached', '--name-status', '-z', '--no-renames', baseRef], isolatedEnv),
+      runGit(gitExe, realWork, ['diff', '--cached', '--shortstat', baseRef], isolatedEnv),
+    ]);
+    return { patchText: pText, statusZ: sZ, shortstat: sStat };
+  }, gitEnv);
 
   const tokens = statusZ.split('\0').filter(Boolean);
   const files = [];
@@ -156,8 +261,11 @@ export async function generateLaneBundle({
         const st = await lstat(target).catch(() => null);
         if (st?.isSymbolicLink()) {
           fileHash = `symlink:${sha256Buf(Buffer.from(await readlink(target), 'utf8'))}`;
-        } else if (st?.isFile()) {
-          fileHash = sha256Buf(await readFile(target));
+        } else if (st?.isFile() && !(await hasSymlinkSegment(realWork, relPath))) {
+          const realParent = await realpath(dirname(target)).catch(() => null);
+          if (realParent && isInside(realWork, realParent)) {
+            fileHash = sha256Buf(await readFile(target));
+          }
         }
       }
     }
@@ -169,12 +277,21 @@ export async function generateLaneBundle({
   for (const item of exportedArtifacts) {
     const relSrc = typeof item === 'string' ? item : item?.path;
     const relOut = typeof item === 'string' ? item : (item?.name || item?.path);
-    if (!relSrc || !relOut || isAbsolute(relSrc) || isAbsolute(relOut)) continue;
+    if (!relSrc || !relOut || relSrc.includes('\0') || relOut.includes('\0') || isAbsolute(relSrc) || isAbsolute(relOut)) continue;
+    const srcParts = relSrc.split(/[\\/]+/).filter(Boolean);
+    const outParts = relOut.split(/[\\/]+/).filter(Boolean);
+    if (srcParts.includes('..') || outParts.includes('..') || srcParts.some(s => s.toLowerCase() === '.git') || outParts.some(s => s.toLowerCase() === '.git')) {
+      continue;
+    }
     const src = resolve(realWork, relSrc);
     const dst = resolve(artifactsDir, relOut);
     if (!isInside(realWork, src) || !isInside(artifactsDir, dst)) continue;
+    if (await hasSymlinkSegment(realWork, relSrc)) continue;
+    const realSrcParent = await realpath(dirname(src)).catch(() => null);
+    if (!realSrcParent || !isInside(realWork, realSrcParent)) continue;
     const st = await lstat(src).catch(() => null);
     if (!st || st.isSymbolicLink() || !st.isFile()) continue;
+    if (await hasSymlinkSegment(artifactsDir, relOut)) continue;
     await mkdir(dirname(dst), { recursive: true });
     await copyFile(src, dst);
     artifacts.push({ path: relative(artifactsDir, dst).split(sep).join('/'), sha256: sha256Buf(await readFile(dst)) });

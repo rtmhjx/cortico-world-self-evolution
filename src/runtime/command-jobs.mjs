@@ -4,7 +4,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { DEFAULT_WAIT_LIMIT, LIMITS, validIdleAlert, validWaitLimit } from '../config.mjs';
 import { JobStore } from './job-store.mjs';
 import { createCapture } from './output.mjs';
-import { jobPreview } from './redact.mjs';
+import { jobPreview, redactSecrets } from './redact.mjs';
 
 const entryKind = entry => (entry?.subagent ? 'subagent' : 'job');
 const defaultPinned = entry => Boolean(entry.subagent?.worktree && !entry.subagent.cleaned);
@@ -62,7 +62,7 @@ export class CommandJobs {
     if (entry.state === 'running') {
       const active = this.running.get(entry.id);
       receipt.outputBytes = active?.capture.bytes ?? 0;
-      receipt.outputTail = active?.capture.tailText() ?? '';
+      receipt.outputTail = redactSecrets(active?.capture.tailText() ?? '', this.secretValues);
       if (active) {
         receipt.idleMs = Math.max(0, Date.now() - active.lastOutputAt);
         if (active.stalledNotified) receipt.stalled = true;
@@ -73,7 +73,7 @@ export class CommandJobs {
         : 'Completion notifications are disabled. Read this job later for its result.';
     } else if (entry.outputBytes !== undefined) {
       receipt.outputBytes = entry.outputBytes;
-      if (entry.outputTail !== undefined) receipt.outputTail = entry.outputTail;
+      if (entry.outputTail !== undefined) receipt.outputTail = redactSecrets(entry.outputTail, this.secretValues);
     }
     return receipt;
   }
@@ -172,6 +172,18 @@ export class CommandJobs {
       const { output: _dropped, ...rest } = result;
       storedResult = rest;
     }
+    if (storedResult && typeof storedResult === 'object') {
+      storedResult = { ...storedResult };
+      if (typeof storedResult.output === 'string') {
+        storedResult.output = redactSecrets(storedResult.output, this.secretValues);
+      }
+      if (typeof storedResult.error === 'string') {
+        storedResult.error = redactSecrets(storedResult.error, this.secretValues);
+      }
+      if (typeof storedResult.diagnostic === 'string') {
+        storedResult.diagnostic = redactSecrets(storedResult.diagnostic, this.secretValues);
+      }
+    }
     const next = {
       ...current,
       result: storedResult,
@@ -179,10 +191,10 @@ export class CommandJobs {
       state: terminalState(result, this.closing),
       ...(result.oomKilled === true && { oomKilled: true }),
       ...(result.suspectedOom === true && { suspectedOom: true }),
-      ...(typeof result.diagnostic === 'string' && { diagnostic: result.diagnostic }),
+      ...(typeof storedResult?.diagnostic === 'string' && { diagnostic: storedResult.diagnostic }),
       endedAt: Date.now(),
       outputBytes: capture.bytes,
-      ...(current.subagent && { outputTail: capture.tailText() }),
+      ...(current.subagent && { outputTail: redactSecrets(capture.tailText(), this.secretValues) }),
       ...((this.notify || this.closing) && { noticeAttempts: 0 }),
     };
     this.store.save(next);

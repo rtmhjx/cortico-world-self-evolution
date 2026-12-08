@@ -9,9 +9,9 @@ const SECRET_PATTERNS = [
   [/\bsk-[A-Za-z0-9_-]{8,}/g, '[redacted]'],
   [/\b(?:ghp|gho|ghs|ghu)_[A-Za-z0-9]{8,}/g, '[redacted]'],
   [/\bgithub_pat_[A-Za-z0-9_]{8,}/g, '[redacted]'],
-  [/\bAKIA[0-9A-Z]{12,}/g, '[redacted]'],
+  [/\b(?:AKIA|ASIA)[0-9A-Z]{12,}/g, '[redacted]'],
   [/\bAIza[0-9A-Za-z_-]{16,}/g, '[redacted]'],
-  [/\bxox[abp]-[A-Za-z0-9-]{8,}/g, '[redacted]'],
+  [/\bxox[baprs]-[A-Za-z0-9-]{8,}/g, '[redacted]'],
   [/\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g, '[redacted]'],
   [/\b(api[_-]?key|token|secret|password|passwd|pwd)\s*=\s*[^\s,;]+/gi, '$1=[redacted]'],
 ];
@@ -20,12 +20,22 @@ const IGNORED_ENV_KEYS = new Set([
   'PATH', 'HOME', 'SHELL', 'LANG', 'LC_ALL', 'TERM', 'PWD', 'USER', 'LOGNAME', 'TZ', 'NODE_ENV',
 ]);
 
-function stripEnvQuotes(val) {
+function parseEnvValue(val) {
   const s = val.trim();
-  if (s.length >= 2 && ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'")))) {
-    return s.slice(1, -1);
+  if (!s || s.startsWith('#')) return '';
+  if (s[0] === '"' || s[0] === "'") {
+    const quote = s[0];
+    let end = -1;
+    for (let i = 1; i < s.length; i++) {
+      if (quote === '"' && s[i] === '\\') { i++; continue; }
+      if (s[i] === quote) { end = i; break; }
+    }
+    if (end !== -1) {
+      const rest = s.slice(end + 1).trim();
+      if (!rest || rest.startsWith('#')) return s.slice(1, end);
+    }
   }
-  return s;
+  return s.replace(/\s+#.*$/, '').trim();
 }
 
 function parseEnvValuesFromText(content, minLength, out) {
@@ -37,7 +47,7 @@ function parseEnvValuesFromText(content, minLength, out) {
     if (eqIdx <= 0) continue;
     const key = stripped.slice(0, eqIdx).trim();
     if (!key || IGNORED_ENV_KEYS.has(key.toUpperCase())) continue;
-    const value = stripEnvQuotes(stripped.slice(eqIdx + 1));
+    const value = parseEnvValue(stripped.slice(eqIdx + 1));
     if (value.length < minLength) continue;
     if (value === 'true' || value === 'false') continue;
     out.add(value);

@@ -179,10 +179,35 @@ test('T-engine-5: Tier C requires explicit opt-in, emits --permission without ch
   assert.ok(!spec.args.includes('--allow-child-process'));
   assert.equal(spec.env.OPENAI_API_KEY, undefined);
 
-  for (const badFlag of ['--allow-child-process', '--allow-fs-read=/', '--import=./evil.mjs', '--require', '-r']) {
+  for (const badFlag of ['--allow-child-process', '--allow-fs-read=/', '--import=./evil.mjs', '--require', '-r', '-r./evil.js', '--inspect=9229', '--inspect-brk', '--debug-port=9229', '--watch']) {
     assert.throws(
       () => buildSandboxSpawnSpec(selected, { laneDir: '/tmp/l1/work', args: [badFlag, 'a.mjs'] }),
       /WORKSPACE_SANDBOX_UNSAFE_FLAG/,
     );
   }
+});
+
+test('T-engine-6: buildSandboxSpawnSpec blocks unsafe extraRoBinds, colon specs, image flags, and tmpfs option injection', () => {
+  for (const badBind of ['/bot/.env', '/bot/.env.local', '/run/podman/podman.sock', '/tmp/x:/etc:rw', '/', '/etc/passwd', '/home/tina/.ssh/id_rsa']) {
+    assert.throws(
+      () => buildSandboxSpawnSpec('docker', { laneDir: '/tmp/l1/work', extraRoBinds: [badBind] }),
+      /WORKSPACE_SANDBOX_UNSAFE_MOUNT/,
+    );
+  }
+  assert.throws(
+    () => buildSandboxSpawnSpec('podman', { laneDir: '/tmp/l1/work', image: '--privileged' }),
+    /WORKSPACE_SANDBOX_UNSAFE_MOUNT/,
+  );
+  assert.throws(
+    () => buildSandboxSpawnSpec('docker', { laneDir: '/tmp/l1/work', tmpfsSize: '128m,exec' }),
+    /WORKSPACE_SANDBOX_UNSAFE_MOUNT/,
+  );
+  assert.throws(
+    () => buildSandboxSpawnSpec('docker', { laneDir: '/tmp/l1/work', memory: '1g --privileged' }),
+    /WORKSPACE_SANDBOX_UNSAFE_MOUNT/,
+  );
+  assert.throws(
+    () => buildSandboxSpawnSpec('docker', { laneDir: '/tmp/l1/work', pidsLimit: -1 }),
+    /WORKSPACE_SANDBOX_UNSAFE_MOUNT/,
+  );
 });

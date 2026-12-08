@@ -46,6 +46,7 @@ export function createPolicy(options = {}) {
     root,
     botDir,
     packageDir: options.packageDir ?? '',
+    unrestricted,
     permissions: perms,
     guardedPaths,
     guardedExemptPaths,

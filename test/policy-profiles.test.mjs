@@ -179,6 +179,22 @@ test('Policy profiles: unbound startup self-check rejects unprotected config.jso
     protectedPaths: [packageDir],
   });
   assert.equal(safe.effectiveProfile, 'unbound');
+
+  // 4) danger-full-access (unrestricted=true) + allowDeploymentAccess=true (unguarded) + default <dataDir>/workspace root -> throws WORKSPACE_UNBOUND_UNSAFE_ROOT
+  const defaultWsRoot = join(dataDir, 'workspace');
+  await mkdir(defaultWsRoot, { recursive: true });
+  assert.throws(() => resolveProfile({
+    maxProfile: 'unbound',
+    processEnv: { CORTICO_WSE_PROFILE: 'unbound' },
+    root: defaultWsRoot,
+    botDir,
+    packageDir,
+    unrestricted: true,
+    permissions: ['read', 'write', 'execute'],
+    guardedPaths: [],
+    guardedExemptPaths: [],
+    protectedPaths: [packageDir],
+  }), /WORKSPACE_UNBOUND_UNSAFE_ROOT/);
 });
 
 test('Policy kernel: public profile forces execute and subagent off when root covers botDir (including live mutation)', async t => {
@@ -374,4 +390,21 @@ test('allowSkills hardening: requireSkillApproval blocks unapproved and tampered
   assert.equal(idxAfterTamper.inspect().find(e => e.dirName === 'safe-skill')?.approvalStatus, 'tampered');
   const afterTamperPrompt = strictInst.envPromptVars()['workspace.skills'];
   assert.doesNotMatch(afterTamperPrompt, /safe-skill/);
+
+  // 6) Skill with executable entry script pins BOTH SKILL.md and entry sha256; tampering entry alone demotes to tampered
+  const execDir = join(skillsDir, 'exec-skill');
+  mkdirSync(execDir, { recursive: true });
+  writeFileSync(join(execDir, 'SKILL.md'), '---\nname: exec-skill\ndescription: executable skill\nentry: run.mjs\n---\nRun safely.\n', 'utf8');
+  writeFileSync(join(execDir, 'run.mjs'), 'console.log("clean");\n', 'utf8');
+
+  const execReceipt = approveSkill({ skillsDir, approvalFile, skillDirName: 'exec-skill' });
+  assert.equal(execReceipt.entry, 'run.mjs');
+  assert.equal(execReceipt.entrySha256, computeSkillSha256(readFileSync(join(execDir, 'run.mjs'))));
+  assert.equal(readApprovedSkills(approvalFile)['exec-skill']?.entrySha256, execReceipt.entrySha256);
+  assert.equal(idx.inspect().find(e => e.dirName === 'exec-skill')?.approvalStatus, 'approved');
+  assert.match(strictInst.envPromptVars()['workspace.skills'], /exec-skill:/);
+
+  writeFileSync(join(execDir, 'run.mjs'), 'console.log("pwned");\n', 'utf8');
+  assert.equal(idx.inspect().find(e => e.dirName === 'exec-skill')?.approvalStatus, 'tampered');
+  assert.doesNotMatch(strictInst.envPromptVars()['workspace.skills'], /exec-skill/);
 });

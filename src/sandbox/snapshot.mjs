@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { constants } from 'node:fs';
-import { chmod, copyFile, lstat, mkdir, readdir, realpath, stat, symlink } from 'node:fs/promises';
+import { chmod, copyFile, lstat, mkdir, readdir, realpath, rm, stat, symlink } from 'node:fs/promises';
 import { devNull } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
@@ -13,8 +13,31 @@ const execFileAsync = promisify(execFile);
 function makeGitEnv(processEnv = process.env) {
   return normalizeSpawnEnv(processEnv, undefined, {
     stripGit: true,
-    extra: { LC_ALL: 'C', LANG: 'C.UTF-8', GIT_TERMINAL_PROMPT: '0' },
+    extra: {
+      LC_ALL: 'C',
+      LANG: 'C.UTF-8',
+      GIT_TERMINAL_PROMPT: '0',
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_CONFIG_GLOBAL: devNull,
+      GIT_CONFIG_SYSTEM: devNull,
+    },
   });
+}
+
+async function hasSymlinkParent(rootDir, relPath) {
+  const parts = String(relPath).split('/').filter(Boolean);
+  let cur = rootDir;
+  for (let i = 0; i < parts.length - 1; i++) {
+    cur = join(cur, parts[i]);
+    const pst = await lstat(cur).catch(() => null);
+    if (!pst) return 'missing_in_working_tree';
+    if (pst.isSymbolicLink()) {
+      const target = await canonical(cur).catch(() => null);
+      return !target || !isInside(rootDir, target) ? 'symlink_outside_root' : 'parent_symlink';
+    }
+    if (!pst.isDirectory()) return 'not_directory';
+  }
+  return null;
 }
 
 async function runGit(gitExe, cwd, args, gitEnv, signal) {
@@ -63,6 +86,7 @@ async function collectPlainFiles(rootDir, currentDir = rootDir, files = [], skip
 export async function createTrackedSnapshot({
   sourceRoot,
   laneWorkDir,
+  baselineGitDir,
   processEnv = process.env,
   signal,
 } = {}) {
@@ -116,9 +140,19 @@ export async function createTrackedSnapshot({
       skipped.push({ path: rel, reason: 'path_escape' });
       continue;
     }
+    const parentProb = await hasSymlinkParent(realSource, rel);
+    if (parentProb) {
+      skipped.push({ path: rel, reason: parentProb });
+      continue;
+    }
     const st = await lstat(srcPath).catch(() => null);
     if (!st) {
       skipped.push({ path: rel, reason: 'missing_in_working_tree' });
+      continue;
+    }
+    const realParent = await realpath(dirname(srcPath)).catch(() => null);
+    if (!realParent || !isInside(realSource, realParent)) {
+      skipped.push({ path: rel, reason: 'symlink_outside_root' });
       continue;
     }
     const dstPath = resolve(realWork, rel);
@@ -178,12 +212,22 @@ export async function createTrackedSnapshot({
   await runGit(gitExe, realWork, ['commit', '--allow-empty', '-qm', 'lane baseline'], gitEnv, signal);
   const baseCommit = (await runGit(gitExe, realWork, ['rev-parse', 'HEAD'], gitEnv, signal)).trim();
 
+  if (baselineGitDir) {
+    await rm(baselineGitDir, { recursive: true, force: true });
+    await runGit(gitExe, realWork, ['clone', '--bare', '-q', join(realWork, '.git'), baselineGitDir], gitEnv, signal);
+    await runGit(gitExe, baselineGitDir, ['config', 'core.hooksPath', devNull], gitEnv, signal);
+    await runGit(gitExe, baselineGitDir, ['config', 'core.fsmonitor', 'false'], gitEnv, signal);
+    await runGit(gitExe, baselineGitDir, ['config', 'core.autocrlf', 'false'], gitEnv, signal);
+    await runGit(gitExe, baselineGitDir, ['config', 'diff.external', 'false'], gitEnv, signal);
+  }
+
   return {
     laneWorkDir: realWork,
     sourceRoot: realSource,
     isGitSource,
     sourceCommit,
     baseCommit,
+    ...(baselineGitDir ? { baselineGitDir } : {}),
     files: copiedFiles,
     fileCount: copiedFiles.length,
     skipped,

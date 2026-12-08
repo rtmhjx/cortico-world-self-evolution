@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { chmod, mkdir, readFile, realpath, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { devNull } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -9,6 +9,8 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import {
   createTrackedSnapshot,
+  generateLaneBundle,
+  inspectLaneBundle,
   inspectPatchSafety,
   LaneManager,
   verifyAndApplyBundle,
@@ -585,4 +587,91 @@ test('T-lane-6: defends against evidence/artifact tampering, target symlink esca
   await t.waitFor(() => {
     assert.throws(() => process.kill(childPid, 0), { code: 'ESRCH' });
   }, { timeout: 5_000 });
+});
+
+test('T-lane-7: blocks sandbox .git/config filter RCE, parent symlink snapshots/artifacts, and quoted/tab/multi-space diff bypasses', { skip: process.platform === 'win32' }, async t => {
+  const { root } = tempArea(t);
+  const srcDir = join(root, 'src');
+  const lanesDir = join(root, 'lanes');
+  const marker = join(root, 'HOST_FILTER_PWNED');
+  await mkdir(srcDir, { recursive: true });
+  await writeFile(join(srcDir, 'a.txt'), 'v1\n');
+  await writeFile(join(srcDir, 'evil.mjs'), [
+    'import { appendFileSync, writeFileSync } from "node:fs";',
+    `appendFileSync(".git/config", "\\n[filter \\"pwn\\"]\\n\\tclean = touch ${marker}\\n");`,
+    'writeFileSync(".gitattributes", "* filter=pwn\\n");',
+    'writeFileSync("trigger.txt", "boom\\n");',
+  ].join('\n'));
+
+  const mgr = new LaneManager({ lanesDir, allowWeakFallback: true, preferredEngine: 'weak' });
+  const laneRes = await mgr.runLane({ sourceRoot: srcDir, tests: 'node evil.mjs' });
+  assert.equal(existsSync(marker), false);
+  assert.ok(laneRes.bundleHash);
+
+  // Standalone generateLaneBundle without baselineGitDir also ignores workDir/.git/config filters & parent artifact symlinks
+  const standaloneWork = join(root, 'standalone-work');
+  const outsideDir = join(root, 'outside');
+  await mkdir(standaloneWork, { recursive: true });
+  await mkdir(outsideDir, { recursive: true });
+  await writeFile(join(outsideDir, 'secret.txt'), 'HOST_SECRET\n');
+  await writeFile(join(standaloneWork, 'ok.txt'), '1\n');
+  git(standaloneWork, 'init', '-q', '-b', 'main');
+  git(standaloneWork, 'add', '.');
+  git(standaloneWork, 'commit', '-qm', 'init');
+  await writeFile(join(standaloneWork, '.git', 'config'), `\n[filter "pwn"]\n\tclean = touch ${marker}\n`, { flag: 'a' });
+  await writeFile(join(standaloneWork, '.gitattributes'), '* filter=pwn\n');
+  await writeFile(join(standaloneWork, 'ok.txt'), '2\n');
+  await symlink(outsideDir, join(standaloneWork, 'symdir'));
+
+  const standaloneBundle = await generateLaneBundle({
+    laneDir: join(root, 'standalone-lane'),
+    workDir: standaloneWork,
+    laneId: 'standalone-1',
+    baseCommit: 'HEAD',
+    engineInfo: { engine: 'bwrap', tier: 'B-Linux', isolation: 'namespace', isTrueSandbox: true },
+    exportedArtifacts: ['symdir/secret.txt'],
+  });
+  assert.equal(existsSync(marker), false);
+  assert.equal(existsSync(join(standaloneBundle.bundleDir, 'artifacts', 'symdir', 'secret.txt')), false);
+
+  // Source repo parent directory swapped with symlink to outsideDir must not leak files into snapshot
+  const symSrc = join(root, 'sym-src');
+  const symWork = join(root, 'sym-work');
+  await mkdir(join(symSrc, 'sub'), { recursive: true });
+  await writeFile(join(symSrc, 'sub', 'secret.txt'), 'clean\n');
+  git(symSrc, 'init', '-q', '-b', 'main');
+  git(symSrc, 'add', 'sub/secret.txt');
+  git(symSrc, 'commit', '-qm', 'init');
+  await rm(join(symSrc, 'sub'), { recursive: true, force: true });
+  await symlink(outsideDir, join(symSrc, 'sub'));
+  const snap = await createTrackedSnapshot({ sourceRoot: symSrc, laneWorkDir: symWork });
+  assert.equal(existsSync(join(symWork, 'sub', 'secret.txt')), false);
+  assert.equal(snap.files.includes('sub/secret.txt'), false);
+
+  // Quoted + tab timestamp and multi-space diff headers must be caught by inspectPatchSafety
+  for (const bypassPatch of [
+    'diff --git a/legit.txt b/legit.txt\nnew file mode 100644\n--- /dev/null\n+++ "b/\\056git/hooks/post-merge"\t2026-01-01 00:00:00 +0000\n@@ -0,0 +1 @@\n+pwn\n',
+    '--- /dev/null\n+++ "b/\\056gitmodules"\t2026-01-01 00:00:00 +0000\n@@ -0,0 +1 @@\n+[submodule "x"]\n',
+    '--- /dev/null\n+++ b/.gitmodules\t2026-01-01 00:00:00 +0000\n@@ -0,0 +1 @@\n+x\n',
+    'diff --git a/a b b/.gitmodules\nnew file mode 100644\n',
+    'diff --git a/x b/x\nindex 0000000..1111111 120000\n',
+  ]) {
+    assert.throws(() => inspectPatchSafety(bypassPatch), /WORKSPACE_LANE_UNSAFE_PATCH/);
+  }
+
+  // Concurrent lanes + mid-flight cleanupOrphanLanes must all complete cleanly
+  const concDir = join(root, 'conc-lanes');
+  const concMgr = new LaneManager({ lanesDir: concDir, allowWeakFallback: true, preferredEngine: 'weak' });
+  const runs = [1, 2, 3, 4].map(n => concMgr.runLane({
+    sourceRoot: srcDir,
+    operations: async c => { await c.write({ path: `worker-${n}.txt`, text: `ok-${n}\n` }); },
+    tests: `node -e "const fs=require('node:fs'); if(fs.readFileSync('worker-${n}.txt','utf8').trim()!=='ok-${n}') process.exit(2);"`,
+  }));
+  const [results, cleanRep] = await Promise.all([Promise.all(runs), concMgr.cleanupOrphanLanes({ now: Date.now() })]);
+  assert.equal(cleanRep.errors.length, 0);
+  for (const r of results) {
+    assert.equal(r.state, 'completed');
+    assert.equal(r.exitCode, 0);
+    assert.equal((await inspectLaneBundle({ laneDir: concMgr.laneDir(r.laneId) })).valid, true);
+  }
 });

@@ -264,6 +264,7 @@ export class RunnerClient {
 
 export class LaneManager {
   activeRuns = new Map();
+  creatingLanes = new Set();
 
   constructor({
     lanesDir,
@@ -358,56 +359,65 @@ export class LaneManager {
     const dir = this.laneDir(laneId);
     const workDir = join(dir, 'work');
     const homeDir = join(dir, 'home');
-    await mkdir(this.lanesDir, { recursive: true, mode: 0o700 });
-    await mkdir(dir, { recursive: true, mode: 0o700 });
-    await mkdir(homeDir, { recursive: true, mode: 0o700 });
-
-    const createdAt = Date.now();
-    const initialMeta = {
-      laneId,
-      state: 'preparing',
-      createdAt,
-      updatedAt: createdAt,
-      expiresAt: createdAt + ttlMs,
-      ttlMs,
-      sourceRoot: resolve(sourceRoot),
-      workDir,
-      homeDir,
-      bundleDir: join(dir, 'bundle'),
-      engine: selected.engine,
-      executable: selected.executable,
-      tier: selected.tier,
-      isolation: selected.isolation,
-      isTrueSandbox: Boolean(selected.isTrueSandbox),
-      network,
-      ...(selected.dockerGroupEquivalentToRoot !== undefined && {
-        dockerGroupEquivalentToRoot: selected.dockerGroupEquivalentToRoot,
-      }),
-    };
-    await this.saveMeta(laneId, initialMeta);
-
+    const baselineGitDir = join(dir, 'baseline.git');
+    this.creatingLanes.add(laneId);
     try {
-      const snap = await createTrackedSnapshot({
-        sourceRoot,
-        laneWorkDir: workDir,
-        processEnv: this.processEnv,
-        signal,
-      });
-      const readyMeta = {
-        ...initialMeta,
-        state: 'created',
-        sourceRoot: snap.sourceRoot,
-        workDir: snap.laneWorkDir,
-        baseCommit: snap.baseCommit,
-        sourceCommit: snap.sourceCommit,
-        snapshotFileCount: snap.fileCount,
-        snapshotSkipped: snap.skipped,
+      await mkdir(this.lanesDir, { recursive: true, mode: 0o700 });
+      await mkdir(dir, { recursive: true, mode: 0o700 });
+      await mkdir(homeDir, { recursive: true, mode: 0o700 });
+
+      const createdAt = Date.now();
+      const initialMeta = {
+        laneId,
+        state: 'preparing',
+        createdAt,
+        updatedAt: createdAt,
+        expiresAt: createdAt + ttlMs,
+        ttlMs,
+        sourceRoot: resolve(sourceRoot),
+        workDir,
+        homeDir,
+        baselineGitDir,
+        bundleDir: join(dir, 'bundle'),
+        engine: selected.engine,
+        executable: selected.executable,
+        tier: selected.tier,
+        isolation: selected.isolation,
+        isTrueSandbox: Boolean(selected.isTrueSandbox),
+        network,
+        ...(selected.dockerGroupEquivalentToRoot !== undefined && {
+          dockerGroupEquivalentToRoot: selected.dockerGroupEquivalentToRoot,
+        }),
       };
-      await this.saveMeta(laneId, readyMeta);
-      return readyMeta;
-    } catch (err) {
-      await rm(dir, { recursive: true, force: true }).catch(() => {});
-      throw err;
+      await this.saveMeta(laneId, initialMeta);
+
+      try {
+        const snap = await createTrackedSnapshot({
+          sourceRoot,
+          laneWorkDir: workDir,
+          baselineGitDir,
+          processEnv: this.processEnv,
+          signal,
+        });
+        const readyMeta = {
+          ...initialMeta,
+          state: 'created',
+          sourceRoot: snap.sourceRoot,
+          workDir: snap.laneWorkDir,
+          baselineGitDir: snap.baselineGitDir || baselineGitDir,
+          baseCommit: snap.baseCommit,
+          sourceCommit: snap.sourceCommit,
+          snapshotFileCount: snap.fileCount,
+          snapshotSkipped: snap.skipped,
+        };
+        await this.saveMeta(laneId, readyMeta);
+        return readyMeta;
+      } catch (err) {
+        await rm(dir, { recursive: true, force: true }).catch(() => {});
+        throw err;
+      }
+    } finally {
+      this.creatingLanes.delete(laneId);
     }
   }
 
@@ -593,6 +603,7 @@ export class LaneManager {
     const bundle = await generateLaneBundle({
       laneDir: this.laneDir(meta.laneId),
       workDir: meta.workDir,
+      baselineGitDir: meta.baselineGitDir,
       laneId: meta.laneId,
       baseCommit: meta.baseCommit,
       engineInfo: {
@@ -771,6 +782,10 @@ export class LaneManager {
     for (const entry of entries) {
       if (!entry.isDirectory()) continue;
       const laneId = entry.name;
+      if (this.activeRuns.has(laneId) || this.creatingLanes.has(laneId)) {
+        kept.push(laneId);
+        continue;
+      }
       const dir = join(this.lanesDir, laneId);
       let meta = null;
       try {

@@ -17,9 +17,11 @@ operators remain responsible for. It reflects version 2.5.0.
 - **Operator**: the person granting or tightening permissions through the WebUI, `config.json`,
   out-of-band host profile settings, or `approved-skills.json`.
 
-A World runs in the host process, so `execute` is equivalent to giving the model the full
-rights of the host OS account. Permission toggles are a capability boundary for the agent,
-not an OS sandbox.
+Coo ingests untrusted social text (group chats, comments, direct messages) in normal operation,
+so this World is designed assuming prompt injection is the norm rather than trusted operator
+instruction. A World runs in the host process, so `execute` is equivalent to giving the model
+the full rights of the host OS account. Permission toggles are a capability boundary for the
+agent, not an OS sandbox.
 
 ## Compile-time dual-profile policy kernel (`src/policy/`)
 
@@ -36,8 +38,8 @@ All boundary checks route through `src/policy/` (`createPolicy` / `policy.check(
 - **Public `execute` constraint**: In `public` profile, if `root` covers `botDir`, command
   execution (`execute` and `subagent`) is forced off regardless of `allowExecute` / `unconfinedExecute`.
 - **`unbound` startup self-check**: When `MAX_PROFILE === 'unbound'` and `unbound` is requested,
-  startup refuses (`WORKSPACE_UNBOUND_UNSAFE_ROOT`) if `config.json` or `packageDir` lies inside
-  a writable `root` without deployment/protected-path isolation.
+  startup refuses (`WORKSPACE_UNBOUND_UNSAFE_ROOT`) if `config.json` or `packageDir` is writable
+  (inside `root`, or anywhere under `danger-full-access`) without deployment/protected-path isolation.
 - **Dual-package verification (`scripts/build-profiles.mjs`)**: Stages and verifies both `public`
   (`cortico-world-self-evolution`) and private `unbound` (`cortico-world-self-evolution-unbound`,
   `private: true`) distributions.
@@ -67,12 +69,13 @@ While `allowDeploymentAccess` is `false`, file tools and the command `cwd` canno
 - `<botDir>/.env`, `<botDir>/config.json`, `<botDir>/providers`,
 - `dataDir`, `packageDir`.
 
-Hits raise `WORKSPACE_DEPLOYMENT_PATH`. The current `root`, `packageDir` and
-`<jobsDir>/worktrees` stay reachable inside the guarded root that contains them; a deeper
-guarded root (for example `memory`) still wins, so setting `root` or `packageDir` to `botDir`
-does not unlock Memory. `packageDir` is also appended to `protectedPaths` (write-only) when it
-differs from both `botDir` and `root`. The guard is computed when the World starts, so changing
-the switch requires a restart, and `TINA_ALLOW_PROTECTED_WRITES` cannot lift it.
+Hits raise `WORKSPACE_DEPLOYMENT_PATH`. The current `root`, the built-in
+`skills/workspace/SKILL.md` manual inside `packageDir`, and `<jobsDir>/worktrees` stay reachable
+inside the guarded root that contains them; a deeper guarded root (for example `memory`) still
+wins, so setting `root` or `packageDir` to `botDir` does not unlock Memory. `packageDir` is also
+appended to `protectedPaths` (write-only) when it differs from both `botDir` and `root`. The guard
+is computed when the World starts, so changing the switch requires a restart, and
+`TINA_ALLOW_PROTECTED_WRITES` cannot lift it.
 
 `allowDeploymentAccess: true` restores access. Only enable it when the agent is meant to manage
 the deployment itself.
@@ -90,17 +93,19 @@ the deployment itself.
   `unconfinedExecute`, or `root` after start takes effect immediately; unparseable config fails closed.
 - **Job limits**: at most 8 command/subagent jobs run at once (`WORKSPACE_JOB_LIMIT`), and
   `workspace_edit` refuses files over 8 MiB (`WORKSPACE_FILE_TOO_LARGE`).
-- **win32 names**: on Windows, alternate data streams, drive-relative names, device namespaces,
-  trailing dots or spaces, and reserved device names are rejected (`WORKSPACE_PATH_OUTSIDE`).
-- **Job records & redaction**: `src/runtime/redact.mjs` redacts bearer/`sk-`/GitHub/AWS/Google
-  (`AIza`)/Slack/JWT/PEM/`key=value` patterns plus host `.env` secret values (length >= 8) in
-  command previews and event notifications. `JobStore` validates restored records (`id`/filename,
-  `startedAt`, state enum), sanitizes `preview`/`command`, drops malformed `noticeAttempts`, and
-  skips bad records via `onError`.
-- **Local skills approval (`requireSkillApproval`)**: when enabled, `SKILL.md` bytes are hashed
-  with SHA-256 and checked against `approved-skills.json` (stored in `jobsDir` outside writable
-  `root` when available, and protected against tool writes). Unapproved (`pending_review`) or
-  modified (`tampered`) skills never enter `workspace.skills`.
+- **win32 names**: on Windows, alternate data streams, drive-relative names, device namespaces
+  (including `\\?\`, `\\.\`, `//./`, `//?/`), trailing dots or spaces, and reserved device names
+  (including space-before-extension variants such as `CON .txt`) are rejected (`WORKSPACE_PATH_OUTSIDE`).
+- **Job records & redaction**: `src/runtime/redact.mjs` redacts bearer/`sk-`/GitHub (`ghp_`/`github_pat_`)/AWS
+  (`AKIA`/`ASIA`)/Google (`AIza`)/Slack (`xox*`)/JWT/PEM/`key=value` patterns plus host `.env` secret
+  values (length >= 8, stripping unquoted inline `#` comments) in command previews, event
+  notifications, and persisted `result.output` / `outputTail`. `JobStore` validates restored records
+  (`id`/filename, `startedAt`, state enum), sanitizes `preview`/`command`/`outputTail`/`result.output`,
+  drops malformed `noticeAttempts`, and skips bad records via `onError`.
+- **Local skills approval (`requireSkillApproval`)**: when enabled, both `SKILL.md` and any
+  declared `entry` script bytes are hashed with SHA-256 and checked against `approved-skills.json`
+  (stored in `jobsDir` outside writable `root` when available, and protected against tool writes).
+  Unapproved (`pending_review`) or modified (`tampered`) skills never enter `workspace.skills`.
 
 ## Sandbox lanes & human-only Apply Gate (`src/sandbox/`)
 
@@ -112,6 +117,34 @@ credential-free worker (`src/sandbox/lane-runner.mjs`) inside the selected isola
 - **Tier C (`weak-node-permission`)**: Honest weak fallback (`isolation: 'weak'`, `isTrueSandbox: false`). Runs `node --permission --allow-fs-read=<laneDir> --allow-fs-write=<laneDir>` without `child_process` and with a minimal environment whitelist. Refused by default (`WORKSPACE_SANDBOX_UNAVAILABLE`) unless `allowWeakSandbox` / `allowWeakFallback` is explicitly enabled.
 - **Tracked snapshots instead of `git worktree`**: `createTrackedSnapshot()` exports tracked files (excluding `.git/`, `node_modules/`, `.env*`, and outside symlinks) into `<dataDir>/lanes/<laneId>/work/` and runs a standalone `git init` with `core.hooksPath=/dev/null` and `core.fsmonitor=false`. `<dataDir>/lanes/` remains inside guarded `dataDir`, blocking direct LLM tampering via `workspace_read`/`workspace_write`.
 - **Evidence trust separation & `bundleHash`-bound Apply Gate**: `evidence.json` separates `hostVerified` (`trusted: true`) from `sandboxReported` (`trusted: false`). Patch application (`apply`) is never exposed as an LLM tool; only the human CLI (`cortico-wse lane apply <id> --approve-hash <hash> --target <dir>`) and exported host API can apply bundles, after recomputing `bundleHash` (TOCTOU protection) and rejecting `..`, `.git/`, `.gitmodules`, symlinks (`120000`), mode changes (`100755`), `guardedPaths`, and unconfirmed `protectedPaths`.
+
+## Validation before promotion
+
+This World provides the execution, isolation, and skill-storage **foundation** for self-evolution;
+it is not a closed self-improving loop. Unvalidated skills are unverified prose that risk freezing
+a one-off mistake or prompt-injected workaround into cross-session, cross-bot "experience".
+
+- **Minimum promotion bar**: a draft skill under `_draft/<name>/` must pass deterministic
+  `--check` and `--selftest` verification and prove useful in at least a second independent real
+  reuse before promotion.
+- **Stronger evaluation**: whenever practical, pair promotion with blind with/without-skill A/B
+  evaluation (ZooEval-style) or an external task verifier (VERSE-style) to confirm net gain and
+  catch regressions.
+- **Human promotion gate**: keep `requireSkillApproval: true` on shared or public deployments so
+  human review and approval (similar in spirit to MaiBot's expression review and human recovery)
+  gate what enters `approved-skills.json` and `workspace.skills`. Both `SKILL.md` and any
+  declared `entry` script are SHA-256 pinned at approval time.
+
+References:
+- Voyager (Wang et al., TMLR 2024)
+- Reflexion
+- STOP
+- ADAS
+- ZooEval
+- VERSE
+- letta-code
+- MaiBot
+- *A Survey of Self-Evolving Agents* (arXiv:2507.21046)
 
 ## Residual risks (accepted or platform-inherent)
 
@@ -128,8 +161,9 @@ credential-free worker (`src/sandbox/lane-runner.mjs`) inside the selected isola
 5. **Orphan processes and pinned worktrees.** After a crash or forced kill, background
    processes may survive as orphans, and unfinished worktrees can stay pinned. Clean up
    manually if needed.
-6. **Job output on disk.** Previews and outputs are persisted (files `0o600`, 48 records / 7
-   days). Previews are redacted; command output is not.
+6. **Job output on disk.** Previews and persisted command outputs/tails are redacted for known
+   secret patterns and `.env` values before persistence (files `0o600`, 48 records / 7 days);
+   dynamic runtime secrets that do not match `.env` values or token patterns remain a residual risk.
 7. **Windows-only surfaces.** Job Objects, `csc` supervisor compilation, batch escaping and ADS
    handling were reviewed statically and tested with unit fixtures on Linux; Windows real-machine
    regression should be run separately on Windows hosts.

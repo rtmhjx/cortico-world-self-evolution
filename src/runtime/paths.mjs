@@ -12,13 +12,14 @@ export function isInside(root, target) {
   return !isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + sep);
 }
 
-const WINDOWS_RESERVED = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
+const WINDOWS_RESERVED = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\s*(?:\.|$))/i;
 
 // NTFS alternate data streams, drive-relative names, device namespaces,
 // trailing dots/spaces and reserved device names alias or alter meaning on win32.
 export function windowsPathProblem(path) {
   if (typeof path !== 'string' || !path) return 'path is empty';
   if (/^[A-Za-z]:(?![\\/])/.test(path)) return 'drive-relative path';
+  if (/^[\\/]{2}[.?](?:[\\/]|$)/.test(path)) return 'device namespace path';
   const parsed = win32.parse(path);
   if (/^[A-Za-z]:$/.test(parsed.root)) return 'drive-relative path';
   if (parsed.root.startsWith('\\\\.\\')) return 'device namespace path';
@@ -111,18 +112,18 @@ export function checkPathBoundary({
   if (!unrestricted && (!root || !isInside(root, key))) {
     return { allowed: false, code: 'WORKSPACE_PATH_OUTSIDE', reason: 'path is outside workspace root' };
   }
-  if (isGuardedPath(key, guardedRoots, guardedExempts)) {
-    return {
-      allowed: false,
-      code: 'WORKSPACE_DEPLOYMENT_PATH',
-      reason: 'path belongs to the deployment or Memory and is blocked; set allowDeploymentAccess to use it.',
-    };
-  }
   if (write && protectedRoots.some(dir => isInside(dir, key))) {
     return {
       allowed: false,
       code: 'WORKSPACE_PROTECTED_PATH',
       reason: 'path is protected by the host configuration.',
+    };
+  }
+  if (isGuardedPath(key, guardedRoots, guardedExempts)) {
+    return {
+      allowed: false,
+      code: 'WORKSPACE_DEPLOYMENT_PATH',
+      reason: 'path belongs to the deployment or Memory and is blocked; set allowDeploymentAccess to use it.',
     };
   }
   return { allowed: true };

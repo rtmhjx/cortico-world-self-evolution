@@ -2,7 +2,7 @@ import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, r
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { LIMITS } from '../config.mjs';
-import { jobPreview } from './redact.mjs';
+import { jobPreview, redactSecrets } from './redact.mjs';
 import { renameSyncWithRetry } from './rename.mjs';
 
 const JOB_STATES = new Set([
@@ -54,6 +54,16 @@ export class JobStore {
       // preview/command text, and drop counters that cannot be a real count.
       if (entry.preview !== undefined) entry.preview = jobPreview(entry.preview, LIMITS.previewMaxChars, this.secretValues);
       if (entry.command !== undefined) entry.command = jobPreview(entry.command, LIMITS.previewMaxChars, this.secretValues);
+      if (entry.outputTail !== undefined && typeof entry.outputTail === 'string') {
+        entry.outputTail = redactSecrets(entry.outputTail, this.secretValues);
+      }
+      if (entry.result && typeof entry.result === 'object') {
+        const res = { ...entry.result };
+        if (typeof res.output === 'string') res.output = redactSecrets(res.output, this.secretValues);
+        if (typeof res.error === 'string') res.error = redactSecrets(res.error, this.secretValues);
+        if (typeof res.diagnostic === 'string') res.diagnostic = redactSecrets(res.diagnostic, this.secretValues);
+        entry.result = res;
+      }
       if (entry.noticeAttempts !== undefined && !(Number.isSafeInteger(entry.noticeAttempts) && entry.noticeAttempts >= 0)) {
         delete entry.noticeAttempts;
       }

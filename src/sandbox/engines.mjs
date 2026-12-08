@@ -45,7 +45,40 @@ const FORBIDDEN_NODE_FLAGS = new Set([
   '--experimental-loader',
   '--env-file',
   '--env-file-if-exists',
+  '--inspect',
+  '--inspect-brk',
+  '--inspect-port',
+  '--inspect-wait',
+  '--inspect-publish-uid',
+  '--debug',
+  '--debug-brk',
+  '--debug-port',
+  '--experimental-policy',
+  '--policy-integrity',
+  '--experimental-sea-config',
+  '--heap-prof',
+  '--cpu-prof',
+  '--diagnostic-dir',
+  '--redirect-warnings',
+  '--watch',
+  '--watch-path',
+  '--run',
 ]);
+
+const FORBIDDEN_NODE_PREFIXES = [
+  '--allow-',
+  '--inspect',
+  '--debug',
+  '--env-file',
+  '--heap-prof',
+  '--cpu-prof',
+  '--watch',
+  '--experimental-loader',
+  '--experimental-policy',
+  '--policy-integrity',
+  '--redirect-warnings',
+  '--diagnostic-dir',
+];
 
 async function defaultExecProbe(cmd, args, { env, timeoutMs = 5000, signal } = {}) {
   try {
@@ -123,10 +156,35 @@ export function toWslPath(inputPath) {
   return rest ? posix.join('/mnt', drive, rest) : posix.join('/mnt', drive);
 }
 
-function assertSafeMountPath(value, label) {
-  if (!value) return;
-  if (typeof value !== 'string' || value.includes('\0') || /docker\.sock/i.test(value)) {
+const SENSITIVE_MOUNT_PREFIXES = ['/etc', '/proc', '/sys', '/dev', '/run', '/var/run', '/root', '/boot'];
+const SENSITIVE_EXACT_MOUNTS = new Set(['/', '/usr', '/bin', '/sbin', '/lib', '/lib64', '/home', '/Users']);
+const SENSITIVE_MOUNT_SEGMENTS = new Set(['.ssh', '.aws', '.gnupg', '.docker', '.kube']);
+
+function assertSafeMountPath(value, label, { isExtraRoBind = false } = {}) {
+  if (!value && !isExtraRoBind) return;
+  if (typeof value !== 'string' || !value.trim() || /[\0\r\n]/.test(value)) {
     throw new Error(`WORKSPACE_SANDBOX_UNSAFE_MOUNT: unsafe ${label} mount "${value}"`);
+  }
+  const withoutDrive = value.replace(/^[A-Za-z]:(?=[\\/])/, '');
+  if (withoutDrive.includes(':')) {
+    throw new Error(`WORKSPACE_SANDBOX_UNSAFE_MOUNT: colon bind specification is not allowed in ${label} "${value}"`);
+  }
+  if (/(?:docker|podman|containerd|crio)\.sock/i.test(value) || /(?:^|[\\/])[^\\/]+\.sock(?:$|[\\/])/i.test(value)) {
+    throw new Error(`WORKSPACE_SANDBOX_UNSAFE_MOUNT: unsafe socket ${label} mount "${value}"`);
+  }
+  if (/(?:^|[\\/])\.env(?:\.[^\\/]*)?$/i.test(value)) {
+    throw new Error(`WORKSPACE_SANDBOX_UNSAFE_MOUNT: unsafe .env ${label} mount "${value}"`);
+  }
+  const norm = posix.normalize(value.replaceAll('\\', '/')).replace(/\/+$/, '') || '/';
+  if (SENSITIVE_EXACT_MOUNTS.has(norm) || /^[A-Za-z]:\/?$/i.test(norm)) {
+    throw new Error(`WORKSPACE_SANDBOX_UNSAFE_MOUNT: unsafe host root ${label} mount "${value}"`);
+  }
+  const segments = norm.split('/').filter(Boolean);
+  if (segments.some(seg => SENSITIVE_MOUNT_SEGMENTS.has(seg.toLowerCase()))) {
+    throw new Error(`WORKSPACE_SANDBOX_UNSAFE_MOUNT: unsafe credential ${label} mount "${value}"`);
+  }
+  if (SENSITIVE_MOUNT_PREFIXES.some(prefix => norm === prefix || norm.startsWith(`${prefix}/`))) {
+    throw new Error(`WORKSPACE_SANDBOX_UNSAFE_MOUNT: unsafe system ${label} mount "${value}"`);
   }
 }
 
@@ -136,7 +194,11 @@ export function assertSafeNodeArgs(args = []) {
       throw new TypeError('node args must be NUL-free strings');
     }
     const flag = arg.split('=')[0];
-    if (FORBIDDEN_NODE_FLAGS.has(flag) || flag.startsWith('--allow-')) {
+    if (
+      (arg.startsWith('-r') && !arg.startsWith('--')) ||
+      FORBIDDEN_NODE_FLAGS.has(flag) ||
+      FORBIDDEN_NODE_PREFIXES.some(prefix => flag === prefix || flag.startsWith(`${prefix}-`) || flag.startsWith(`${prefix}=`))
+    ) {
       throw new Error(`WORKSPACE_SANDBOX_UNSAFE_FLAG: disallowed node flag "${flag}" in weak-node-permission mode`);
     }
   }
@@ -520,11 +582,26 @@ export function buildSandboxSpawnSpec(engineOrName, spec = {}) {
   if (network !== 'none') {
     throw new Error(`WORKSPACE_LANE_NETWORK_DENIED: sandbox network "${network}" is not permitted in v2.5.0 (only "none")`);
   }
+  if (typeof image !== 'string' || !image || image.startsWith('-') || !/^[A-Za-z0-9][A-Za-z0-9._:/@-]*$/.test(image)) {
+    throw new Error(`WORKSPACE_SANDBOX_UNSAFE_MOUNT: invalid sandbox image "${image}"`);
+  }
+  if (typeof tmpfsSize !== 'string' || !/^[1-9]\d*[kmgKMG]?$/.test(tmpfsSize)) {
+    throw new Error(`WORKSPACE_SANDBOX_UNSAFE_MOUNT: invalid tmpfsSize "${tmpfsSize}"`);
+  }
+  if (typeof memory !== 'string' || !/^[1-9]\d*[kmgbKMGB]?$/.test(memory)) {
+    throw new Error(`WORKSPACE_SANDBOX_UNSAFE_MOUNT: invalid memory limit "${memory}"`);
+  }
+  if (!Number.isInteger(pidsLimit) || pidsLimit < 1 || pidsLimit > 65536) {
+    throw new Error(`WORKSPACE_SANDBOX_UNSAFE_MOUNT: invalid pidsLimit "${pidsLimit}"`);
+  }
+  if (laneLabel !== undefined && (typeof laneLabel !== 'string' || !/^[a-zA-Z0-9_-]{1,80}$/.test(laneLabel))) {
+    throw new Error(`WORKSPACE_SANDBOX_UNSAFE_MOUNT: invalid laneLabel "${laneLabel}"`);
+  }
 
   assertSafeMountPath(laneDir, 'laneDir');
   assertSafeMountPath(homeDir, 'homeDir');
   assertSafeMountPath(runnerPath, 'runnerPath');
-  for (const bind of extraRoBinds) assertSafeMountPath(bind, 'extraRoBind');
+  for (const bind of extraRoBinds) assertSafeMountPath(bind, 'extraRoBind', { isExtraRoBind: true });
 
   const runnerInSandbox = '/opt/cortico/lane-runner.mjs';
 

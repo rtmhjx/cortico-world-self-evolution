@@ -62,8 +62,8 @@ function readOutOfBandFile(filePath) {
   return normalizeProfile(parsed.profile, `${filePath}.profile`);
 }
 
-function canWriteTarget(realTarget, realRoot, guardedRoots, guardedExempts, protectedRoots) {
-  if (!realRoot || !isInside(realRoot, realTarget)) return false;
+function canWriteTarget(realTarget, realRoot, guardedRoots, guardedExempts, protectedRoots, unrestricted = false) {
+  if (!unrestricted && (!realRoot || !isInside(realRoot, realTarget))) return false;
   if (isGuardedPath(realTarget, guardedRoots, guardedExempts)) return false;
   if (protectedRoots.some(dir => isInside(dir, realTarget))) return false;
   return true;
@@ -77,6 +77,7 @@ export function resolveProfile({
   root = '',
   botDir = '',
   packageDir = '',
+  unrestricted = false,
   permissions = [],
   guardedPaths = [],
   guardedExemptPaths = [],
@@ -119,10 +120,11 @@ export function resolveProfile({
   const effectiveProfile = minProfile(ceiling, requestedProfile);
 
   // Startup self-check: refuse to enter unbound if config.json or packageDir
-  // falls inside a writable root without guard/protected isolation.
+  // is writable (inside root, or anywhere under danger-full-access) without
+  // guard/protected isolation.
   if (requestedProfile === 'unbound' && ceiling === 'unbound') {
     const perms = permissions instanceof Set ? permissions : new Set(permissions);
-    if (perms.has('write') && realRoot) {
+    if (perms.has('write') && (unrestricted || realRoot)) {
       const envProtected = processEnv.TINA_ALLOW_PROTECTED_WRITES === '1'
         ? []
         : (processEnv.TINA_PROTECTED_WRITE_PATHS ?? '').split(delimiter).map(p => p.trim()).filter(Boolean);
@@ -131,13 +133,13 @@ export function resolveProfile({
       const protectedRoots = [...protectedPaths, ...envProtected].filter(Boolean).map(p => realpathNearestSync(p));
 
       const configPath = botDir ? realpathNearestSync(join(botDir, 'config.json')) : '';
-      if (configPath && canWriteTarget(configPath, realRoot, guardedRoots, guardedExempts, protectedRoots)) {
+      if (configPath && canWriteTarget(configPath, realRoot, guardedRoots, guardedExempts, protectedRoots, unrestricted)) {
         throw new Error(
           `WORKSPACE_UNBOUND_UNSAFE_ROOT: deployment config.json (${configPath}) is writable inside root (${realRoot}) without guard isolation.`,
         );
       }
       const realPkg = packageDir ? realpathNearestSync(packageDir) : '';
-      if (realPkg && canWriteTarget(realPkg, realRoot, guardedRoots, guardedExempts, protectedRoots)) {
+      if (realPkg && canWriteTarget(realPkg, realRoot, guardedRoots, guardedExempts, protectedRoots, unrestricted)) {
         throw new Error(
           `WORKSPACE_UNBOUND_UNSAFE_ROOT: extension packageDir (${realPkg}) is writable inside root (${realRoot}) without guard isolation.`,
         );

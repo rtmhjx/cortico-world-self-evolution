@@ -20,10 +20,15 @@ test('T-runner-1: lane-runner rejects leaked host API keys/tokens on startup', a
   for (const [k, v] of [
     ['OPENAI_API_KEY', 'sk-proj-secret0123456789'],
     ['HOST_VAR', 'ghp_1234567890abcdef'],
+    ['GH_PAT', 'github_pat_1234567890abcdef'],
+    ['SLACK_VAR', 'xoxb-1234567890-abcdef'],
+    ['AWS_ACCESS_KEY_ID', 'ASIAIOSFODNN7EXAMPLE'],
     ['CORTICO_TOKEN', 'internal-secret'],
   ]) {
     await assert.rejects(
       execFileAsync(process.execPath, [runnerPath, '--root', workDir], {
+        timeout: 3000,
+        killSignal: 'SIGKILL',
         env: { PATH: process.env.PATH, HOME: workDir, LANG: 'C.UTF-8', [k]: v },
         encoding: 'utf8',
       }),
@@ -99,13 +104,15 @@ test('T-runner-3: lane-runner blocks path traversal, .git access, and symlink es
   await writeFile(join(workDir, '.git', 'config'), '[core]\n');
   await symlink(outsideFile, join(workDir, 'evil-link.txt'));
   await symlink(outsideDir, join(workDir, 'evil-dir'));
+  await symlink(join(outsideDir, 'dangling-target.txt'), join(workDir, 'dangling-link.txt'));
+  await symlink('.', join(workDir, 'self-link'));
 
   const spec = buildSandboxSpawnSpec('weak-node-permission', { laneDir: workDir, homeDir, runnerPath });
   const child = spawn(spec.command, spec.args, { cwd: spec.cwd, env: spec.env, stdio: ['pipe', 'pipe', 'pipe'] });
   const client = new RunnerClient(child);
   t.after(() => client.kill());
 
-  for (const badPath of ['../secret.txt', outsideFile, '.git/config', '.git/hooks/post-checkout', 'sub/../../.git/HEAD', 'evil-link.txt', 'evil-dir/flag.txt']) {
+  for (const badPath of ['../secret.txt', outsideFile, '.git/config', '.git/hooks/post-checkout', 'sub/../../.git/HEAD', 'evil-link.txt', 'evil-dir/flag.txt', 'dangling-link.txt', 'self-link']) {
     await assert.rejects(client.read({ path: badPath }), /WORKSPACE_PATH_OUTSIDE/);
     await assert.rejects(client.write({ path: badPath, text: 'pwn' }), /WORKSPACE_PATH_OUTSIDE/);
   }

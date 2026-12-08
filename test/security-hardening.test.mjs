@@ -32,13 +32,15 @@ async function makeDeployment(t) {
   for (const path of [botDir, dataDir, packageDir, join(botDir, 'memory'), join(botDir, 'providers', 'x')]) {
     await mkdir(path, { recursive: true });
   }
-  await writeFile(join(botDir, '.env'), 'TINA_API_KEY=deployment-secret-9988\n');
+  await writeFile(join(botDir, '.env'), 'TINA_API_KEY=deployment-secret-9988\nCOMMENTED_KEY=inlineSecret99 # trailing note\nHASH_KEY=abc#def12345\n');
   await writeFile(join(dataDir, '.env'), 'DATA_SECRET=1\n');
   await writeFile(join(botDir, 'providers', 'x', '.env'), 'PROVIDER_KEY=provider-secret-7766\n');
   await writeFile(join(botDir, 'config.json'), '{"secret":true}\n');
   await writeFile(join(dataDir, 'session-main.jsonl'), '{"session":"secret"}\n');
   await writeFile(join(botDir, 'memory', 'persona.json'), '{"persona":"secret"}\n');
+  await mkdir(join(packageDir, 'skills', 'workspace'), { recursive: true });
   await writeFile(join(packageDir, 'manifest.json'), '{"name":"package"}\n');
+  await writeFile(join(packageDir, 'skills', 'workspace', 'SKILL.md'), '# built-in manual\n');
   return { dir, botDir, dataDir, packageDir, after };
 }
 
@@ -151,15 +153,19 @@ test('M2: allowDeploymentAccess:true restores the deployment paths denied by def
   assert.equal(await readFile(join(botDir, 'memory', 'persona.json'), 'utf8'), 'updated');
 });
 
-test('M2: packageDir stays readable but is protected from writes', async t => {
+test('M2: packageDir guards package files while keeping only built-in SKILL.md readable and write-protected', async t => {
   const { botDir, dataDir, packageDir } = await makeDeployment(t);
   const { tool } = await startWorld(t, {
     botDir, dataDir, packageDir, cfg: { mode: 'danger-full-access', root: botDir },
   });
-  const file = join(packageDir, 'manifest.json');
-  const read = JSON.parse(await tool('workspace_read')({ path: file }));
-  assert.match(read.text, /package/);
-  await assert.rejects(tool('workspace_write')({ path: file, text: 'tampered', version: read.version }), /WORKSPACE_PROTECTED_PATH/);
+  const manifest = join(packageDir, 'manifest.json');
+  await assert.rejects(tool('workspace_read')({ path: manifest }), /WORKSPACE_DEPLOYMENT_PATH/);
+  await assert.rejects(tool('workspace_write')({ path: manifest, text: 'tampered' }), /WORKSPACE_PROTECTED_PATH/);
+
+  const manual = join(packageDir, 'skills', 'workspace', 'SKILL.md');
+  const read = JSON.parse(await tool('workspace_read')({ path: manual }));
+  assert.match(read.text, /built-in manual/);
+  await assert.rejects(tool('workspace_write')({ path: manual, text: 'tampered', version: read.version }), /WORKSPACE_PROTECTED_PATH/);
 });
 
 test('M2: packageDir=botDir still guards memory/.env yet does not lock the whole botDir', async t => {
@@ -268,11 +274,16 @@ test('M4: redactSecrets, collectEnvSecretValues, and jobPreview hide token shape
   const collected = collectEnvSecretValues({ botDir, dataDir });
   assert.ok(collected.includes('deployment-secret-9988'));
   assert.ok(collected.includes('provider-secret-7766'));
+  assert.ok(collected.includes('inlineSecret99'));
+  assert.ok(collected.includes('abc#def12345'));
   assert.ok(!collected.includes('1')); // shorter than minLength 8
 
-  const exactRedacted = redactSecrets('curl -H deployment-secret-9988 && echo provider-secret-7766', collected);
+  const exactRedacted = redactSecrets('curl -H deployment-secret-9988 && echo provider-secret-7766 && echo inlineSecret99 && echo xoxb-1234567890-abc && echo ASIAIOSFODNN7EXAMPLE', collected);
   assert.ok(!exactRedacted.includes('deployment-secret-9988'));
   assert.ok(!exactRedacted.includes('provider-secret-7766'));
+  assert.ok(!exactRedacted.includes('inlineSecret99'));
+  assert.ok(!exactRedacted.includes('xoxb-1234567890-abc'));
+  assert.ok(!exactRedacted.includes('ASIAIOSFODNN7EXAMPLE'));
 
   const long = jobPreview('x'.repeat(5000));
   assert.ok(long.length <= LIMITS.previewMaxChars, `preview length ${long.length}`);
@@ -283,12 +294,12 @@ test('M4: redactSecrets, collectEnvSecretValues, and jobPreview hide token shape
   assert.ok(!jobPreview(`${'y'.repeat(100)} ${FAKE_TOKEN}`).includes(FAKE_TOKEN));
 });
 
-test('M4: command preview containing fake token and .env secret is redacted in job record and workspace.job event', async t => {
+test('M4: command preview and persisted result.output containing fake tokens and .env secrets are redacted on disk and in events', async t => {
   const { botDir, dataDir } = await makeDeployment(t);
   const { tool, host } = await startWorld(t, { botDir, dataDir, cfg: { mode: 'danger-full-access', allowExecute: true, idleAlertMs: 0 } });
   const started = JSON.parse(await tool('workspace_run')({
     command: process.execPath,
-    args: ['-e', 'process.exit(0)', FAKE_TOKEN, 'deployment-secret-9988'],
+    args: ['-e', 'console.log(process.argv.slice(1).join(" "))', FAKE_TOKEN, 'deployment-secret-9988', 'inlineSecret99'],
     waitMs: 0,
   }));
   await t.waitFor(() => assert.equal(host.events.length, 1), { timeout: 10000 });
@@ -296,9 +307,11 @@ test('M4: command preview containing fake token and .env secret is redacted in j
   assert.equal(event.meta.jobId, started.id);
   assert.ok(!event.text.includes(FAKE_TOKEN), `event leaked token: ${event.text}`);
   assert.ok(!event.text.includes('deployment-secret-9988'), `event leaked .env secret: ${event.text}`);
+  assert.ok(!event.text.includes('inlineSecret99'), `event leaked commented .env secret: ${event.text}`);
   const saved = readFileSync(join(dataDir, 'workspace-jobs', started.id + '.json'), 'utf8');
   assert.ok(!saved.includes(FAKE_TOKEN), 'job record leaked token');
   assert.ok(!saved.includes('deployment-secret-9988'), 'job record leaked .env secret');
+  assert.ok(!saved.includes('inlineSecret99'), 'job record leaked commented .env secret');
 });
 
 test('M4: JobStore sanitizes restored previews and skips records with an invalid state', async t => {
@@ -476,8 +489,13 @@ test('M9: windowsPathProblem rejects ADS, drive-relative, device namespace, rese
     '\\\\srv\\share\\a:evil',
     'C:foo',
     '\\\\.\\CON',
+    '\\\\?\\C:\\Windows\\win.ini',
+    '//./CON',
+    '//?/C:/Windows/win.ini',
     'CON',
     'con.txt',
+    'CON .txt',
+    'com1 .log',
     'COM1',
     'lpt9.log',
     'a.',
@@ -485,7 +503,7 @@ test('M9: windowsPathProblem rejects ADS, drive-relative, device namespace, rese
   ]) {
     assert.ok(paths.windowsPathProblem(bad), `expected ${bad} to be rejected`);
   }
-  for (const good of ['C:\\ws\\a.txt', '\\\\srv\\share\\dir\\file', 'C:\\ws\\dir\\file']) {
+  for (const good of ['C:\\ws\\a.txt', '\\\\srv\\share\\dir\\file', 'C:\\ws\\dir\\file', 'console.log', 'com10.txt']) {
     assert.ok(!paths.windowsPathProblem(good), `expected ${good} to be accepted`);
   }
 });

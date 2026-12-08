@@ -61,13 +61,36 @@ export function readApprovedSkills(approvalFile) {
       : (entry && typeof entry === 'object' && typeof entry.sha256 === 'string' ? entry.sha256 : '');
     const sha256 = rawHash.trim().toLowerCase();
     if (!SHA256_RE.test(sha256)) continue;
+    const rawEntryHash = entry && typeof entry === 'object' && typeof entry.entrySha256 === 'string'
+      ? entry.entrySha256.trim().toLowerCase()
+      : '';
     out[key] = {
       sha256,
+      ...(entry && typeof entry === 'object' && typeof entry.entry === 'string' && entry.entry.trim()
+        ? { entry: entry.entry.trim() }
+        : {}),
+      ...(SHA256_RE.test(rawEntryHash) ? { entrySha256: rawEntryHash } : {}),
       ...(entry && typeof entry === 'object' && typeof entry.name === 'string' ? { name: entry.name } : {}),
       ...(entry && typeof entry === 'object' && typeof entry.approvedAt === 'string' ? { approvedAt: entry.approvedAt } : {}),
     };
   }
   return out;
+}
+
+function resolveSkillEntryInfo(skillDir, entryRel) {
+  if (!entryRel) return { path: '', stat: null, sha256: '', safe: true };
+  if (isAbsolute(entryRel) || entryRel.includes('\0')) return { path: '', stat: null, sha256: '', safe: false };
+  const realSkill = realDir(skillDir);
+  const candidate = resolve(skillDir, entryRel);
+  if (!isInside(realSkill, candidate)) return { path: '', stat: null, sha256: '', safe: false };
+  const link = safeLstat(candidate);
+  if (!link) return { path: candidate, stat: null, sha256: '', safe: false };
+  if (link.isSymbolicLink() && !isInside(realSkill, realDir(candidate))) {
+    return { path: candidate, stat: null, sha256: '', safe: false };
+  }
+  const st = safeStat(candidate);
+  if (!st || !st.isFile()) return { path: candidate, stat: null, sha256: '', safe: false };
+  return { path: candidate, stat: st, sha256: '', safe: true };
 }
 
 export function approveSkill({ skillsDir, jobsDir = '', approvalFile, skillDirName }) {
@@ -77,11 +100,20 @@ export function approveSkill({ skillsDir, jobsDir = '', approvalFile, skillDirNa
     throw new Error('INVALID_SKILL_NAME: skillDirName must be a top-level skill directory name');
   }
   const targetFile = approvalFile || resolveSkillApprovalFile(skillsDir, jobsDir);
-  const mdPath = join(skillsDir, skillDirName, 'SKILL.md');
+  const skillDir = join(skillsDir, skillDirName);
+  const mdPath = join(skillDir, 'SKILL.md');
   const raw = readFileSync(mdPath);
   const meta = parseSkillFrontmatter(raw.toString('utf8'));
   if (!meta) throw new Error(`INVALID_SKILL_FRONTMATTER: ${mdPath}`);
   const sha256 = computeSkillSha256(raw);
+  let entrySha256 = '';
+  if (meta.entry) {
+    const entryInfo = resolveSkillEntryInfo(skillDir, meta.entry);
+    if (!entryInfo.safe || !entryInfo.path) {
+      throw new Error(`INVALID_SKILL_ENTRY: ${meta.entry}`);
+    }
+    entrySha256 = computeSkillSha256(readFileSync(entryInfo.path));
+  }
   const approvedAt = new Date().toISOString();
 
   let existing = {};
@@ -94,13 +126,24 @@ export function approveSkill({ skillsDir, jobsDir = '', approvalFile, skillDirNa
     }
   } catch { /* Create new approval file. */ }
   delete existing.version;
-  existing[skillDirName] = { sha256, name: meta.name, approvedAt };
+  existing[skillDirName] = {
+    sha256,
+    ...(meta.entry ? { entry: meta.entry, entrySha256 } : {}),
+    name: meta.name,
+    approvedAt,
+  };
 
   mkdirSync(dirname(targetFile), { recursive: true });
   const tmp = `${targetFile}.${process.pid}.${Date.now()}.tmp`;
   writeFileSync(tmp, JSON.stringify({ version: 1, skills: existing }, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
   renameSyncWithRetry(tmp, targetFile);
-  return { dirName: skillDirName, sha256, approvedAt, approvalFile: targetFile };
+  return {
+    dirName: skillDirName,
+    sha256,
+    ...(meta.entry ? { entry: meta.entry, entrySha256 } : {}),
+    approvedAt,
+    approvalFile: targetFile,
+  };
 }
 
 export function ensureSkillsWorkspace(skillsDir) {
@@ -170,15 +213,15 @@ export function parseSkillFrontmatter(text) {
 }
 
 function safeStat(p) {
-  try { return statSync(p); } catch { return null; }
+  try { return statSync(p, { bigint: true }); } catch { return null; }
 }
 
 function safeLstat(p) {
-  try { return lstatSync(p); } catch { return null; }
+  try { return lstatSync(p, { bigint: true }); } catch { return null; }
 }
 
 function statSig(st) {
-  return st ? `${st.size}:${st.mtimeMs}:${st.ctimeMs}` : '';
+  return st ? `${st.size}:${st.mtimeNs}:${st.ctimeNs}:${st.ino}` : '';
 }
 
 function readUsageMap(usageFile) {
@@ -260,25 +303,58 @@ export function createSkillsIndex({
       seen.add(mdPath);
       const sig = statSig(mdStat);
       let cached = fileCache.get(mdPath);
-      if (!cached ? true : cached.sig !== sig) {
+      const cachedEntryInfo = cached?.meta?.entry
+        ? resolveSkillEntryInfo(dirPath, cached.meta.entry)
+        : { path: '', stat: null, safe: true };
+      const cachedEntrySig = cached?.meta?.entry
+        ? (cachedEntryInfo.safe && cachedEntryInfo.stat ? `ok:${statSig(cachedEntryInfo.stat)}` : 'invalid')
+        : '';
+
+      if (!cached || cached.sig !== sig || cached.entrySig !== cachedEntrySig) {
         readCount += 1;
         let meta = null;
         let sha256 = '';
+        let entrySha256 = '';
+        let entrySig = '';
+        let entryStat = null;
         try {
           const raw = readFileSync(mdPath);
           sha256 = computeSkillSha256(raw);
           meta = parseSkillFrontmatter(raw.toString('utf8'));
+          if (meta?.entry) {
+            const entryInfo = resolveSkillEntryInfo(dirPath, meta.entry);
+            entryStat = entryInfo.stat;
+            if (entryInfo.safe && entryInfo.stat && entryInfo.path) {
+              entrySig = `ok:${statSig(entryInfo.stat)}`;
+              entrySha256 = computeSkillSha256(readFileSync(entryInfo.path));
+            } else {
+              entrySig = 'invalid';
+            }
+          }
         } catch {
           meta = null;
           sha256 = '';
+          entrySha256 = '';
+          entrySig = '';
+          entryStat = null;
         }
-        cached = { sig, meta, sha256 };
+        cached = { sig, entrySig, meta, sha256, entrySha256, entryStat };
         fileCache.set(mdPath, cached);
       }
       if (!cached.meta) continue;
       const dirStat = safeStat(dirPath);
-      const freshAt = Math.max(mdStat.mtimeMs, dirStat ? dirStat.mtimeMs : 0);
-      entries.push({ dirName: d.name, meta: cached.meta, sha256: cached.sha256, freshAt });
+      const freshAt = Math.max(
+        Number(mdStat.mtimeMs),
+        dirStat ? Number(dirStat.mtimeMs) : 0,
+        cached.entryStat ? Number(cached.entryStat.mtimeMs) : 0,
+      );
+      entries.push({
+        dirName: d.name,
+        meta: cached.meta,
+        sha256: cached.sha256,
+        entrySha256: cached.entrySha256,
+        freshAt,
+      });
     }
     for (const key of fileCache.keys()) {
       if (!seen.has(key)) fileCache.delete(key);
@@ -287,35 +363,45 @@ export function createSkillsIndex({
   }
 
   function evaluateApproval(entry, approvals) {
-    if (!requireSkillApproval) return { approvalStatus: 'not_required', expectedSha256: null };
+    if (!requireSkillApproval) return { approvalStatus: 'not_required', expectedSha256: null, expectedEntrySha256: null };
     const record = approvals[entry.dirName];
-    if (!record || !record.sha256) return { approvalStatus: 'pending_review', expectedSha256: null };
+    if (!record || !record.sha256) return { approvalStatus: 'pending_review', expectedSha256: null, expectedEntrySha256: null };
     if (record.name && record.name !== entry.meta.name) {
-      return { approvalStatus: 'tampered', expectedSha256: record.sha256 };
+      return { approvalStatus: 'tampered', expectedSha256: record.sha256, expectedEntrySha256: record.entrySha256 ?? null };
     }
     if (!safeEqualHex(record.sha256, entry.sha256)) {
-      return { approvalStatus: 'tampered', expectedSha256: record.sha256 };
+      return { approvalStatus: 'tampered', expectedSha256: record.sha256, expectedEntrySha256: record.entrySha256 ?? null };
     }
-    return { approvalStatus: 'approved', expectedSha256: record.sha256 };
+    if (entry.meta.entry) {
+      if (record.entry !== entry.meta.entry || !record.entrySha256 || !entry.entrySha256 ||
+          !safeEqualHex(record.entrySha256, entry.entrySha256)) {
+        return { approvalStatus: 'tampered', expectedSha256: record.sha256, expectedEntrySha256: record.entrySha256 ?? null };
+      }
+    } else if (record.entry || record.entrySha256) {
+      return { approvalStatus: 'tampered', expectedSha256: record.sha256, expectedEntrySha256: record.entrySha256 ?? null };
+    }
+    return { approvalStatus: 'approved', expectedSha256: record.sha256, expectedEntrySha256: record.entrySha256 ?? null };
   }
 
   function inspect({ executeAllowed = false, now = Date.now() } = {}) {
     const usage = loadUsage();
     const approvals = requireSkillApproval ? loadApprovals() : {};
     return scanEntries().map(item => {
-      const { meta, dirName, sha256, freshAt } = item;
+      const { meta, dirName, sha256, entrySha256, freshAt } = item;
       const u = usage[dirName] ?? usage[meta.name];
       const count = Number.isInteger(u?.count) && u.count > 0 ? u.count : 0;
       const lastUsedAt = typeof u?.lastUsedAt === 'number' ? u.lastUsedAt : 0;
       const refTime = lastUsedAt > 0 ? lastUsedAt : freshAt;
       const platformMatched = meta.platforms.length === 0 || meta.platforms.includes(platform);
       const stale = staleMs > 0 && executeAllowed && Boolean(meta.entry) && now - refTime > staleMs;
-      const { approvalStatus, expectedSha256 } = evaluateApproval(item, approvals);
+      const { approvalStatus, expectedSha256, expectedEntrySha256 } = evaluateApproval(item, approvals);
       return {
         dirName,
         meta,
         sha256,
+        entrySha256,
         expectedSha256,
+        expectedEntrySha256,
         approvalStatus,
         platformMatched,
         stale,

@@ -46,6 +46,27 @@ export function unquoteGitPath(raw) {
   return Buffer.from(bytes).toString('utf8');
 }
 
+function extractHeaderPath(raw) {
+  let s = String(raw ?? '').trimStart();
+  if (s.startsWith('"')) {
+    let i = 1;
+    while (i < s.length) {
+      if (s[i] === '\\') { i += 2; continue; }
+      if (s[i] === '"') { i++; break; }
+      i++;
+    }
+    const quoted = s.slice(0, i);
+    const trailing = s.slice(i);
+    if (trailing && !/^(?:\t|\s*$)/.test(trailing)) {
+      throw new Error(`WORKSPACE_LANE_UNSAFE_PATCH: unexpected trailing data after quoted diff path: ${raw}`);
+    }
+    return quoted;
+  }
+  const tabIdx = s.indexOf('\t');
+  if (tabIdx !== -1) s = s.slice(0, tabIdx);
+  return s.trim();
+}
+
 function stripDiffPrefix(rawPath) {
   const unquoted = unquoteGitPath(rawPath);
   if (unquoted === '/dev/null') return null;
@@ -56,7 +77,7 @@ function stripDiffPrefix(rawPath) {
 function splitDiffGitPaths(rest) {
   const tokens = [];
   let i = 0;
-  while (i < rest.length && tokens.length < 2) {
+  while (i < rest.length) {
     while (i < rest.length && rest[i] === ' ') i++;
     if (i >= rest.length) break;
     if (rest[i] === '"') {
@@ -69,13 +90,6 @@ function splitDiffGitPaths(rest) {
       tokens.push(rest.slice(i, end));
       i = end;
     } else {
-      // Check symmetrical `a/<name> b/<name>` when paths may contain unquoted spaces.
-      if (tokens.length === 0 && rest.startsWith('a/')) {
-        const half = Math.floor(rest.length / 2);
-        if (rest.length % 2 === 1 && rest[half] === ' ' && rest.slice(half + 1) === 'b/' + rest.slice(2, half)) {
-          return [rest.slice(2, half), rest.slice(half + 3)];
-        }
-      }
       const nextSpace = rest.indexOf(' ', i);
       if (nextSpace === -1) {
         tokens.push(rest.slice(i));
@@ -86,7 +100,24 @@ function splitDiffGitPaths(rest) {
       }
     }
   }
-  return tokens.map(stripDiffPrefix).filter(Boolean);
+  if (tokens.length === 2) return tokens.map(stripDiffPrefix).filter(Boolean);
+  if (tokens.length > 2 && rest.startsWith('a/')) {
+    const half = Math.floor(rest.length / 2);
+    if (rest.length % 2 === 1 && rest[half] === ' ' && rest.slice(half + 1) === 'b/' + rest.slice(2, half)) {
+      return [rest.slice(2, half), rest.slice(half + 3)];
+    }
+    const splits = [];
+    let pos = rest.indexOf(' b/', 2);
+    while (pos !== -1) {
+      splits.push(pos);
+      pos = rest.indexOf(' b/', pos + 3);
+    }
+    if (splits.length === 1) {
+      const splitAt = splits[0];
+      return [rest.slice(2, splitAt), rest.slice(splitAt + 3)].filter(Boolean);
+    }
+  }
+  throw new Error('WORKSPACE_LANE_UNSAFE_PATCH: malformed or ambiguous diff --git header');
 }
 
 export function validatePatchRelPath(relPath, platform = process.platform) {
@@ -121,7 +152,7 @@ export function inspectPatchSafety(patchText, { allowModeChange = false, platfor
       if (!pair.length) throw new Error('WORKSPACE_LANE_UNSAFE_PATCH: malformed diff --git header');
       for (const p of pair) paths.add(p);
     } else if (line.startsWith('--- ') || line.startsWith('+++ ')) {
-      const p = stripDiffPrefix(line.slice(4));
+      const p = stripDiffPrefix(extractHeaderPath(line.slice(4)));
       if (p !== null) paths.add(p);
     } else if (line.startsWith('rename from ')) {
       paths.add(unquoteGitPath(line.slice('rename from '.length)));
@@ -131,6 +162,14 @@ export function inspectPatchSafety(patchText, { allowModeChange = false, platfor
       paths.add(unquoteGitPath(line.slice('copy from '.length)));
     } else if (line.startsWith('copy to ')) {
       paths.add(unquoteGitPath(line.slice('copy to '.length)));
+    } else if (/^index\s+[0-9a-f]+\.\.[0-9a-f]+\s+(\d+)/i.test(line)) {
+      const mode = RegExp.$1;
+      if (mode === '120000' || mode === '160000') {
+        throw new Error(`WORKSPACE_LANE_UNSAFE_PATCH: symbolic link / submodule mode ${mode} is forbidden`);
+      }
+      if (!allowModeChange && mode !== '100644') {
+        throw new Error(`WORKSPACE_LANE_UNSAFE_PATCH: executable/non-regular file mode ${mode} is forbidden unless allowModeChange=true`);
+      }
     } else if (/^(?:new file mode|deleted file mode|old mode|new mode)\s+(\d+)/.test(line)) {
       const mode = RegExp.$1;
       if (mode === '120000' || mode === '160000') {
@@ -193,14 +232,14 @@ export function parseUnifiedDiff(patchText) {
       continue;
     }
     if (line.startsWith('--- ')) {
-      const p = stripDiffPrefix(line.slice(4));
+      const p = stripDiffPrefix(extractHeaderPath(line.slice(4)));
       if (p === null) current.isNew = true;
       else current.oldPath = p;
       i++;
       continue;
     }
     if (line.startsWith('+++ ')) {
-      const p = stripDiffPrefix(line.slice(4));
+      const p = stripDiffPrefix(extractHeaderPath(line.slice(4)));
       if (p === null) current.isDelete = true;
       else current.newPath = p;
       i++;
@@ -327,18 +366,32 @@ export async function applyUnifiedDiffSafe(targetDir, patchText) {
   return { method: 'pure-js', filesChanged: planned.map(p => p.relPath) };
 }
 
-function runGitApplyStdin(gitExe, cwd, args, patchText, gitEnv) {
+function runGitApplyStdin(gitExe, cwd, args, patchText, gitEnv, timeoutMs = 30_000) {
   return new Promise((resolveRun, rejectRun) => {
     const child = spawn(
       gitExe,
       ['--no-optional-locks', '-c', `core.hooksPath=${devNull}`, '-c', 'core.fsmonitor=false', ...args],
       { cwd, env: gitEnv, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true },
     );
-    let stdout = '', stderr = '';
+    let stdout = '', stderr = '', settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try { child.kill('SIGKILL'); } catch { /* ignore */ }
+      rejectRun(new Error(`WORKSPACE_LANE_PATCH_CONFLICT: git apply timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
     child.stdout.on('data', d => { stdout += d; });
     child.stderr.on('data', d => { stderr += d; });
-    child.once('error', rejectRun);
+    child.once('error', err => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      rejectRun(err);
+    });
     child.once('close', code => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
       if (code === 0) resolveRun({ stdout, stderr });
       else rejectRun(new Error(`WORKSPACE_LANE_PATCH_CONFLICT: git apply failed (code ${code}): ${stderr.trim() || stdout.trim()}`));
     });
@@ -433,7 +486,14 @@ export async function verifyAndApplyBundle({
 
   const gitEnv = normalizeSpawnEnv(processEnv, undefined, {
     stripGit: true,
-    extra: { LC_ALL: 'C', LANG: 'C.UTF-8', GIT_TERMINAL_PROMPT: '0' },
+    extra: {
+      LC_ALL: 'C',
+      LANG: 'C.UTF-8',
+      GIT_TERMINAL_PROMPT: '0',
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_CONFIG_GLOBAL: devNull,
+      GIT_CONFIG_SYSTEM: devNull,
+    },
   });
   const gitExe = existsSync(join(realTarget, '.git')) ? await findExecutable('git', gitEnv, false) : null;
 
