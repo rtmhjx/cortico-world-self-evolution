@@ -99,6 +99,9 @@ pnpm add cortico-world-self-evolution
 | `allowWrite` | `boolean`（默认 `true`） | WebUI 开关：是否启用 `workspace_write` / `workspace_edit`（与 `permissions` 取交集） |
 | `allowExecute` | `boolean`（默认 `false`） | WebUI 开关：默认关闭；手动开启后启用 `workspace_run` / `workspace_job`（与 `permissions` 取交集；`workspace-write` 下需同时勾选 `unconfinedExecute`） |
 | `allowSubagent` | `boolean`（默认 `false`） | 位于 WebUI「异步编码子代理」组；默认关闭，手动开启且需同时启用 `allowExecute`（及 `danger-full-access` 或 `unconfinedExecute: true`），保存后重启 World 生效 |
+| `allowSkills` | `boolean`（默认 `false`） | 位于 WebUI「本地沉淀技能」组；默认关闭（零磁盘触碰、零提示词追加），开启需具备 `read` 与 `write` 权限（纯自然语言技能无需开启 `allowExecute`） |
+| `skillsDir` | `string`（默认 `""`） | 本地技能目录绝对路径；留空默认 `<root>/skills`；`workspace-write` 模式下必须位于 `root` 内 |
+| `skillsIndexMax` | `integer`（默认 `12`） | 注入环境提示词的技能索引条目上限（`1` ~ `32`，整块索引严格不超过 `1024` 字节） |
 | `subagentAllowedAgents` | `string \| string[]`（默认包含全部 5 个适配器） | WebUI 填逗号分隔的名称，配置文件也接受字符串数组；`detect` 与 `spawn` 仅使用名单中的适配器，留空禁止全部 |
 | `subagentMaxConcurrent` | `integer`（默认 `3`） | 每个作业目录可同时运行 1–16 个子代理，满额时拒绝新任务 |
 | `subagentDefaultTimeoutMs` | `integer`（默认 `1800000`） | 从后台准备到 CLI 退出的超时，单次可传 `timeoutMs`，范围 100–2147483647 毫秒 |
@@ -162,6 +165,16 @@ pnpm add cortico-world-self-evolution
 - **协议与自定义适配器**：内置适配器通过标准输入发送完整任务。派发 OpenCode 时会探测本机 `run --help`（带短超时保护），支持 `--standalone` 时采用独立服务模式，1.x 旧版采用进程内 `run` 模式（[OpenCode CLI](https://opencode.ai/docs/cli/)）。`subagentCustomCommand` 可填 `["node","/absolute/path/to/agent.mjs"]` 从 stdin 读取任务，或在原生程序参数中放置单独一项 `"{prompt}"`；Windows 批处理（`.cmd` / `.bat`）仅支持 stdin 与不含 Shell 元字符的固定参数。扩展新协议时，在 `src/config.mjs` 登记名称并在 `src/runtime/subagent-adapters.mjs` 注册适配器描述符即可复用队列与交接体系。
 - **权限边界与目录建议**：`subagentAllowedAgents` 仅约束 `workspace_subagent`，启用 `workspace_run` 仍可执行宿主命令；CLI 子进程使用宿主账户权限并受 `envDenylist` 约束。建议将 `jobsDir` 置于源码仓库之外，避免共享工作区混入作业持久化文件。
 - **跨平台进程树回收**：Windows 首次派发时在临时目录通过系统 .NET Framework 自带 `csc.exe` 编译进程管理器并在缓存失效时自动重编；每个任务独占一个 Windows Job Object，CLI 退出或取消时连带回收所有后代进程。Linux 则在 Leader 退出或任务取消时向进程组（及可选的 `systemd` user scope cgroup）发送 `SIGKILL`。
+
+---
+
+## 本地沉淀技能（`allowSkills`）
+
+默认关闭（`allowSkills: false`），不创建目录、不写入文件、不向系统提示词追加内容，且不新增额外工具（`describe.tools` 仍为 6 个）。开启后需具备 `read` + `write` 权限：
+
+1. **目录契约与自动种入**：首次启动自动创建 `<skillsDir>`、`_draft/`、`_template/`（含 `SKILL.md`、`run.mjs`、`fixtures/sample.json`）、`SKILLS-GUIDE.md`、`.gitignore` 并初始化本地 Git 仓库（绝不覆盖已有文件）。
+2. **软硬分层与 World 零依赖**：`SKILL.md` 描述何时用、前置条件与模型裁量点；`run.mjs` 仅用 Node.js 24+ `node:` 内置模块，严禁直连其他 World 的本地端口或读写其 `dataDir`（跨 World 能力仅在 `requires` 软声明并附降级分支）。
+3. **草稿转正与回滚**：用户认可后先落 `_draft/<name>/`，通过 `--check` 与 `--selftest` 并二次真实复用再转正至顶层并 `git commit`；出错才修，回归直接 `git revert`。系统按当前平台与 `workspace_run` 实测使用计数动态排序（30 天未用自动移出索引，总量硬控 `<= 1 KB`）。
 
 ---
 

@@ -1,8 +1,9 @@
 import { basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { defaults, ID, permits, settings, subagentEnabled } from './config.mjs';
+import { defaults, ID, permits, settings, skillsEnabled, subagentEnabled } from './config.mjs';
 import { isInside } from './runtime/paths.mjs';
 import { resolveWorkspaceShell } from './runtime/shell.mjs';
+import { createSkillsIndex, ensureSkillsWorkspace, formatSkillsPrompt, resolveSkillUsageFile } from './runtime/skills.mjs';
 import { getWorkspaceSpecs } from './tool-specs.mjs';
 import { workspaceWebUi } from './web-ui.mjs';
 
@@ -116,6 +117,7 @@ function create(ctx) {
   const shellName = basename(resolveWorkspaceShell());
   const subagentGate = () => subagentEnabled(ctx?.cfg);
   const executeGate = () => permits(ctx?.cfg, 'execute');
+  const skillsGate = () => skillsEnabled(ctx?.cfg);
 
   function enqueue(work) {
     const result = lifecycle.then(work);
@@ -130,7 +132,12 @@ function create(ctx) {
   function currentState() {
     if (active) {
       const permissions = new Set([...active.cfg.permissions].filter(p => permits(ctx?.cfg, p)));
-      const cfg = { ...active.cfg, permissions, allowSubagent: active.cfg.allowSubagent && subagentGate() };
+      const cfg = {
+        ...active.cfg,
+        permissions,
+        allowSubagent: active.cfg.allowSubagent && subagentGate(),
+        allowSkills: active.cfg.allowSkills && skillsGate(),
+      };
       return { cfg, specs: getWorkspaceSpecs(cfg) };
     }
     try {
@@ -156,6 +163,19 @@ function create(ctx) {
       const skillNote = cfg.permissions.has('read') && (cfg.unrestricted || (cfg.root && isInside(cfg.root, skillPath)))
         ? `首次读写本机文件或执行复杂/跨平台命令前，先用 \`workspace_read\` 读取内置实战手册 \`${skillPath}\`。`
         : '';
+      let skillsPrompt = '';
+      if (skillsEnabled(cfg) && cfg.skillsDir) {
+        const idx = active?.runtime?.skillsIndex
+          ?? createSkillsIndex({
+            skillsDir: cfg.skillsDir,
+            maxItems: cfg.skillsIndexMax,
+            usageFile: resolveSkillUsageFile(cfg.skillsDir, cfg.jobsDir),
+          });
+        skillsPrompt = formatSkillsPrompt({
+          skillsDir: cfg.skillsDir,
+          indexResult: idx.render({ executeAllowed: cfg.permissions.has('execute') }),
+        });
+      }
       return {
         'workspace.mode': cfg.mode,
         'workspace.scope': scope,
@@ -164,6 +184,7 @@ function create(ctx) {
         'workspace.subagent': specs.some(s => s.name === 'workspace_subagent') ? '已开启' : '已关闭',
         'workspace.tools': tools,
         'workspace.skillNote': skillNote,
+        'workspace.skills': skillsPrompt,
       };
     },
     webUi(language = 'zh') {
@@ -205,6 +226,7 @@ function create(ctx) {
           if (owner !== lease) return;
           const runCfg = settings(ctx);
           if (runCfg.deprecated.length) host?.log?.warn('workspace.config', { deprecated: runCfg.deprecated });
+          if (skillsEnabled(runCfg) && runCfg.skillsDir) ensureSkillsWorkspace(runCfg.skillsDir);
           const { openWorkspace } = await import('./runtime/index.mjs');
           if (owner !== lease) return;
           const runtime = await openWorkspace({

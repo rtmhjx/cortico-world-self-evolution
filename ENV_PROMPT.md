@@ -3,3 +3,5 @@
 {{workspace.tools}}
 
 {{workspace.skillNote}}
+
+{{workspace.skills}}

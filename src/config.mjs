@@ -1,4 +1,5 @@
 import { isAbsolute, join } from 'node:path';
+import { isInside } from './runtime/paths.mjs';
 
 export const ID = 'workspace';
 const toggles = { read: 'allowRead', write: 'allowWrite', execute: 'allowExecute' };
@@ -22,6 +23,9 @@ export const LIMITS = Object.freeze({
   readBytes: Object.freeze({ min: 4, max: 262_144, default: 65_536 }),
   dirEntriesMax: 1000,
   changedFilesMax: 100,
+  skillsIndexMax: Object.freeze({ min: 1, max: 32, default: 12 }),
+  skillsIndexBytes: 1024,
+  skillsStaleMs: 30 * 86400_000,
 });
 
 export const DEFAULT_WAIT_LIMIT = LIMITS.waitMs.defaultMax;
@@ -50,6 +54,28 @@ export function permits(cfg, permission) {
 
 export function subagentEnabled(cfg) {
   return cfg?.allowSubagent === true && permits(cfg, 'execute');
+}
+
+export function skillsEnabled(cfg) {
+  return cfg?.allowSkills === true && permits(cfg, 'read') && permits(cfg, 'write');
+}
+
+export function skillsSettings({
+  allowSkills = false,
+  skillsDir = '',
+  skillsIndexMax = LIMITS.skillsIndexMax.default,
+} = {}) {
+  if (typeof allowSkills !== 'boolean') throw new Error('allowSkills must be a boolean');
+  if (typeof skillsDir !== 'string' || (skillsDir.trim() && !isAbsolute(skillsDir.trim()))) {
+    throw new Error('skillsDir must be empty or an absolute path on the World host');
+  }
+  assertIntRange(
+    skillsIndexMax,
+    LIMITS.skillsIndexMax,
+    `skillsIndexMax must be an integer from ${LIMITS.skillsIndexMax.min} to ${LIMITS.skillsIndexMax.max}`,
+    Error,
+  );
+  return { allowSkills, skillsDir: skillsDir.trim(), skillsIndexMax };
 }
 
 // The API 6 generic config editor supports text and numeric pairs, but no
@@ -109,6 +135,7 @@ export function defaults() {
     allowRead: true, allowWrite: true, allowExecute: false, permissions: [...PERMS],
     protectedPaths: [], unconfinedExecute: false, loginShell: true, envDenylist: [],
     ...subagentSettings(),
+    ...skillsSettings(),
   };
 }
 
@@ -152,10 +179,17 @@ export function settings(ctx) {
   if (!Array.isArray(envDenylist) || envDenylist.some(k => typeof k !== 'string' || !k)) {
     throw new Error('envDenylist must be an array of non-empty variable names');
   }
+  const root = hostPath(cfg, 'root', ctx?.botDir || '');
+  const skills = skillsSettings(cfg);
+  const skillsDir = skills.skillsDir || (root ? join(root, 'skills') : '');
+  if (!unrestricted && skills.allowSkills && skillsDir && (!root || !isInside(root, skillsDir))) {
+    throw new Error('skillsDir must be inside root in workspace-write mode');
+  }
   return {
     mode, unrestricted, permissions, maxWaitMs, defaultTimeoutMs, idleAlertMs,
     protectedPaths, loginShell, isolateScope, envDenylist, ...subagentSettings(cfg),
-    root: hostPath(cfg, 'root', ctx?.botDir || ''),
+    ...skills, skillsDir,
+    root,
     jobsDir: hostPath(cfg, 'jobsDir', ctx?.dataDir ? join(ctx.dataDir, 'workspace-jobs') : ''),
     deprecated: [
       cfg.search === true && 'search',

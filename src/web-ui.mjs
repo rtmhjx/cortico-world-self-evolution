@@ -1,5 +1,5 @@
 import { fileURLToPath } from 'node:url';
-import { AGENTS, ID, LIMITS } from './config.mjs';
+import { AGENTS, ID, LIMITS, skillsEnabled } from './config.mjs';
 
 const envPromptPath = fileURLToPath(new URL('../ENV_PROMPT.md', import.meta.url));
 const owner = `world:${ID}`;
@@ -53,6 +53,25 @@ function workspaceConfigGroups(zh) {
         zh ? '输入 JSON 数组文本（如 ["node","/path/to/agent.mjs"]），首项为程序，其余为独立参数；任务默认通过 stdin 传入，原生程序也可用单独一项 "{prompt}" 接收；留空停用 custom。' :
           'Enter a JSON array of executable and arguments (e.g. ["node","/path/to/agent.mjs"]). Tasks arrive on stdin, or as a standalone "{prompt}" argument for native executables; leave blank to disable custom.'),
     }),
+    group(`${owner}:skills`, zh ? '本地沉淀技能' : 'Local Skills',
+      zh
+        ? '默认关闭；开启后在技能目录自动初始化模板与 Git 仓库，按平台与使用频率向提示词注入精简技能索引。'
+        : 'Off by default. Enables local skill workspace seeding, Git versioning, and a compact platform-filtered index in the system prompt.', {
+      'worlds.workspace.allowSkills': field('boolean', zh ? '启用本地沉淀技能' : 'Enable Local Skills',
+        zh
+          ? '默认关闭。需同时具备读取与写入权限（allowRead + allowWrite）；纯自然语言技能无需开启命令执行。'
+          : 'Off by default. Requires read and write permissions; pure prompt skills work without command execution.'),
+      'worlds.workspace.skillsDir': field('string', zh ? '技能目录' : 'Skills Directory',
+        zh
+          ? '本机绝对路径；留空默认使用 <root>/skills。在 workspace-write 模式下必须位于工作区根目录内。'
+          : 'Absolute path on the host; leave blank for <root>/skills. Must stay inside root in workspace-write mode.',
+        { 'x-path': { kind: 'directory' } }),
+      'worlds.workspace.skillsIndexMax': field('integer', zh ? '索引条目上限' : 'Max Indexed Skills',
+        zh
+          ? `注入环境提示词的技能条目上限（${LIMITS.skillsIndexMax.min}–${LIMITS.skillsIndexMax.max}，默认 ${LIMITS.skillsIndexMax.default}，整块严格不超过 1 KB）。`
+          : `Maximum skills injected into the environment prompt (${LIMITS.skillsIndexMax.min}–${LIMITS.skillsIndexMax.max}, default ${LIMITS.skillsIndexMax.default}, capped at 1 KB).`,
+        { minimum: LIMITS.skillsIndexMax.min, maximum: LIMITS.skillsIndexMax.max }),
+    }),
     group(`${owner}:runtime`, zh ? '目录与执行参数' : 'Directories & Execution',
       zh
         ? '配置默认工作目录、后台作业持久化目录（请使用本地磁盘，勿放 NFS/SMB）、单次等待上限与后台防卡死参数。'
@@ -92,6 +111,7 @@ export function workspaceWebUi(language, snapshot, lampState, shellName) {
   const { cfg, specs, error } = snapshot;
   const zh = language === 'zh' || language === 'zh-Hant';
   const hasSubagent = specs.some(spec => spec.name === 'workspace_subagent');
+  const hasSkills = skillsEnabled(cfg);
   const hint = {
     online: zh ? `${cfg.mode} · ${specs.length} 个工具就绪` : `${cfg.mode} · ${specs.length} tools ready`,
     loading: zh ? '正在挂载工作区' : 'Mounting workspace',
@@ -105,6 +125,7 @@ export function workspaceWebUi(language, snapshot, lampState, shellName) {
       { label: zh ? '模式' : 'Mode', value: cfg.mode, tone: cfg.unrestricted ? 'on' : 'plain' },
       { label: zh ? '工具' : 'Tools', value: `${specs.length}/6`, tone: specs.length > 0 ? 'on' : 'off' },
       { label: zh ? '子代理' : 'Coding agents', value: hasSubagent ? (zh ? '开启' : 'On') : (zh ? '关闭' : 'Off'), tone: hasSubagent ? 'on' : 'off' },
+      { label: zh ? '沉淀技能' : 'Skills', value: hasSkills ? (zh ? '开启' : 'On') : (zh ? '关闭' : 'Off'), tone: hasSkills ? 'on' : 'off' },
       { label: 'Shell', value: shellName, tone: 'plain' },
     ],
     config: workspaceConfigGroups(zh),
@@ -124,6 +145,7 @@ export function workspaceWebUi(language, snapshot, lampState, shellName) {
         { name: 'workspace.subagent', description: zh ? '子代理开关与执行权限共同决定的状态。' : 'Effective coding agent state after checking execute permission.' },
         { name: 'workspace.tools', description: zh ? '按当前权限动态生成的可用工具与协作规则清单。' : 'Active tool list and workflow rules generated from current permissions.', multiline: true },
         { name: 'workspace.skillNote', description: zh ? '当 SKILL.md 可读时附带的操作手册读取指引；不可读时为空。' : 'SKILL.md reading hint when accessible; empty otherwise.' },
+        { name: 'workspace.skills', description: zh ? '开启本地沉淀技能时注入的操作纪律与已过滤技能索引；关闭时为空。' : 'Local skills guidance and filtered index when allowSkills is enabled; empty otherwise.', multiline: true },
       ],
     }],
   };
