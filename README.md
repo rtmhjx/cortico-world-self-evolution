@@ -2,13 +2,13 @@
 
 > **收起多余的零碎扩展，把注意力还给模型。**
 >
-> **一句话定位**：让普通桌宠长出手脚、走向 **Super Agent** 的零第三方依赖底座 World —— 面向 **Cortico / Coopanion**（兼容 World API 6 宿主，支持 Linux 与 Windows），基于 Node.js 24+，内置编译期双 Profile 策略内核与部署/Memory 读写护栏，提供独立工作区安全起步、版本校验原子写改、SQLite 锁持久化异步后台作业与完工自动唤醒、独立 Git worktree 异步编码子代理，以及可选本地沉淀技能（`allowSkills`）与审批防篡改，内置实战 [`skills/workspace/SKILL.md`](skills/workspace/SKILL.md)。
+> **一句话定位**：让普通桌宠长出手脚、走向 **Super Agent** 的零第三方依赖底座 World —— 面向 **Cortico / Coopanion**（兼容 World API 6 宿主，支持 Linux 与 Windows），基于 Node.js 24+，内置编译期双 Profile 策略内核与部署/Memory 读写护栏，提供独立工作区安全起步、版本校验原子写改、SQLite 锁持久化异步后台作业与完工自动唤醒、独立 Git worktree 与零凭据轻量沙箱支线（Podman / Docker / bwrap / WSL2 + 纯人工 `bundleHash` Apply Gate），以及可选本地沉淀技能（`allowSkills`）与审批防篡改，内置实战 [`skills/workspace/SKILL.md`](skills/workspace/SKILL.md)。
 
 ---
 
 ## 核心特性对比
 
-| 维度 | 常见轻量文件 / Shell 插件 | `cortico-world-self-evolution` v2.4.0 |
+| 维度 | 常见轻量文件 / Shell 插件 | `cortico-world-self-evolution` v2.5.0 |
 | --- | --- | --- |
 | **依赖体积** | 依赖大量打包器或原生插件，跨平台安装易卡在编译环节 | **零第三方 npm 依赖**，安装包直接加载 |
 | **安全起步** | 默认直接放开宿主全局读写与命令执行，误操作风险高 | **默认 `workspace-write` 独立工作区（`<dataDir>/workspace`）+ 部署/Memory 读写护栏**，且默认关闭命令、子代理与本地沉淀技能 |
@@ -16,7 +16,7 @@
 | **工具面密度** | 工具繁多、含顶层 `oneOf` 等复杂组合 Schema，拒收率高 | 默认 3 个文件工具（`read / write / edit`）；按需开启执行解锁 `run / job`（5 个），再开启编码子代理共 6 个；开启 `allowSkills` 零新增工具 |
 | **能力沉淀** | 每次新会话重复手写脚本或口头提醒边界，易飘移 | 可选开启 `allowSkills`：本地 Git 管理「软外壳 `SKILL.md` + 纯 Node 24 硬内核 `run.mjs`」，支持 `requireSkillApproval` sha256 审批防注入 |
 | **任务模型** | 同步阻塞超时或靠模型死循环空轮询烧光上下文 | 开启 `allowExecute` 后，`workspace_run` 超时或 `waitMs: 0` 自动转持久化后台作业（并发上限 8），preview/事件自动脱敏 |
-| **外部 CLI 调度** | 主对话干重活时聊天卡死 | 可显式开启 `workspace_subagent` 调度编码 CLI，按任务隔离 Git worktree，完工后由 `workspace.subagent` 回读交接摘要 |
+| **外部 CLI 与沙箱支线** | 主对话干重活时聊天卡死，或工作区暴露凭据 | 可显式开启 `workspace_subagent` 调度编码 CLI（Git worktree），或传 `sandbox: true` 拉起零凭据沙箱支线（`lane-runner` + tracked 快照），仅经人工 CLI/WebUI 按 `bundleHash` 审批合入 |
 | **编辑安全** | `sed` / 重定向易转义炸裂、丢失可执行权限或卡死 CRLF | `workspace_read` 返回 `version`；`workspace_write` / `workspace_edit` 原子替换（8 MiB 编辑上限）保留权限并自动兼容 CRLF |
 | **中小模型适配** | 只丢工具定义，小模型高频踩引号、轮询、报错不知所措坑 | 内置含最小 JSON 示例与「报错 → 下一步」速查表的 [`skills/workspace/SKILL.md`](skills/workspace/SKILL.md) |
 
@@ -124,6 +124,9 @@ pnpm add cortico-world-self-evolution
 | `permissions` | `string[]`（默认 `["read", "write", "execute"]`） | 在两种 `mode` 下均生效，作为权限上限与 `allowRead` / `allowWrite` / `allowExecute` 取交集决定暴露的工具子集，用户仅凭 WebUI 开关即可按需解锁（旧版 `"network"` 已废弃，保留兼容忽略并告警） |
 | `unconfinedExecute` | `boolean`（默认 `false`） | 当处于 `workspace-write` 模式且手动开启了 `allowExecute` 时，必须显式设为 `true` |
 | `allowDeploymentAccess` | `boolean`（默认 `false`） | 是否允许文件工具与默认命令 `cwd` 访问部署与 Memory 路径（`<botDir>/memory`、`<botDir>/workspace`、`.env`、`config.json`、`providers`、`dataDir`、`packageDir`）；非布尔值会被拒绝，修改后需重启 World 生效 |
+| `sandboxEngine` | `string`（默认 `"auto"`） | 沙箱支线引擎偏好（`auto`、`podman`、`docker`、`bwrap`、`wsl-bwrap`、`weak`）；`auto` 按 Tier A → Tier B 自动探测 |
+| `allowWeakSandbox` | `boolean`（默认 `false`） | 默认关闭；显式开启后才允许在无 Podman/Docker/bwrap 时退化为 Tier C `weak-node-permission`（无网络隔离、禁用子进程，诚实标注 `isolation: "weak"`） |
+| `laneTtlMs` | `integer`（默认 `3600000`） | 沙箱支线快照与产物自动回收 TTL（`10000`–`604800000` 毫秒，默认 1 小时）；启动时自动清理过期及孤儿支线 |
 | `protectedPaths` | `string[]`（默认 `[]`） | 禁止文件工具写入/编辑的宿主机绝对路径列表（兼容旧环境变量 `TINA_PROTECTED_WRITE_PATHS` / `TINA_ALLOW_PROTECTED_WRITES`，环境变量已标记 deprecated） |
 | `loginShell` | `boolean`（默认 `true`） | POSIX 下 `script` 模式是否使用 `-lc` 登录 Shell（设为 `false` 改用 `-c`） |
 | `isolateScope` | `boolean`（可选，不在 `defaults()` 中） | Linux 下启用 `systemd-run --user --scope` 内存隔离（兼容 `TINA_WORKSPACE_ISOLATE_SCOPE=1`） |
@@ -160,10 +163,10 @@ node scripts/build-profiles.mjs --verify
 | `workspace_write` | 写入完整 UTF-8 文件：不传 `version` 时独占新建并自动创建父目录（已存在则报 `WORKSPACE_EXISTS`）；传 `version` 时校验版本并原子覆盖 |
 | `workspace_edit` | 按 `version` 执行 `edits[]` 单处或多处精确替换（支持 CRLF 自动回退匹配，8 MiB 单文件大小上限，原子生效并保留原文件权限位） |
 | `workspace_run` | 手动开启 `allowExecute` 后可用：以宿主 OS 账户权限执行 `script`（Linux Bash / Windows PowerShell）或 `command` + `args`；采集保留头 4 KB + 尾 12 KB，超时（默认 30 分钟硬超时兜底）或 `waitMs: 0` 转后台作业（并发上限 8） |
-| `workspace_job` | 手动开启 `allowExecute` 后可用：对后台作业执行 `list`（含已脱敏命令 `preview`）/ `read`（运行中可实时查看 `outputTail`、`outputBytes`、`idleMs` 与 `stalled`）/ `cancel` |
+| `workspace_job` | 手动开启 `allowExecute` 后可用：对后台作业执行 `list` / `read` / `cancel`，或传入 `laneId` 对沙箱支线执行 `status` / `cancel` / `discard` |
 | `workspace.job` 事件 | 后台作业结束后以 `flush` 触发唤醒原会话（事件摘要携带退出码与脱敏预览），并在静默无输出满 `idleAlertMs` 时发送中性仍在运行提醒（不强杀进程，且 `senderKey` 与完工事件隔离）；持久异常积压带保留数量与保留天数硬兜底清理 |
-| `workspace_subagent` | 手动开启 `allowExecute` 与 `allowSubagent` 后可用：提供 `detect / spawn / list / read / cancel / cleanup`；普通 `workspace_job` 只管理命令作业 |
-| `workspace.subagent` 事件 | 每个编码任务结束后通过持久化作业的 `flush` 通知唤醒主路，附任务 ID、适配器、状态和可用的退出码；静默无输出满 `idleAlertMs` 时同样发送中性仍在运行提醒（不强杀进程，且不干扰最终完工唤醒） |
+| `workspace_subagent` | 手动开启 `allowExecute` 与 `allowSubagent` 后可用：提供 `detect / spawn / list / read / cancel / cleanup`；传入 `sandbox: true` 时走零凭据沙箱支线（不直接修改宿主目录） |
+| `workspace.subagent` 事件 | 每个编码任务或沙箱支线结束后通过持久化作业的 `flush` 通知唤醒主路，附任务 ID、适配器/支线信息、状态和可用的退出码；静默无输出满 `idleAlertMs` 时同样发送中性仍在运行提醒（不强杀进程，且不干扰最终完工唤醒） |
 
 ### 派发和验收编码任务
 
@@ -186,6 +189,32 @@ node scripts/build-profiles.mjs --verify
 - **协议与自定义适配器**：内置适配器通过标准输入发送完整任务。派发 OpenCode 时会探测本机 `run --help`（带短超时保护），支持 `--standalone` 时采用独立服务模式，1.x 旧版采用进程内 `run` 模式（[OpenCode CLI](https://opencode.ai/docs/cli/)）。`subagentCustomCommand` 可填 `["node","/absolute/path/to/agent.mjs"]` 从 stdin 读取任务，或在原生程序参数中放置单独一项 `"{prompt}"`；Windows 批处理（`.cmd` / `.bat`）仅支持 stdin 与不含 Shell 元字符的固定参数。扩展新协议时，在 `src/config.mjs` 登记名称并在 `src/runtime/subagent-adapters.mjs` 注册适配器描述符即可复用队列与交接体系。
 - **权限边界与目录建议**：`subagentAllowedAgents` 仅约束 `workspace_subagent`，启用 `workspace_run` 仍可执行宿主命令；CLI 子进程使用宿主账户权限并受 `envDenylist` 约束。**worktree 只隔离文件范围，不隔离执行与网络**：子代理 CLI 仍在宿主账户下运行。建议将 `jobsDir` 置于源码仓库之外，避免共享工作区混入作业持久化文件。
 - **跨平台进程树回收**：Windows 首次派发时在临时目录通过系统 .NET Framework 自带 `csc.exe` 编译进程管理器并在缓存失效时自动重编；每个任务独占一个 Windows Job Object，CLI 退出或取消时连带回收所有后代进程。Linux 则在 Leader 退出或任务取消时向进程组（及可选的 `systemd` user scope cgroup）发送 `SIGKILL`。
+
+### 轻量沙箱支线（Sandbox Lanes，v2.5.0）
+
+为避免 `git worktree` 共享宿主 `.git/hooks` 与 `core.fsmonitor` 带来的宿主反杀风险，并保持 LLM 侧 **0 新增工具**，v2.5.0 在现有 `workspace_subagent` / `workspace_job` 上提供轻量沙箱支线：
+
+1. **分层引擎探测（`cortico-wse sandbox probe`）**：
+   - **Tier A（Podman / Docker）**：优先 rootless Podman；使用 `--rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --pids-limit 128 --memory 1g --tmpfs /tmp:rw,noexec,nosuid,size=128m`，绝不挂载 `docker.sock`；若 Docker 用户处于 `docker` 组则明确告警 `dockerGroupEquivalentToRoot: true`。
+   - **Tier B-Linux（`bwrap`）与 Tier B-Win（`wsl-bwrap`）**：通过真实 `--unshare-all --die-with-parent --clearenv` smoke probe 验证可用性；若 Ubuntu AppArmor（`apparmor_restrict_unprivileged_userns=1`）阻断 userns，诚实报告不可用与修复指引（Windows 原生 AppContainer 留待 v2.6）。
+   - **Tier C（`weak-node-permission`）**：无容器/bwrap 时默认拒绝（`WORKSPACE_SANDBOX_UNAVAILABLE`）；仅在显式开启 `allowWeakSandbox: true`（或测试传入 `allowWeakFallback: true`）时以 `node --permission --allow-fs-read=<lane> --allow-fs-write=<lane>`（禁用 `child_process`、零宿主 API Key）降级运行，且诚实标注 `isolation: "weak"`、`isTrueSandbox: false`。
+2. **宿主留 LLM、沙箱跑零凭据 `lane-runner.mjs`**：通过 `createTrackedSnapshot()` 导出 tracked 文件到 `<dataDir>/lanes/<laneId>/work/` 并独立 `git init`（`core.hooksPath=/dev/null`）；`lane-runner.mjs` 剔除一切敏感环境变量并通过 NDJSON over stdio 提供受限读写改跑能力。
+3. **证据分层与纯人工 Apply Gate（`bin/cortico-wse.mjs`）**：产物目录 `<dataDir>/lanes/<laneId>/bundle/` 包含 `patch.diff`、`artifacts/`、`evidence.json`（严格区分可信的 `hostVerified` 与不可信的 `sandboxReported`）及确定性 `bundleHash`。**Apply 绝不暴露给 LLM 工具**，仅由人类通过 CLI 或宿主 API 绑定 `bundleHash` 合入：
+
+```sh
+# 实测宿主机沙箱引擎可用性与修复指引
+node bin/cortico-wse.mjs sandbox probe
+
+# 列出与审查沙箱支线证据（含 bundleHash 与 hostVerified/sandboxReported 分层）
+node bin/cortico-wse.mjs lane list --data-dir <dataDir>
+node bin/cortico-wse.mjs lane inspect <laneId> --data-dir <dataDir>
+
+# 人工确认 bundleHash 后安全合入目标目录（静态拦截 .. / .git / symlink / +x 与防 TOCTOU）
+node bin/cortico-wse.mjs lane apply <laneId> --approve-hash <bundleHash> --target <targetDir> --data-dir <dataDir>
+
+# 丢弃无需保留的沙箱支线
+node bin/cortico-wse.mjs lane discard <laneId> --data-dir <dataDir>
+```
 
 ---
 

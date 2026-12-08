@@ -19,9 +19,11 @@ function extractImportSpecifiers(source) {
 test('T-pkg: package.json aligns with Cortina spec, has zero third-party deps, and src only imports node:/relative modules', async () => {
   const pkg = JSON.parse(await readFile(join(repoRoot, 'package.json'), 'utf8'));
   assert.match(pkg.version, /^2\.\d+\.\d+$/);
-  for (const requiredFile of ['src', 'assets', 'skills', 'ENV_PROMPT.md', 'describe.json', 'CHANGELOG.md', 'README.md', 'LICENSE']) {
+  for (const requiredFile of ['bin', 'src', 'assets', 'skills', 'ENV_PROMPT.md', 'describe.json', 'CHANGELOG.md', 'README.md', 'LICENSE']) {
     assert.ok(pkg.files.includes(requiredFile), `package.json files missing ${requiredFile}`);
   }
+  assert.equal(pkg.bin?.['cortico-wse'], './bin/cortico-wse.mjs');
+  assert.equal(existsSync(join(repoRoot, pkg.bin['cortico-wse'])), true);
   assert.equal(pkg.cortico.kind, 'world');
   assert.equal(pkg.cortico.api, 6);
   assert.equal(pkg.cortico.displayName, '自我进化');
@@ -47,7 +49,7 @@ test('T-pkg: package.json aligns with Cortina spec, has zero third-party deps, a
   assert.equal(existsSync(join(repoRoot, 'npm-shrinkwrap.json')), false);
   assert.equal(existsSync(join(repoRoot, 'node_modules')), false);
 
-  const srcFiles = await Array.fromAsync(glob('src/**/*.mjs', { cwd: repoRoot }));
+  const srcFiles = await Array.fromAsync(glob('{src,bin}/**/*.mjs', { cwd: repoRoot }));
   assert.ok(srcFiles.length > 0);
   for (const file of srcFiles) {
     const content = await readFile(join(repoRoot, file), 'utf8');

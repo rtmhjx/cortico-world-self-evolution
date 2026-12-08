@@ -2,6 +2,18 @@
 
 All notable changes to `cortico-world-self-evolution` are documented in this file.
 
+## [2.5.0] - 2026-12-08
+
+### Added
+- **Tiered sandbox engine probing & command builder (`src/sandbox/engines.mjs`)**: Zero-dependency `detectSandboxEngines()` and `buildSandboxSpawnSpec()` across Tier A (rootless Podman preferred, then Docker with `--rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --pids-limit 128 --memory 1g --tmpfs /tmp:rw,noexec,nosuid,size=128m`, never mounting `docker.sock`, flagging `dockerGroupEquivalentToRoot`), Tier B-Linux (`bwrap` with real smoke probe and Ubuntu AppArmor `apparmor_restrict_unprivileged_userns` diagnostics + optional `systemd-run --user --scope`), Tier B-Win (`wsl.exe --exec bwrap`, documenting native AppContainer as v2.6), and Tier C (`weak-node-permission` running `node --permission` without `child_process`, honestly labeled `isolation: 'weak'`, `isTrueSandbox: false`, refused by default unless `allowWeakSandbox` / `allowWeakFallback` is opted in).
+- **Zero-credential sandbox `lane-runner.mjs` (`src/sandbox/lane-runner.mjs`)**: Standalone ~315-line ESM worker speaking NDJSON over stdio (`ping`, `read`, `list`, `write`, `edit`, `run`, `shutdown`), enforcing `LANE_ROOT` containment (`realpath` + `O_NOFOLLOW` + `.git/` exclusion), scrubbing and self-checking `process.env` against host API key leaks, and running child commands with a minimal whitelist environment.
+- **Tracked snapshot & lane lifecycle manager (`src/sandbox/snapshot.mjs`, `src/sandbox/lanes.mjs`)**: Abandons `git worktree` (blocking `.git/hooks` and `core.fsmonitor` host pivoting) in favor of tracked file snapshots (`git ls-files -z` or filtered directory copy excluding `.git`, `node_modules`, `.env*`, and escaping symlinks) with standalone `git init` (`core.hooksPath=/dev/null`). Adds `LaneManager` under `<dataDir>/lanes/<laneId>/` and startup `cleanupOrphanLanes()` for TTL expiry, dead-PID orphans, container cleanup, and audit logging.
+- **Bundle integrity, evidence trust separation & human-only Apply Gate (`src/sandbox/bundle.mjs`, `src/sandbox/apply-gate.mjs`, `bin/cortico-wse.mjs`)**: Generates `patch.diff`, `artifacts/`, `evidence.json` (`hostVerified.trusted = true` vs `sandboxReported.trusted = false`), and deterministic SHA-256 `bundleHash` in `manifest.json`. `verifyAndApplyBundle()` prevents TOCTOU via full hash recomputation, scans diff headers to reject traversal, `.git`/`.gitmodules`, symlinks (`120000`), and mode changes (`100755` unless `allowModeChange`), enforces `guardedPaths` and `protectedPaths` confirmation, and applies safely to both Git and plain directories. Adds human CLI `cortico-wse` (`lane list/inspect/apply/discard`, `sandbox probe`).
+
+### Changed
+- **LLM surface kept at 0 new tools (`src/tool-specs.mjs`, `src/runtime/subagents.mjs`, `src/runtime/index.mjs`)**: Extended `workspace_subagent` (`sandbox`, `sandboxNetwork: 'none'`, `tests`) and `workspace_job` (`laneId`, `status` / `discard`) while keeping strictly 5/6 tool names, `cortico.api = 6`, and never exposing `apply` to LLM tools.
+- **Config, WebUI & package metadata (`src/config.mjs`, `src/web-ui.mjs`, `package.json`)**: Added `sandboxEngine`, `allowWeakSandbox`, and `laneTtlMs` to `defaults()` and the bilingual `world:workspace:sandbox` WebUI group; registered `"bin": { "cortico-wse": "./bin/cortico-wse.mjs" }`.
+
 ## [2.4.0] - 2026-12-08
 
 ### Security

@@ -1,9 +1,9 @@
 # Security model
 
 `cortico-world-self-evolution` is a Cortico/Coopanion **World** extension (World API 6) that
-gives an agent file, command, coding-agent, and opt-in local-skill tools inside a host process.
+gives an agent file, command, coding-agent, sandbox-lane, and opt-in local-skill tools inside a host process.
 This document describes the trust boundaries it enforces, what it does not enforce, and what
-operators remain responsible for. It reflects version 2.4.0.
+operators remain responsible for. It reflects version 2.5.0.
 
 ## Trust model
 
@@ -52,6 +52,9 @@ All boundary checks route through `src/policy/` (`createPolicy` / `policy.check(
 | `allowExecute` / `allowSubagent` | `false` | Command execution and coding agents stay off until manually enabled. |
 | `unconfinedExecute` | `false` | `workspace-write` + execute requires an explicit acknowledgement. |
 | `allowDeploymentAccess` | `false` | Deployment/Memory paths are read+write guarded (see below). |
+| `sandboxEngine` | `"auto"` | Tiered OS sandbox engine preference (`auto` / `podman` / `docker` / `bwrap` / `wsl-bwrap` / `weak`). |
+| `allowWeakSandbox` | `false` | Refuses Tier C (`weak-node-permission`) unless explicitly opted in; never claims strong isolation. |
+| `laneTtlMs` | `3600000` | Retention TTL (ms) before automatic orphan/expired lane teardown. |
 | `allowSkills` | `false` | Local skills seeding and prompt index stay disabled until enabled. |
 | `requireSkillApproval` | `false` | When enabled (recommended for public deployments), only sha256-approved skills in `approved-skills.json` enter the prompt index. |
 | `protectedPaths` | `[]` | Write-only guard for operator-chosen paths. |
@@ -99,11 +102,22 @@ the deployment itself.
   `root` when available, and protected against tool writes). Unapproved (`pending_review`) or
   modified (`tampered`) skills never enter `workspace.skills`.
 
+## Sandbox lanes & human-only Apply Gate (`src/sandbox/`)
+
+`workspace_subagent` with `sandbox: true` keeps the LLM loop in the host and executes only a
+credential-free worker (`src/sandbox/lane-runner.mjs`) inside the selected isolation tier:
+
+- **Tier A (`podman` / `docker`)**: Rootless Podman preferred; launches with `--rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --pids-limit 128 --memory 1g --tmpfs /tmp:rw,noexec,nosuid,size=128m`. Never mounts `docker.sock`. When `docker` group membership is detected on non-rootless Docker, `dockerGroupEquivalentToRoot: true` is surfaced honestly.
+- **Tier B-Linux (`bwrap`) / Tier B-Win (`wsl-bwrap`)**: Verified via a real `--unshare-all --die-with-parent --clearenv` smoke probe. When Ubuntu AppArmor (`apparmor_restrict_unprivileged_userns=1`) blocks unprivileged userns, `bwrap` reports `available: false` with actionable remediation rather than silent false availability. Native Windows AppContainer is deferred to v2.6.
+- **Tier C (`weak-node-permission`)**: Honest weak fallback (`isolation: 'weak'`, `isTrueSandbox: false`). Runs `node --permission --allow-fs-read=<laneDir> --allow-fs-write=<laneDir>` without `child_process` and with a minimal environment whitelist. Refused by default (`WORKSPACE_SANDBOX_UNAVAILABLE`) unless `allowWeakSandbox` / `allowWeakFallback` is explicitly enabled.
+- **Tracked snapshots instead of `git worktree`**: `createTrackedSnapshot()` exports tracked files (excluding `.git/`, `node_modules/`, `.env*`, and outside symlinks) into `<dataDir>/lanes/<laneId>/work/` and runs a standalone `git init` with `core.hooksPath=/dev/null` and `core.fsmonitor=false`. `<dataDir>/lanes/` remains inside guarded `dataDir`, blocking direct LLM tampering via `workspace_read`/`workspace_write`.
+- **Evidence trust separation & `bundleHash`-bound Apply Gate**: `evidence.json` separates `hostVerified` (`trusted: true`) from `sandboxReported` (`trusted: false`). Patch application (`apply`) is never exposed as an LLM tool; only the human CLI (`cortico-wse lane apply <id> --approve-hash <hash> --target <dir>`) and exported host API can apply bundles, after recomputing `bundleHash` (TOCTOU protection) and rejecting `..`, `.git/`, `.gitmodules`, symlinks (`120000`), mode changes (`100755`), `guardedPaths`, and unconfirmed `protectedPaths`.
+
 ## Residual risks (accepted or platform-inherent)
 
-1. **`execute` means full account rights.** Once command execution is on, read/write toggles,
-   `protectedPaths` and the deployment guard do not constrain the spawned process. This is a
-   platform limitation, not something the World can fix until OS sandbox lanes arrive in v2.5.0.
+1. **`execute` without `sandbox: true` means full account rights.** Once host command execution is on, read/write toggles,
+   `protectedPaths` and the deployment guard do not constrain unsandboxed `workspace_run` or `sandbox: false` subagent processes.
+   Use `workspace_subagent { sandbox: true }` with Tier A/B for OS-isolated execution.
 2. **Environment inheritance.** Child processes and subagents inherit the host environment,
    including API keys, unless `envDenylist` is configured.
 3. **Coding agents have no OS sandbox.** The CLI runs with host-account rights. A Git worktree

@@ -1,11 +1,14 @@
 {
   "name": "cortico-world-self-evolution",
-  "version": "2.4.0",
+  "version": "2.5.0",
   "type": "module",
-  "description": "Cortico / Coopanion World for Linux and Windows starting safely in workspace-write mode with deployment/Memory guardrails, compile-time profile policy kernel, atomic file edits, shell commands, durable background jobs, coding agents with Git worktree isolation, and local Git-versioned skills (allowSkills).",
+  "description": "Cortico / Coopanion World for Linux and Windows starting safely in workspace-write mode with deployment/Memory guardrails, compile-time profile policy kernel, atomic file edits, shell commands, durable background jobs, coding agents with Git worktree or OS sandbox lanes (Podman/Docker/bwrap/WSL2 + human-only Apply Gate), and local Git-versioned skills (allowSkills).",
   "author": "rtmhjx (https://github.com/rtmhjx)",
   "main": "./src/world.mjs",
   "exports": "./src/world.mjs",
+  "bin": {
+    "cortico-wse": "./bin/cortico-wse.mjs"
+  },
   "engines": {
     "node": ">=24"
   },
@@ -49,15 +52,16 @@
     "locales": {
       "zh": {
         "displayName": "自我进化",
-        "description": "为 Cortico / Coopanion 提供默认仅限独立工作区（workspace-write）与部署/Memory 读写护栏安全起步的宿主文件读写与版本校验原子批改；内置编译期双 Profile 策略内核，支持在 WebUI 手动开启完整工作区、命令执行、后台作业完工唤醒、独立 Git worktree 异步编码子代理，以及可选本地沉淀技能与人工审批（allowSkills）。"
+        "description": "为 Cortico / Coopanion 提供默认仅限独立工作区（workspace-write）与部署/Memory 读写护栏安全起步的宿主文件读写与版本校验原子批改；内置编译期双 Profile 策略内核与分层沙箱支线（Podman/Docker、bwrap、WSL2 与弱隔离诚实降级，纯人工 bundleHash Apply Gate），支持在 WebUI 手动开启完整工作区、命令执行、后台作业完工唤醒、异步编码子代理，以及可选本地沉淀技能与人工审批（allowSkills）。"
       },
       "en": {
         "displayName": "Self Evolution",
-        "description": "Starts safely in workspace-write mode with deployment/Memory guardrails, a compile-time profile policy kernel, and atomic file edits for Cortico / Coopanion. Manually opt into full-host workspace access, shell execution with durable background jobs, coding agents in separate Git worktrees, and opt-in local Git-versioned skills with optional approval checks (allowSkills)."
+        "description": "Starts safely in workspace-write mode with deployment/Memory guardrails, a compile-time profile policy kernel, and atomic file edits for Cortico / Coopanion. Manually opt into full-host workspace access, shell execution with durable background jobs, coding agents with Git worktrees or zero-credential OS sandbox lanes (Podman/Docker/bwrap/WSL2 + human-only Apply Gate), and opt-in local Git-versioned skills (allowSkills)."
       }
     }
   },
   "files": [
+    "bin",
     "src",
     "assets",
     "scripts/describe.mjs",

@@ -25,14 +25,14 @@ description: workspace_* 工具操作手册。第一次读改文件或跑命令�
 - 后台守护进程：先把输出重定向再放后台，如 `workspace_run {"script":"nohup ./server > server.log 2>&1 &","waitMs":0}`；否则继承的管道会让作业一直挂到超时。
 - 看后台任务：`workspace_job {"action":"read","id":"<id>"}`；取消：`{"action":"cancel","id":"<id>"}`
 
-## 可选的编码子代理
+## 可选的编码子代理与沙箱支线
 仅当当前工具表包含 `workspace_subagent` 时使用；关闭时由主对话处理编码任务。
-1. 先执行 `workspace_subagent {"action":"detect"}` 查看已安装且获准的适配器。
-2. 派发：`workspace_subagent {"action":"spawn","agent":"codex","prompt":"修复解析错误并添加测试"}`。已有至少一个提交的 Git 仓库默认从 `HEAD` 创建隔离 worktree（未提交文件不会带入）；无提交的仓库或宿主无 Git 时如需共享目录运行，须显式传 `"isolateWorktree":false`。
-3. 保存 `subagentId`，结束本轮等 `workspace.subagent` 唤醒，不要轮询；取消用 `{"action":"cancel","id":"<subagentId>"}`。
-4. 唤醒后用 `{"action":"read","id":"<subagentId>"}` 核对 `state`、`code`、分支、文件变更与输出尾部，在交接目录验收成果。
-5. 先在 worktree 提交或迁出改动再调用 `{"action":"cleanup","id":"<subagentId>"}`；若报 `WORKTREE_DIRTY`，检查未提交、未跟踪与忽略文件。
-- 常见子代理报错：`SUBAGENT_UNAVAILABLE/NOT_ALLOWED` 先 `detect` 再换 `agent`；`WORKTREE_BUSY` 等终态；`WORKTREE_OWNERSHIP` 勿重试并报告用户。
+1. 先执行 `workspace_subagent {"action":"detect"}` 查看已安装且获准的适配器；若使用 `sandbox: true` 跑零凭据隔离沙箱支线（如只跑 `tests`），可省略 `agent`。
+2. 派发：`workspace_subagent {"action":"spawn","agent":"codex","prompt":"修复解析错误并添加测试"}`（Git worktree），或加 `"sandbox":true,"sandboxNetwork":"none","tests":"node ..."` 启动隔离沙箱支线（返回 `laneId` / `tier` / `isolation`）。
+3. 保存 `subagentId` / `laneId`，结束本轮等 `workspace.subagent` 唤醒，不要轮询；取消可用 `workspace_subagent` 或 `workspace_job {"action":"cancel","laneId":"<laneId>"}`。
+4. 唤醒后用 `workspace_subagent {"action":"read","id":"<subagentId>"}` 或 `workspace_job {"action":"status","laneId":"<laneId>"}` 核对 `state`、`code`、`bundleHash` 与输出尾部。沙箱支线**绝不自动合入宿主**，须由人类执行 `cortico-wse lane apply <laneId> --approve-hash <bundleHash> --target <dir>`。
+5. 常规 worktree 先提交或迁出改动再 `cleanup`；沙箱支线确认无需保留后用 `workspace_subagent {"action":"cleanup","id":"<id>"}` 或 `workspace_job {"action":"discard","laneId":"<laneId>"}` 清理。
+- 常见报错：`SUBAGENT_UNAVAILABLE/NOT_ALLOWED` 先 `detect` 再换 `agent`；`WORKSPACE_SANDBOX_UNAVAILABLE` 检查宿主机 Podman/Docker/bwrap 或弱隔离配置；`WORKTREE_BUSY` / `WORKSPACE_LANE_BUSY` 等终态。
 
 ## 报错 → 下一步
 | 看到 | 做 |
@@ -54,6 +54,8 @@ description: workspace_* 工具操作手册。第一次读改文件或跑命令�
 | `WORKSPACE_SUBAGENT_GIT_REQUIRED` / `GIT_HEAD_REQUIRED` / `CWD_NOT_IN_HEAD` | 隔离 worktree 需已提交的 Git 仓库与 `HEAD` 内目录；可先提交或改传 `"isolateWorktree":false` |
 | `WORKSPACE_SUBAGENT_WORKTREE_DIRTY` | worktree 含未提交、未跟踪或忽略文件；先提交、迁出或清理后再 `cleanup` |
 | `WORKSPACE_SUBAGENT_LIMIT` | 已达子代理并发上限；等在途任务结束或 `cancel` 后再派发 |
+| `WORKSPACE_SANDBOX_UNAVAILABLE` / `RUN_RESTRICTED` | 无可用 Tier A/B 沙箱引擎或 Tier C 禁止 shell/非 Node 命令；由用户排查 `cortico-wse sandbox probe` 或启用配置 |
+| `WORKSPACE_LANE_HASH_MISMATCH` / `UNSAFE_PATCH` | 补丁 bundle 哈希不匹配（防 TOCTOU）或触碰 `.git`/越界/symlink/可执行位，禁止合入 |
 | job `state: timed-out` | 加大 `timeoutMs`，并用 `waitMs: 0` 重跑 |
 | job `state: interrupted` / `unknown-after-restart` | World 重启过。先查产物和日志确认是否生效，再决定要不要重跑 |
 | 输出里有 `[… N bytes omitted …]` | 输出只保留了开头和结尾。需要完整日志就重定向到文件，再用 read 分页看 |
