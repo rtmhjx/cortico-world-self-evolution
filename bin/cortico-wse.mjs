@@ -9,7 +9,7 @@ import {
 
 function usage() {
   return [
-    'cortico-wse - Human-only Sandbox Lane inspection, probe, and Apply Gate CLI',
+    'cortico-wse - Human-only Sandbox Lane inspection, probe, Apply Gate & MCP stdio server CLI',
     '',
     'Usage:',
     '  cortico-wse sandbox probe [--json]',
@@ -17,6 +17,7 @@ function usage() {
     '  cortico-wse lane inspect <laneId> [--data-dir <dir>] [--json]',
     '  cortico-wse lane apply <laneId> --approve-hash <bundleHash> --target <dir> [--data-dir <dir>] [--confirm-protected] [--allow-mode-change] [--json]',
     '  cortico-wse lane discard <laneId> [--data-dir <dir>] [--force] [--json]',
+    '  cortico-wse mcp --root <dir> [--data-dir <dir>] [--bot-dir <dir>] [--profile public|unbound] [--mode workspace-write|read-only] [--execute] [--subagent] [--sandbox-only] [--sandbox-engine auto|podman|docker|bwrap|wsl-bwrap|weak] [--allow-weak-sandbox] [--allow-skills] [--no-skill-approval]',
   ].join('\n');
 }
 
@@ -30,6 +31,12 @@ function parseArgs(argv) {
     if (arg === '--confirm-protected') { flags.confirmProtected = true; continue; }
     if (arg === '--allow-mode-change') { flags.allowModeChange = true; continue; }
     if (arg === '--force') { flags.force = true; continue; }
+    if (arg === '--execute') { flags.execute = true; continue; }
+    if (arg === '--subagent') { flags.subagent = true; continue; }
+    if (arg === '--sandbox-only') { flags.sandboxOnly = true; continue; }
+    if (arg === '--allow-weak-sandbox') { flags.allowWeakSandbox = true; continue; }
+    if (arg === '--allow-skills') { flags.allowSkills = true; continue; }
+    if (arg === '--no-skill-approval') { flags.noSkillApproval = true; continue; }
     if (arg.startsWith('--')) {
       const eq = arg.indexOf('=');
       if (eq !== -1) {
@@ -127,6 +134,31 @@ async function main() {
   }
 
   const [group, action, laneId] = positionals;
+  if (group === 'mcp') {
+    const { createMcpStdioServer } = await import('../src/mcp/stdio-server.mjs');
+    const server = await createMcpStdioServer({
+      root: flags.root,
+      dataDir: flags['data-dir'],
+      botDir: flags['bot-dir'],
+      profile: flags.profile,
+      mode: flags.mode,
+      execute: Boolean(flags.execute),
+      subagent: Boolean(flags.subagent),
+      sandboxOnly: Boolean(flags.sandboxOnly),
+      sandboxEngine: flags['sandbox-engine'],
+      allowWeakSandbox: Boolean(flags.allowWeakSandbox),
+      allowSkills: Boolean(flags.allowSkills),
+      requireSkillApproval: !flags.noSkillApproval,
+    });
+    const onSignal = () => { void server.close({ abortFirst: true }); };
+    process.once('SIGTERM', onSignal);
+    process.once('SIGINT', onSignal);
+    await server.waitUntilClosed();
+    process.off('SIGTERM', onSignal);
+    process.off('SIGINT', onSignal);
+    return;
+  }
+
   if (group === 'sandbox' && action === 'probe') {
     const probe = await detectSandboxEngines();
     printOutput(probe, flags.json, formatProbe);
