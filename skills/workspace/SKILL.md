@@ -22,6 +22,7 @@ description: workspace_* 工具操作手册。第一次读改文件或跑命令�
 - 带管道的命令：`workspace_run {"script":"npm test 2>&1 | tail -n 80"}`
 - 参数含引号、空格、中文：`workspace_run {"command":"git","args":["commit","-m","修复: \"登录\" 问题"]}`
 - 长任务：`workspace_run {"script":"npm run build","waitMs":0,"timeoutMs":1800000}`
+- 后台守护进程：先把输出重定向再放后台，如 `workspace_run {"script":"nohup ./server > server.log 2>&1 &","waitMs":0}`；否则继承的管道会让作业一直挂到超时。
 - 看后台任务：`workspace_job {"action":"read","id":"<id>"}`；取消：`{"action":"cancel","id":"<id>"}`
 
 ## 可选的编码子代理
@@ -45,6 +46,10 @@ description: workspace_* 工具操作手册。第一次读改文件或跑命令�
 | `WORKSPACE_COMMAND_NOT_FOUND` | 命令没装或不在 PATH 里。Windows 上 npm/npx/yarn/pnpm 改用 `script` |
 | `WORKSPACE_CWD_NOT_FOUND` | cwd 不存在或不是目录，先 read 上级目录确认 |
 | `WORKSPACE_PATH_OUTSIDE` / `WORKSPACE_PROTECTED_PATH` | `workspace-write` 模式下越界或命中受保护目录，核对路径与配置 |
+| `WORKSPACE_DEPLOYMENT_PATH` | 命中部署/Memory 护栏（默认不可读写）。改用工作区内的文件；确需访问时由用户开启 `allowDeploymentAccess` 并重启 |
+| `WORKSPACE_UNBOUND_UNSAFE_ROOT` | `unbound` 模式拒绝以未隔离 `config.json` 或扩展目录为可写 `root` 启动，收敛 `root` 后重启 |
+| `WORKSPACE_FILE_TOO_LARGE` | `workspace_edit` 只处理不超过 8 MiB 的文件；分页 `workspace_read` 查看，或用 `workspace_run` 批量改写 |
+| `WORKSPACE_JOB_LIMIT` | 并发后台作业已达上限（8）；等一个作业结束或 `cancel` 后再启动 |
 | `WORKSPACE_PERMISSION_DENIED` | 当前未启用对应的读/写/执行权限，检查 World 权限配置 |
 | `WORKSPACE_SUBAGENT_GIT_REQUIRED` / `GIT_HEAD_REQUIRED` / `CWD_NOT_IN_HEAD` | 隔离 worktree 需已提交的 Git 仓库与 `HEAD` 内目录；可先提交或改传 `"isolateWorktree":false` |
 | `WORKSPACE_SUBAGENT_WORKTREE_DIRTY` | worktree 含未提交、未跟踪或忽略文件；先提交、迁出或清理后再 `cleanup` |

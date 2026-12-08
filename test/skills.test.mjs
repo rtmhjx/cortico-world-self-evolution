@@ -89,6 +89,7 @@ test('T-skills-2: allowSkills=false causes zero disk touch, empty prompt var, an
   t.after(() => instance.stop());
 
   assert.equal(existsSync(join(ctx.botDir, 'skills')), false);
+  assert.equal(existsSync(join(ctx.dataDir, 'workspace', 'skills')), false);
   assert.equal(instance.envPromptVars()['workspace.skills'], '');
   assert.deepEqual(
     instance.tools().map(tool => tool.name),
@@ -99,7 +100,7 @@ test('T-skills-2: allowSkills=false causes zero disk touch, empty prompt var, an
 
 test('T-skills-3: allowSkills=true seeds workspace without overwriting and _template/run.mjs passes CLI checks', async t => {
   const ctx = await makeCtx(t, { mode: 'workspace-write', allowSkills: true });
-  const skillsDir = join(ctx.botDir, 'skills');
+  const skillsDir = join(ctx.dataDir, 'workspace', 'skills');
   mkdirSync(skillsDir, { recursive: true });
   writeFileSync(join(skillsDir, 'SKILLS-GUIDE.md'), '# custom-guide\n', 'utf8');
 
@@ -145,7 +146,8 @@ test('T-skills-3: allowSkills=true seeds workspace without overwriting and _temp
 
   // Seeding error (e.g. skillsDir points to an existing regular file) logs warning without blocking start()
   const badCtx = await makeCtx(t, { mode: 'workspace-write', allowSkills: true });
-  writeFileSync(join(badCtx.botDir, 'skills'), 'not-a-directory', 'utf8');
+  mkdirSync(join(badCtx.dataDir, 'workspace'), { recursive: true });
+  writeFileSync(join(badCtx.dataDir, 'workspace', 'skills'), 'not-a-directory', 'utf8');
   const warnings = [];
   const warnHost = {
     ...makeHost(),
@@ -221,7 +223,7 @@ test('T-skills-5: workspace_run records usage (command+args & script), reorders 
   await instance.start(makeHost());
   t.after(() => instance.stop());
 
-  const skillsDir = join(ctx.botDir, 'skills');
+  const skillsDir = join(ctx.dataDir, 'workspace', 'skills');
   const alphaDir = writeSkill(skillsDir, 'alpha-tool', { desc: 'alpha skill', entry: 'run.mjs' });
   const betaDir = writeSkill(skillsDir, 'beta-tool', { desc: 'beta skill', entry: 'run.mjs' });
   const draftDir = writeSkill(join(skillsDir, '_draft'), 'gamma-draft', { desc: 'draft skill', entry: 'run.mjs' });
@@ -278,6 +280,7 @@ test('T-skills-6: webUi() exposes skills config group, badge, promptDocs var, an
     'worlds.workspace.allowSkills',
     'worlds.workspace.skillsDir',
     'worlds.workspace.skillsIndexMax',
+    'worlds.workspace.requireSkillApproval',
   ]);
   assert.equal(offUiZh.badges.find(b => b.label === '沉淀技能')?.value, '关闭');
   assert.equal(offUiEn.badges.find(b => b.label === 'Skills')?.value, 'Off');

@@ -2,35 +2,42 @@
 
 > **收起多余的零碎扩展，把注意力还给模型。**
 >
-> **一句话定位**：让普通桌宠长出手脚、走向 **Super Agent** 的零第三方依赖底座 World —— 面向 **Cortico / Coopanion**（兼容 World API 6 宿主，支持 Linux 与 Windows），基于 Node.js 24+，提供宿主文件/目录读写、版本校验原子写改、SQLite 锁持久化异步后台作业与完工自动唤醒，并可选开启独立 Git worktree 异步编码子代理，内置专为中小参数模型打磨的实战 [`skills/workspace/SKILL.md`](skills/workspace/SKILL.md)。
+> **一句话定位**：让普通桌宠长出手脚、走向 **Super Agent** 的零第三方依赖底座 World —— 面向 **Cortico / Coopanion**（兼容 World API 6 宿主，支持 Linux 与 Windows），基于 Node.js 24+，内置编译期双 Profile 策略内核与部署/Memory 读写护栏，提供独立工作区安全起步、版本校验原子写改、SQLite 锁持久化异步后台作业与完工自动唤醒、独立 Git worktree 异步编码子代理，以及可选本地沉淀技能（`allowSkills`）与审批防篡改，内置实战 [`skills/workspace/SKILL.md`](skills/workspace/SKILL.md)。
 
 ---
 
 ## 核心特性对比
 
-| 维度 | 常见轻量文件 / Shell 插件 | `cortico-world-self-evolution` v2.3.0 |
+| 维度 | 常见轻量文件 / Shell 插件 | `cortico-world-self-evolution` v2.4.0 |
 | --- | --- | --- |
 | **依赖体积** | 依赖大量打包器或原生插件，跨平台安装易卡在编译环节 | **零第三方 npm 依赖**，安装包直接加载 |
-| **安全起步** | 默认直接放开宿主全局读写与命令执行，误操作风险高 | **默认 `workspace-write` 自身工作区受限**，且默认关闭命令、子代理与本地沉淀技能；开箱即用，完整权限由用户按需手动开启 |
+| **安全起步** | 默认直接放开宿主全局读写与命令执行，误操作风险高 | **默认 `workspace-write` 独立工作区（`<dataDir>/workspace`）+ 部署/Memory 读写护栏**，且默认关闭命令、子代理与本地沉淀技能 |
+| **策略边界** | 安全逻辑散落且可被工作区配置覆盖 | 统一策略内核（`src/policy/`）+ 编译期上限 `MAX_PROFILE`，带外 Profile 信号不可从可写工作区提权 |
 | **工具面密度** | 工具繁多、含顶层 `oneOf` 等复杂组合 Schema，拒收率高 | 默认 3 个文件工具（`read / write / edit`）；按需开启执行解锁 `run / job`（5 个），再开启编码子代理共 6 个；开启 `allowSkills` 零新增工具 |
-| **能力沉淀** | 每次新会话重复手写脚本或口头提醒边界，易飘移 | 可选开启 `allowSkills`：本地 Git 管理「软外壳 `SKILL.md` + 纯 Node 24 硬内核 `run.mjs`」，草稿自测转正、按调用频次压在 1 KB 内注入索引 |
-| **任务模型** | 同步阻塞超时或靠模型死循环空轮询烧光上下文 | 开启 `allowExecute` 后，`workspace_run` 超时或 `waitMs: 0` 自动转持久化后台作业，完工由 `workspace.job` 唤醒原会话 |
+| **能力沉淀** | 每次新会话重复手写脚本或口头提醒边界，易飘移 | 可选开启 `allowSkills`：本地 Git 管理「软外壳 `SKILL.md` + 纯 Node 24 硬内核 `run.mjs`」，支持 `requireSkillApproval` sha256 审批防注入 |
+| **任务模型** | 同步阻塞超时或靠模型死循环空轮询烧光上下文 | 开启 `allowExecute` 后，`workspace_run` 超时或 `waitMs: 0` 自动转持久化后台作业（并发上限 8），preview/事件自动脱敏 |
 | **外部 CLI 调度** | 主对话干重活时聊天卡死 | 可显式开启 `workspace_subagent` 调度编码 CLI，按任务隔离 Git worktree，完工后由 `workspace.subagent` 回读交接摘要 |
-| **编辑安全** | `sed` / 重定向易转义炸裂、丢失可执行权限或卡死 CRLF | `workspace_read` 返回 `version`；`workspace_write` / `workspace_edit` 原子替换保留权限并自动兼容 CRLF |
+| **编辑安全** | `sed` / 重定向易转义炸裂、丢失可执行权限或卡死 CRLF | `workspace_read` 返回 `version`；`workspace_write` / `workspace_edit` 原子替换（8 MiB 编辑上限）保留权限并自动兼容 CRLF |
 | **中小模型适配** | 只丢工具定义，小模型高频踩引号、轮询、报错不知所措坑 | 内置含最小 JSON 示例与「报错 → 下一步」速查表的 [`skills/workspace/SKILL.md`](skills/workspace/SKILL.md) |
 
 ---
 
 ## 安全模型（请务必阅读）
 
-1. **`workspace-write`（默认安全起步模式）**：默认启用。将所有文件工具（`workspace_read`、`workspace_write`、`workspace_edit`）及 `workspace_run` / `workspace_subagent` 的 `cwd` 参数，在解析软链接后的真实路径严格限制在 `root`（默认即当前 bot 自身工作区根目录 `botDir`）内；**且默认关闭 `allowExecute` 与 `allowSubagent`**，开箱即可通过 `preflight()` 与 `start()`。注意：**`workspace_run` 与编码子代理子进程没有 OS 沙箱隔离**，仍拥有宿主 OS 账户的完整权限；因此若要在 `workspace-write` 模式下手动开启 `allowExecute: true`，必须同时显式配置 `"unconfinedExecute": true` 确认知晓该边界，否则 `preflight` 会直接拒绝启动。该模式下由于内置 `SKILL.md` 位于 `root` 之外，`workspace.skillNote` 默认为空。
-2. **`danger-full-access`（手动开启的完整工作区模式）**：需用户在 WebUI 或配置中**手动切换**。等同于运行宿主的**操作系统账户全部权限**，文件工具可读写该账户有权访问的任意路径；再按需开启 `allowExecute: true` 后，`workspace_run` 以该账户完整权限执行任意本机进程与网络访问，无 World 层审批弹窗。`permissions` 数组在此模式下同样生效，可用于收敛暴露的工具子集（如仅 `["read"]` 只读）。
-3. **`protectedPaths` 只是文件工具护栏**：`protectedPaths`（会在启动时 `realpath` 规范化，防止通过软链接绕过）仅拦截 `workspace_write` 与 `workspace_edit` 对受保护目录的写入；**通过 `workspace_run` 或子代理执行的子进程不受 `protectedPaths` 约束**。
-4. **子进程环境变量继承**：子进程默认继承宿主进程环境变量（可能包含各类 API Key / Token）。如需剥离敏感变量，请配置 `envDenylist`。
-5. **存储与文件系统注意事项**：
-   - **切勿将 `jobsDir` 放在 NFS / SMB 等网络文件系统上**：后台作业租约依赖 `node:sqlite` 的排他锁，网络盘上的文件锁不可靠。（注：Node 24 早期小版本首次加载 `node:sqlite` 可能打印 `ExperimentalWarning`，Node 24.19+ 已无此提示。）
+1. **`workspace-write`（默认安全起步模式）**：默认启用。`root` 留空时默认使用 `<dataDir>/workspace`（无 `dataDir` 时才回退 `botDir`），并在启动时自动创建；显式配置的 `root` 必须已存在。所有文件工具（`workspace_read`、`workspace_write`、`workspace_edit`）及 `workspace_run` / `workspace_subagent` 的 `cwd` 参数，在解析软链接及 open 后二次校验后的真实路径均严格限制在 `root` 内；**且默认关闭 `allowExecute` 与 `allowSubagent`**。注意：**`workspace_run` 与编码子代理子进程没有 OS 沙箱隔离**，仍拥有宿主 OS 账户的完整权限；因此若要在 `workspace-write` 模式下手动开启 `allowExecute: true`，必须同时显式配置 `"unconfinedExecute": true` 确认知晓该边界，否则 `preflight` 会直接拒绝启动。
+2. **`danger-full-access`（手动开启的完整工作区模式）**：需用户在 WebUI 或配置中**手动切换**。等同于运行宿主的**操作系统账户全部权限**，文件工具可读写该账户有权访问的任意路径；再按需开启 `allowExecute: true` 后，`workspace_run` 以该账户完整权限执行任意本机进程与网络访问，无 World 层审批弹窗。`permissions` 数组在此模式下同样生效，可用于收敛暴露的工具子集（如仅 `["read"]` 只读）。即使在此模式下，内建部署护栏与 `public` Profile 约束仍然生效（见下文）。
+3. **部署与 Memory 护栏（`allowDeploymentAccess`，默认 `false`）**：文件工具与命令 `cwd` 默认**不可读写** Memory、`.env`、`config.json`、`providers`、会话数据目录与扩展代码目录（`<botDir>/memory`、`<botDir>/workspace`、`<botDir>/.env`、`<botDir>/config.json`、`<botDir>/providers`、`dataDir`、`packageDir`），命中时返回 `WORKSPACE_DEPLOYMENT_PATH`。当前 `root`、`packageDir` 与 `<jobsDir>/worktrees` 在包含它们的受护根内保持可达；更深的受护根（例如 `memory`）仍然优先。该护栏在启动时定格，修改开关后需重启 World；`TINA_ALLOW_PROTECTED_WRITES` 不能解除它。仅在确需让模型管理部署文件时手动设 `allowDeploymentAccess: true`。
+4. **编译期双 Profile 策略内核（`src/policy/`）**：
+   - 公开包在构建期锁定 `MAX_PROFILE = 'public'`：任何配置或环境变量都**绝不能**升级到 `unbound`；且在 `public` 下，若 `root` 覆盖 `botDir` 会强制禁用 `execute`（每次 `workspace_run` / `workspace_job` / `workspace_subagent` 均实时重检策略）。
+   - 自用包（`cortico-world-self-evolution-unbound`，`private: true`）通过 `node scripts/build-profiles.mjs` 构建，仅认宿主带外信号 `CORTICO_WSE_PROFILE=unbound` 或位于任何可写 `root` 之外的 `CORTICO_WSE_PROFILE_FILE` / `~/.config/cortico-wse/profile.json`；若检测到 `config.json` 或 `packageDir` 落在可写 `root` 内且未被护栏隔离，拒绝以 `unbound` 启动并抛出 `WORKSPACE_UNBOUND_UNSAFE_ROOT`。
+5. **`protectedPaths` 只是文件工具护栏**：`protectedPaths`（会在启动时 `realpath` 规范化，防止通过软链接绕过）仅拦截 `workspace_write` 与 `workspace_edit` 对受保护目录的写入；**通过 `workspace_run` 或子代理执行的子进程不受 `protectedPaths` 约束**。`packageDir` 在独立于 `botDir` 与 `root` 时会自动加入该列表。
+6. **子进程环境变量继承与脱敏**：子进程默认继承宿主进程环境变量（可能包含各类 API Key / Token），如需剥离敏感变量请配置 `envDenylist`。`preview` 与事件正文在落盘和推送前会按正则（`sk-`/`AKIA`/`ghp_`/`AIza`/JWT/PEM/Bearer）及宿主 `.env` 敏感值精确脱敏，作业输出仍以 `0o600` 落盘保留。
+7. **存储与文件系统注意事项**：
+   - **切勿将 `jobsDir` 放在 NFS / SMB 等网络文件系统上**：后台作业租约依赖 `node:sqlite` 的排他锁，网络盘上的文件锁不可靠。
    - **粗粒度时间戳文件系统**：在 SMB 或部分 NFS 上，若外部程序在毫秒/秒级时间窗内对文件做**同尺寸原地改写**，基于 `dev:ino:size:mtimeNs:ctimeNs` 的 `version` 可能无法检出变化。
-6. **生命周期与中断**：当 World 停止或重载时，正在运行的后台作业与编码子代理会被终止并持久化为 `"interrupted"` 状态；下次启动时通过事件汇报结果，绝不自动重跑未知副作用的命令。
+8. **生命周期与中断**：当 World 停止或重载时，正在运行的后台作业与编码子代理会被终止并持久化为 `"interrupted"` 状态；下次启动时通过事件汇报结果，绝不自动重跑未知副作用的命令。
+
+完整的威胁模型、默认边界与残余风险（环境继承、硬链接/ADS/TOCTOU、作业输出落盘、孤儿进程等）见 [SECURITY.md](SECURITY.md)。
 
 ---
 
@@ -53,15 +60,15 @@ pnpm add cortico-world-self-evolution
 
 安装并加载后，进入 WebUI 左侧 **World → 自我进化**：
 - **状态灯与徽标**显示工作区状态、当前模式（默认 `workspace-write`）、已启用工具数（默认 `3/6`，按需开启执行/子代理后变为 `5/6` 或 `6/6`）、子代理开关（默认关闭）、沉淀技能开关（默认关闭）与宿主 Shell。
-- **模式与工具权限**：默认以 `workspace-write`（仅限自身工作区 `botDir`）安全起步，且默认关闭 `allowExecute`。需要完整宿主路径与命令执行时，在下拉框手动切换为 `danger-full-access` 并打开 `allowExecute`（或在 `workspace-write` 下同时勾选 `allowExecute` 与 `unconfinedExecute`）；也可用开关单独启停读取（`allowRead`）与写改（`allowWrite`）。修改后点击「重启」按钮即可生效并同步刷新系统前缀。
+- **模式与工具权限**：默认以 `workspace-write`（默认根 `<dataDir>/workspace`）安全起步，且默认关闭 `allowExecute`。需要完整宿主路径与命令执行时，在下拉框手动切换为 `danger-full-access` 并打开 `allowExecute`（或在 `workspace-write` 下同时勾选 `allowExecute` 与 `unconfinedExecute`）；也可用开关单独启停读取（`allowRead`）与写改（`allowWrite`）。`allowDeploymentAccess` 默认关闭，用于放开对 Memory、`.env`、配置与扩展代码的访问，修改后需重启。
 - **异步编码子代理**：默认关闭；需先手动启用 `allowExecute`（搭配 `danger-full-access` 或 `unconfinedExecute: true`），再开启 `allowSubagent` 并配置白名单适配器、并发上限、默认超时与 `custom` 命令 JSON 数组，保存后重启生效。
-- **本地沉淀技能**：默认关闭；具备 `allowRead` + `allowWrite` 即可开启 `allowSkills` 并自定义 `skillsDir`（默认 `<root>/skills`）与索引上限 `skillsIndexMax`（`1..32`，索引列表硬控 `<= 1 KB`）；纯自然语言技能无需开启 `allowExecute`，保存后重启 World 生效。
+- **本地沉淀技能**：默认关闭；具备 `allowRead` + `allowWrite` 即可开启 `allowSkills` 并自定义 `skillsDir`（默认 `<root>/skills`）与索引上限 `skillsIndexMax`（`1..32`，索引列表硬控 `<= 1 KB`）；公开部署推荐同时开启 `requireSkillApproval`，仅 `approved-skills.json` sha256 校验通过的技能进入提示词索引。
 - **目录与执行参数**：使用原生目录选择器（`x-path`）挑选 `root` 与 `jobsDir`，以秒为单位调整同步等待上限（`maxWaitMs`），配置命令默认硬超时（`defaultTimeoutMs`）与后台静默无输出提醒阈值（`idleAlertMs`），或切换 `loginShell`。
 - **环境提示词（`ENV_PROMPT.md`）**：激活后自动向模型 `ENVIRONMENT` 系统前缀注入「自我进化」工具清单、协作纪律与（完整模式下可见的）内置 `SKILL.md` 路径，支持在 WebUI 提示词页签预览与按部署覆盖编辑。
 
 ### `config.json` 配置示例
 
-本 World 导出 ID 为 `workspace`。**最小安全起步配置**（默认 `workspace-write`，仅限自身工作区 `botDir` 读写，关闭命令与子代理）：
+本 World 导出 ID 为 `workspace`。**最小安全起步配置**（默认 `workspace-write`，仅限 `<dataDir>/workspace` 读写，关闭命令与子代理）：
 
 ```json
 {
@@ -96,7 +103,7 @@ pnpm add cortico-world-self-evolution
 | 配置项 | 类型与默认值 | 说明 |
 | --- | --- | --- |
 | `enabled` | `boolean`（默认 `false`） | 是否启用本 World |
-| `mode` | `"workspace-write"`（默认）\| `"danger-full-access"` | 文件工具路径范围策略；默认仅限自身工作区 `root` 内，手动切换 `danger-full-access` 解锁完整宿主工作区 |
+| `mode` | `"workspace-write"`（默认）或 `"danger-full-access"` | 文件工具路径范围策略；默认仅限自身工作区 `root` 内，手动切换 `danger-full-access` 解锁完整宿主工作区 |
 | `allowRead` | `boolean`（默认 `true`） | WebUI 开关：是否启用 `workspace_read`（与 `permissions` 取交集） |
 | `allowWrite` | `boolean`（默认 `true`） | WebUI 开关：是否启用 `workspace_write` / `workspace_edit`（与 `permissions` 取交集） |
 | `allowExecute` | `boolean`（默认 `false`） | WebUI 开关：默认关闭；手动开启后启用 `workspace_run` / `workspace_job`（与 `permissions` 取交集；`workspace-write` 下需同时勾选 `unconfinedExecute`） |
@@ -104,23 +111,35 @@ pnpm add cortico-world-self-evolution
 | `allowSkills` | `boolean`（默认 `false`） | 位于 WebUI「本地沉淀技能」组；默认关闭（零磁盘触碰、零提示词追加），开启需具备 `read` 与 `write` 权限（纯自然语言技能无需开启 `allowExecute`） |
 | `skillsDir` | `string`（默认 `""`） | 本地技能目录绝对路径；留空默认 `<root>/skills`；`workspace-write` 模式下必须位于 `root` 内 |
 | `skillsIndexMax` | `integer`（默认 `12`） | 注入环境提示词的技能索引条目上限（`1` ~ `32`，索引列表严格不超过 `1024` 字节） |
-| `subagentAllowedAgents` | `string \| string[]`（默认包含全部 5 个适配器） | WebUI 填逗号分隔的名称，配置文件也接受字符串数组；`detect` 与 `spawn` 仅使用名单中的适配器，留空禁止全部 |
+| `requireSkillApproval` | `boolean`（默认 `false`） | 公开部署推荐开启：开启后仅 `approved-skills.json` 中 `SKILL.md` sha256 一致的技能才进入提示词索引，未审批（`pending_review`）或内容被改（`tampered`）的技能将被拦截 |
+| `subagentAllowedAgents` | `string` 或 `string[]`（默认包含全部 5 个适配器） | WebUI 填逗号分隔的名称，配置文件也接受字符串数组；`detect` 与 `spawn` 仅使用名单中的适配器，留空禁止全部 |
 | `subagentMaxConcurrent` | `integer`（默认 `3`） | 每个作业目录可同时运行 1–16 个子代理，满额时拒绝新任务 |
 | `subagentDefaultTimeoutMs` | `integer`（默认 `1800000`） | 从后台准备到 CLI 退出的超时，单次可传 `timeoutMs`，范围 100–2147483647 毫秒 |
 | `subagentCustomCommand` | `string`（默认 `""`） | WebUI 填 JSON 数组文本（如 `["node","/path/to/agent.mjs"]`），首项是程序，后续每项为一个参数；留空停用 `custom` |
-| `root` | `string`（默认 `""`） | 工作区根目录绝对路径；留空默认取宿主 `botDir` |
+| `root` | `string`（默认 `""`） | 工作区根目录绝对路径；留空默认取 `<dataDir>/workspace`（无 `dataDir` 时取 `botDir`），并在启动时自动创建；显式配置时目录必须已存在 |
 | `jobsDir` | `string`（默认 `""`） | 后台作业持久化目录绝对路径；留空默认取 `<dataDir>/workspace-jobs` |
 | `maxWaitMs` | `integer`（默认 `600000`） | `workspace_run` 单次同步等待上限（`0` ~ `3600000` 毫秒，WebUI 按秒显示） |
 | `defaultTimeoutMs` | `integer`（默认 `1800000`） | `workspace_run` 未传 `timeoutMs` 时的默认硬超时（`0` 关闭，非零范围 `100` ~ `2147483647` 毫秒，默认 30 分钟）；到期强杀进程树并推送 `timed-out` |
 | `idleAlertMs` | `integer`（默认 `600000`） | 后台命令与编码子代理持续无新输出时的温和提醒阈值（`0` 关闭，非零范围 `100` ~ `2147483647` 毫秒，默认 10 分钟）；每次静默期仅推一次中性唤醒且绝不强杀进程 |
 | `permissions` | `string[]`（默认 `["read", "write", "execute"]`） | 在两种 `mode` 下均生效，作为权限上限与 `allowRead` / `allowWrite` / `allowExecute` 取交集决定暴露的工具子集，用户仅凭 WebUI 开关即可按需解锁（旧版 `"network"` 已废弃，保留兼容忽略并告警） |
 | `unconfinedExecute` | `boolean`（默认 `false`） | 当处于 `workspace-write` 模式且手动开启了 `allowExecute` 时，必须显式设为 `true` |
+| `allowDeploymentAccess` | `boolean`（默认 `false`） | 是否允许文件工具与默认命令 `cwd` 访问部署与 Memory 路径（`<botDir>/memory`、`<botDir>/workspace`、`.env`、`config.json`、`providers`、`dataDir`、`packageDir`）；非布尔值会被拒绝，修改后需重启 World 生效 |
 | `protectedPaths` | `string[]`（默认 `[]`） | 禁止文件工具写入/编辑的宿主机绝对路径列表（兼容旧环境变量 `TINA_PROTECTED_WRITE_PATHS` / `TINA_ALLOW_PROTECTED_WRITES`，环境变量已标记 deprecated） |
 | `loginShell` | `boolean`（默认 `true`） | POSIX 下 `script` 模式是否使用 `-lc` 登录 Shell（设为 `false` 改用 `-c`） |
 | `isolateScope` | `boolean`（可选，不在 `defaults()` 中） | Linux 下启用 `systemd-run --user --scope` 内存隔离（兼容 `TINA_WORKSPACE_ISOLATE_SCOPE=1`） |
 | `envDenylist` | `string[]`（默认 `[]`） | 启动子进程前从环境变量中剔除的变量名列表 |
 
 > **旧配置兼容说明**：v1 的 `search`、`download` 与 `permissions` 中的 `"network"` 在 v2 中仍可通过 `preflight` 校验并在启动时打印 `workspace.config` 废弃警告后忽略。若部署场景确需「禁止 `execute` 但允许受控白名单 HTTP 下载」，建议拆分为独立的专用下载 World 插件实现。
+
+### 双 Profile 构建与验收
+
+```sh
+# 校验 describe.json 一致性（prepack 默认运行）
+node scripts/describe.mjs --check
+
+# 构建并验证 public 与 unbound 两套隔离包产物
+node scripts/build-profiles.mjs --verify
+```
 
 ### Windows 运行与测试说明
 
@@ -137,12 +156,12 @@ pnpm add cortico-world-self-evolution
 
 | 工具 / 事件 | 说明 |
 | --- | --- |
-| `workspace_read` | 按 64 KiB 分页读取 UTF-8 文件（返回 `text / version / nextOffset / complete`，`offset` 是字节位置，续页使用返回的 `nextOffset`；也可从任一完整字符的起始字节直接读，`version` 可选），或列出目录内容（子目录以 `/` 结尾） |
+| `workspace_read` | 按 `limit`（默认 64 KiB，`4..262144`）分页读取 UTF-8 文件（返回 `text / version / nextOffset / complete`，`offset` 是字节位置，续页使用返回的 `nextOffset`；也可从任一完整字符的起始字节直接读，`version` 可选），或列出目录内容（子目录以 `/` 结尾；传 `version` 抛 `TypeError`） |
 | `workspace_write` | 写入完整 UTF-8 文件：不传 `version` 时独占新建并自动创建父目录（已存在则报 `WORKSPACE_EXISTS`）；传 `version` 时校验版本并原子覆盖 |
-| `workspace_edit` | 按 `version` 执行 `edits[]` 单处或多处精确替换（支持 CRLF 自动回退匹配，原子生效并保留原文件权限位） |
-| `workspace_run` | 手动开启 `allowExecute` 后可用：以宿主 OS 账户权限执行 `script`（Linux Bash / Windows PowerShell）或 `command` + `args`；采集保留头 4 KB + 尾 12 KB，超时（默认 30 分钟硬超时兜底）或 `waitMs: 0` 转后台作业 |
-| `workspace_job` | 手动开启 `allowExecute` 后可用：对后台作业执行 `list`（含命令 `preview`）/ `read`（运行中可实时查看 `outputTail`、`outputBytes`、`idleMs` 与 `stalled`）/ `cancel` |
-| `workspace.job` 事件 | 后台作业结束后以 `flush` 触发唤醒原会话（事件摘要携带退出码与命令预览），并在静默无输出满 `idleAlertMs` 时发送中性仍在运行提醒（不强杀进程，且 `senderKey` 与完工事件隔离）；持久异常积压带保留数量与保留天数硬兜底清理 |
+| `workspace_edit` | 按 `version` 执行 `edits[]` 单处或多处精确替换（支持 CRLF 自动回退匹配，8 MiB 单文件大小上限，原子生效并保留原文件权限位） |
+| `workspace_run` | 手动开启 `allowExecute` 后可用：以宿主 OS 账户权限执行 `script`（Linux Bash / Windows PowerShell）或 `command` + `args`；采集保留头 4 KB + 尾 12 KB，超时（默认 30 分钟硬超时兜底）或 `waitMs: 0` 转后台作业（并发上限 8） |
+| `workspace_job` | 手动开启 `allowExecute` 后可用：对后台作业执行 `list`（含已脱敏命令 `preview`）/ `read`（运行中可实时查看 `outputTail`、`outputBytes`、`idleMs` 与 `stalled`）/ `cancel` |
+| `workspace.job` 事件 | 后台作业结束后以 `flush` 触发唤醒原会话（事件摘要携带退出码与脱敏预览），并在静默无输出满 `idleAlertMs` 时发送中性仍在运行提醒（不强杀进程，且 `senderKey` 与完工事件隔离）；持久异常积压带保留数量与保留天数硬兜底清理 |
 | `workspace_subagent` | 手动开启 `allowExecute` 与 `allowSubagent` 后可用：提供 `detect / spawn / list / read / cancel / cleanup`；普通 `workspace_job` 只管理命令作业 |
 | `workspace.subagent` 事件 | 每个编码任务结束后通过持久化作业的 `flush` 通知唤醒主路，附任务 ID、适配器、状态和可用的退出码；静默无输出满 `idleAlertMs` 时同样发送中性仍在运行提醒（不强杀进程，且不干扰最终完工唤醒） |
 
@@ -151,7 +170,7 @@ pnpm add cortico-world-self-evolution
 #### 最小 4 步流程
 1. **探测适配器（`detect`）**：在 WebUI 开启 `allowExecute`（搭配 `danger-full-access` 或 `unconfinedExecute: true`）与 `allowSubagent` 并配置白名单后重启 World，调用 `{"action":"detect"}` 查看实际可用的适配器名称与本机路径。探测不启动 CLI，也不检查登录态；Codex、Claude Code、OpenCode、Gemini CLI 均走各自无头入口，认证与计费由本机 CLI 配置决定。
 2. **派发任务（`spawn`）**：调用 `{"action":"spawn","agent":"codex","cwd":"my-repo","prompt":"修复日期解析并补回归测试","isolateWorktree":true}`。收到 `subagentId` / `jobId`（同一 UUID）即结束本轮，Git 检出与 CLI 执行均在后台完成。
-3. **回读验收（`read`）**：收到 `workspace.subagent` 唤醒后调用 `{"action":"read","id":"<subagentId>"}`，检查 `state`、`code`、`elapsedMs`、实际 `cwd`、`worktree`、`outputTail`（尾部 4000 字节）与 `outputBytes`。有 Git 基线时，交接还保存 `branch / base`、`headBranch / head`、相对启动提交的变更文件列表（含未跟踪文件，最多 100 项并附总计数 `changedFileCount`）与 `diffShortstat`；无基线或采集失败时相应字段为 `null`。共享目录模式下，摘要也会包含该目录中他人的改动。
+3. **回读验收（`read`）**：收到 `workspace.subagent` 唤醒后调用 `{"action":"read","id":"<subagentId>"}`，检查 `state`、`code`、分支、文件变更与输出尾部，在交接目录验收成果。有 Git 基线时，交接还保存 `branch / base`、`headBranch / head`、相对启动提交的变更文件列表（含未跟踪文件，最多 100 项并附总计数 `changedFileCount`）与 `diffShortstat`；无基线或采集失败时相应字段为 `null`。共享目录模式下，摘要也会包含该目录中他人的改动。
 4. **中止与清理（`cancel` / `cleanup`）**：需要中止时调用 `cancel` 并等待终态通知；验收并保存修改后调用 `{"action":"cleanup","id":"<subagentId>"}`。运行中、重启后进程状态未知、worktree 含未提交/未跟踪/忽略文件或目录属主校验不符时均拒绝删除。干净的临时 worktree 会被移除，有新提交的分支保留；worktree 清理后，任务交接摘要仍可在作业保留期内回读。
 
 #### `isolateWorktree` 行为矩阵
@@ -165,7 +184,7 @@ pnpm add cortico-world-self-evolution
 
 #### 适配器与安全边界要点
 - **协议与自定义适配器**：内置适配器通过标准输入发送完整任务。派发 OpenCode 时会探测本机 `run --help`（带短超时保护），支持 `--standalone` 时采用独立服务模式，1.x 旧版采用进程内 `run` 模式（[OpenCode CLI](https://opencode.ai/docs/cli/)）。`subagentCustomCommand` 可填 `["node","/absolute/path/to/agent.mjs"]` 从 stdin 读取任务，或在原生程序参数中放置单独一项 `"{prompt}"`；Windows 批处理（`.cmd` / `.bat`）仅支持 stdin 与不含 Shell 元字符的固定参数。扩展新协议时，在 `src/config.mjs` 登记名称并在 `src/runtime/subagent-adapters.mjs` 注册适配器描述符即可复用队列与交接体系。
-- **权限边界与目录建议**：`subagentAllowedAgents` 仅约束 `workspace_subagent`，启用 `workspace_run` 仍可执行宿主命令；CLI 子进程使用宿主账户权限并受 `envDenylist` 约束。建议将 `jobsDir` 置于源码仓库之外，避免共享工作区混入作业持久化文件。
+- **权限边界与目录建议**：`subagentAllowedAgents` 仅约束 `workspace_subagent`，启用 `workspace_run` 仍可执行宿主命令；CLI 子进程使用宿主账户权限并受 `envDenylist` 约束。**worktree 只隔离文件范围，不隔离执行与网络**：子代理 CLI 仍在宿主账户下运行。建议将 `jobsDir` 置于源码仓库之外，避免共享工作区混入作业持久化文件。
 - **跨平台进程树回收**：Windows 首次派发时在临时目录通过系统 .NET Framework 自带 `csc.exe` 编译进程管理器并在缓存失效时自动重编；每个任务独占一个 Windows Job Object，CLI 退出或取消时连带回收所有后代进程。Linux 则在 Leader 退出或任务取消时向进程组（及可选的 `systemd` user scope cgroup）发送 `SIGKILL`。
 
 ---
@@ -187,7 +206,7 @@ pnpm add cortico-world-self-evolution
 1. **落草稿（`_draft/<name>/`）**：在得到用户认可后，参照 `_template/` 编写 `SKILL.md`、`run.mjs` 与 `fixtures/sample.json`。`_draft/` 不进提示词索引，也不计入 `skill-usage.json`。
 2. **诚实自测**：依次实跑 `--check`、`--selftest`、`--dry-run`，并用正常输入（`0`）、坏输入（`2`）与缺文件（`3`）覆盖边界分支。
 3. **二次复用**：用新的合成或真实数据再跑一次 `--input`，确认契约与裁量边界稳定。
-4. **转正存档**：移至 `<skillsDir>/<name>/` 顶层，重跑 `--selftest` 后在 `<skillsDir>` 执行 `git add && git commit`（首次提交需在本地仓库配置 `git config user.name` 与 `user.email`；宿主未安装 Git 时会静默跳过版本管理）。
+4. **转正存档与人工审批（`requireSkillApproval`）**：移至 `<skillsDir>/<name>/` 顶层，重跑 `--selftest` 后在 `<skillsDir>` 执行 `git add && git commit`（首次提交需在本地仓库配置 `git config user.name` 与 `user.email`；宿主未安装 Git 时会静默跳过版本管理）。公开部署推荐同时开启 `requireSkillApproval: true`：仅在 `approved-skills.json` 中记录了与 `SKILL.md` 一致 sha256 的已审批技能才会被注入 `workspace.skills` 索引；未审批（`pending_review`）或内容被修改（`tampered`）的技能会被拦截，阻断模型通过写技能持久化注入提示词。
 5. **出错才修与回滚**：平时不主动重构稳定技能；真报错时携带失败证据回 `_draft/` 修补并重跑自测；若提交引入回归，直接 `git revert` 一键恢复。
 
 ### 3. 实战演化范例：把记忆库高频巡检沉淀为两个通用技能

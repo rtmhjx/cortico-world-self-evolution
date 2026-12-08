@@ -13,6 +13,11 @@
             "type": "integer",
             "minimum": 0
           },
+          "limit": {
+            "type": "integer",
+            "minimum": 4,
+            "maximum": 262144
+          },
           "version": {
             "type": "string",
             "description": "Optional. Fail if the file no longer has this version."

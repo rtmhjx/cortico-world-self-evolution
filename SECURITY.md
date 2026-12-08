@@ -1,0 +1,145 @@
+# Security model
+
+`cortico-world-self-evolution` is a Cortico/Coopanion **World** extension (World API 6) that
+gives an agent file, command, coding-agent, and opt-in local-skill tools inside a host process.
+This document describes the trust boundaries it enforces, what it does not enforce, and what
+operators remain responsible for. It reflects version 2.4.0.
+
+## Trust model
+
+- **Trusted**: the Cortico/Coopanion host, the World's own code, host-managed out-of-band
+  signals (`CORTICO_WSE_PROFILE`, external `profile.json`), and the Persona/Memory the host manages.
+- **Untrusted**: workspace content (downloaded repositories, web pages, subagent output, job
+  output, unapproved local skill files) and anything that can drive the model through prompt
+  injection.
+- **Same-account attacker**: another process on the machine that runs as the same OS user, or
+  can write into the workspace root.
+- **Operator**: the person granting or tightening permissions through the WebUI, `config.json`,
+  out-of-band host profile settings, or `approved-skills.json`.
+
+A World runs in the host process, so `execute` is equivalent to giving the model the full
+rights of the host OS account. Permission toggles are a capability boundary for the agent,
+not an OS sandbox.
+
+## Compile-time dual-profile policy kernel (`src/policy/`)
+
+All boundary checks route through `src/policy/` (`createPolicy` / `policy.check(op, targetPath, ctx)`):
+
+- **Compile-time ceiling (`MAX_PROFILE`)**: Public releases compile with `MAX_PROFILE = 'public'`.
+  Effective profile is `min(MAX_PROFILE, requestedProfile)`. On a `public` build, no environment
+  variable or configuration file can escalate to `unbound`.
+- **Out-of-band profile signals only**: Requested profile is read exclusively from
+  `CORTICO_WSE_PROFILE` (`public` or `unbound`) or an external read-only profile file
+  (`CORTICO_WSE_PROFILE_FILE`, or `~/.config/cortico-wse/profile.json` / `%APPDATA%\cortico-wse\profile.json`)
+  located outside any writable workspace `root`. Writable `config.json` inside a workspace can
+  never escalate profile.
+- **Public `execute` constraint**: In `public` profile, if `root` covers `botDir`, command
+  execution (`execute` and `subagent`) is forced off regardless of `allowExecute` / `unconfinedExecute`.
+- **`unbound` startup self-check**: When `MAX_PROFILE === 'unbound'` and `unbound` is requested,
+  startup refuses (`WORKSPACE_UNBOUND_UNSAFE_ROOT`) if `config.json` or `packageDir` lies inside
+  a writable `root` without deployment/protected-path isolation.
+- **Dual-package verification (`scripts/build-profiles.mjs`)**: Stages and verifies both `public`
+  (`cortico-world-self-evolution`) and private `unbound` (`cortico-world-self-evolution-unbound`,
+  `private: true`) distributions.
+
+## Defaults
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `mode` | `workspace-write` | File tools and command `cwd` stay inside `root`. |
+| `root` | `""` → `<dataDir>/workspace` | Created at startup; an explicit root must already exist. Without a `dataDir` the legacy `botDir` fallback applies. |
+| `allowRead` / `allowWrite` | `true` | File tools are exposed. |
+| `allowExecute` / `allowSubagent` | `false` | Command execution and coding agents stay off until manually enabled. |
+| `unconfinedExecute` | `false` | `workspace-write` + execute requires an explicit acknowledgement. |
+| `allowDeploymentAccess` | `false` | Deployment/Memory paths are read+write guarded (see below). |
+| `allowSkills` | `false` | Local skills seeding and prompt index stay disabled until enabled. |
+| `requireSkillApproval` | `false` | When enabled (recommended for public deployments), only sha256-approved skills in `approved-skills.json` enter the prompt index. |
+| `protectedPaths` | `[]` | Write-only guard for operator-chosen paths. |
+
+### Deployment/Memory guard
+
+While `allowDeploymentAccess` is `false`, file tools and the command `cwd` cannot read or write:
+
+- `<botDir>/memory`, `<botDir>/workspace` (the host Persona Memory location),
+- `<botDir>/.env`, `<botDir>/config.json`, `<botDir>/providers`,
+- `dataDir`, `packageDir`.
+
+Hits raise `WORKSPACE_DEPLOYMENT_PATH`. The current `root`, `packageDir` and
+`<jobsDir>/worktrees` stay reachable inside the guarded root that contains them; a deeper
+guarded root (for example `memory`) still wins, so setting `root` or `packageDir` to `botDir`
+does not unlock Memory. `packageDir` is also appended to `protectedPaths` (write-only) when it
+differs from both `botDir` and `root`. The guard is computed when the World starts, so changing
+the switch requires a restart, and `TINA_ALLOW_PROTECTED_WRITES` cannot lift it.
+
+`allowDeploymentAccess: true` restores access. Only enable it when the agent is meant to manage
+the deployment itself.
+
+## Enforced boundaries
+
+- **Root containment**: after `realpath` (including dangling symlink resolution), targets outside
+  `root` are rejected with `WORKSPACE_PATH_OUTSIDE` unless `mode` is `danger-full-access`.
+- **Check-then-open verification**: file reads, edits, and writes re-verify `lstat` (no trailing
+  symlink swap), `dev`/`ino` parity against the opened file descriptor, parent directory `realpath`,
+  and policy containment (`O_NOFOLLOW` on POSIX).
+- **Protected paths**: `workspace_write`/`workspace_edit` cannot write into `protectedPaths`
+  (`WORKSPACE_PROTECTED_PATH`). This is write-only; reads remain allowed.
+- **Live execute gate**: re-read from live config and policy on every call. Tightening `mode`,
+  `unconfinedExecute`, or `root` after start takes effect immediately; unparseable config fails closed.
+- **Job limits**: at most 8 command/subagent jobs run at once (`WORKSPACE_JOB_LIMIT`), and
+  `workspace_edit` refuses files over 8 MiB (`WORKSPACE_FILE_TOO_LARGE`).
+- **win32 names**: on Windows, alternate data streams, drive-relative names, device namespaces,
+  trailing dots or spaces, and reserved device names are rejected (`WORKSPACE_PATH_OUTSIDE`).
+- **Job records & redaction**: `src/runtime/redact.mjs` redacts bearer/`sk-`/GitHub/AWS/Google
+  (`AIza`)/Slack/JWT/PEM/`key=value` patterns plus host `.env` secret values (length >= 8) in
+  command previews and event notifications. `JobStore` validates restored records (`id`/filename,
+  `startedAt`, state enum), sanitizes `preview`/`command`, drops malformed `noticeAttempts`, and
+  skips bad records via `onError`.
+- **Local skills approval (`requireSkillApproval`)**: when enabled, `SKILL.md` bytes are hashed
+  with SHA-256 and checked against `approved-skills.json` (stored in `jobsDir` outside writable
+  `root` when available, and protected against tool writes). Unapproved (`pending_review`) or
+  modified (`tampered`) skills never enter `workspace.skills`.
+
+## Residual risks (accepted or platform-inherent)
+
+1. **`execute` means full account rights.** Once command execution is on, read/write toggles,
+   `protectedPaths` and the deployment guard do not constrain the spawned process. This is a
+   platform limitation, not something the World can fix until OS sandbox lanes arrive in v2.5.0.
+2. **Environment inheritance.** Child processes and subagents inherit the host environment,
+   including API keys, unless `envDenylist` is configured.
+3. **Coding agents have no OS sandbox.** The CLI runs with host-account rights. A Git worktree
+   isolates files only, not execution or network access.
+4. **Path-resolution gaps.** Hard links are not resolved by `realpath`; NTFS alternate data
+   streams, TOCTOU windows outside atomic file descriptor operations, and case-sensitive directory
+   semantics on Windows remain inherent gaps.
+5. **Orphan processes and pinned worktrees.** After a crash or forced kill, background
+   processes may survive as orphans, and unfinished worktrees can stay pinned. Clean up
+   manually if needed.
+6. **Job output on disk.** Previews and outputs are persisted (files `0o600`, 48 records / 7
+   days). Previews are redacted; command output is not.
+7. **Windows-only surfaces.** Job Objects, `csc` supervisor compilation, batch escaping and ADS
+   handling were reviewed statically and tested with unit fixtures on Linux; Windows real-machine
+   regression should be run separately on Windows hosts.
+8. **systemd scope is best effort.** When a scope cannot start, the command may run without
+   memory isolation; the receipt then says `enforcement: 'none'` with a diagnostic. An explicit
+   `isolateScope: true` never silently reruns.
+9. **Shared-directory handoffs.** With `isolateWorktree: false`, subagent changes share the
+   caller's directory and the handoff summary may include unrelated edits.
+10. **`danger-full-access` consent.** The WebUI exposes a single dropdown; whether the host
+    adds a second confirmation depends on the host version.
+11. **Rename races.** A lost update between version validation and rename is possible on
+    filesystems with coarse timestamps.
+
+## Operator responsibilities
+
+- Keep `allowExecute` and `allowSubagent` off unless the deployment needs them.
+- Enable `requireSkillApproval: true` on public or multi-user deployments if `allowSkills` is on.
+- Configure `envDenylist` for secrets in the environment.
+- Keep `jobsDir` on a local disk (SQLite locking is unreliable on NFS/SMB).
+- Leave `allowDeploymentAccess` off unless the agent must manage the deployment.
+- Treat the `unsafe` package tag as an honest declaration: enabling execution is equivalent
+  to handing over the OS account.
+
+## Reporting
+
+When reporting a vulnerability, include the World version, host platform, configuration
+(redact secrets), and a minimal reproduction. Do not include live credentials in reports.

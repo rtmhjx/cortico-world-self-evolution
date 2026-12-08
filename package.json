@@ -1,8 +1,8 @@
 {
   "name": "cortico-world-self-evolution",
-  "version": "2.3.0",
+  "version": "2.4.0",
   "type": "module",
-  "description": "Cortico / Coopanion World for Linux and Windows starting safely in workspace-write mode with atomic file edits, plus opt-in full-host access, shell commands, durable background jobs, coding agents with Git worktree isolation, and local Git-versioned skills (allowSkills).",
+  "description": "Cortico / Coopanion World for Linux and Windows starting safely in workspace-write mode with deployment/Memory guardrails, compile-time profile policy kernel, atomic file edits, shell commands, durable background jobs, coding agents with Git worktree isolation, and local Git-versioned skills (allowSkills).",
   "author": "rtmhjx (https://github.com/rtmhjx)",
   "main": "./src/world.mjs",
   "exports": "./src/world.mjs",
@@ -49,11 +49,11 @@
     "locales": {
       "zh": {
         "displayName": "自我进化",
-        "description": "为 Cortico / Coopanion 提供默认仅限自身工作区（workspace-write）安全起步的宿主文件读写与版本校验原子批改；支持在 WebUI 手动开启完整工作区（danger-full-access）、命令执行、后台作业完工唤醒、独立 Git worktree 异步编码子代理，以及可选本地沉淀技能（allowSkills）。"
+        "description": "为 Cortico / Coopanion 提供默认仅限独立工作区（workspace-write）与部署/Memory 读写护栏安全起步的宿主文件读写与版本校验原子批改；内置编译期双 Profile 策略内核，支持在 WebUI 手动开启完整工作区、命令执行、后台作业完工唤醒、独立 Git worktree 异步编码子代理，以及可选本地沉淀技能与人工审批（allowSkills）。"
       },
       "en": {
         "displayName": "Self Evolution",
-        "description": "Starts safely in workspace-write mode with atomic file edits for Cortico / Coopanion. Manually opt into full-host workspace access, shell execution with durable background jobs, coding agents in separate Git worktrees, and opt-in local Git-versioned skills (allowSkills)."
+        "description": "Starts safely in workspace-write mode with deployment/Memory guardrails, a compile-time profile policy kernel, and atomic file edits for Cortico / Coopanion. Manually opt into full-host workspace access, shell execution with durable background jobs, coding agents in separate Git worktrees, and opt-in local Git-versioned skills with optional approval checks (allowSkills)."
       }
     }
   },
@@ -61,16 +61,18 @@
     "src",
     "assets",
     "scripts/describe.mjs",
+    "scripts/build-profiles.mjs",
     "skills",
     "ENV_PROMPT.md",
     "describe.json",
     "CHANGELOG.md",
     "README.md",
+    "SECURITY.md",
     "LICENSE"
   ],
   "scripts": {
     "describe": "node scripts/describe.mjs",
-    "prepack": "node scripts/describe.mjs",
+    "prepack": "node scripts/describe.mjs --check",
     "test": "node --test"
   },
   "license": "AGPL-3.0-or-later"
