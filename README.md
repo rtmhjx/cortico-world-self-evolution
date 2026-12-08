@@ -8,7 +8,7 @@
 
 ## 核心特性对比
 
-| 维度 | 常见轻量文件 / Shell 插件 | `cortico-world-self-evolution` v2.5.0 |
+| 维度 | 常见轻量文件 / Shell 插件 | `cortico-world-self-evolution` v2.6.0 |
 | --- | --- | --- |
 | **依赖体积** | 依赖大量打包器或原生插件，跨平台安装易卡在编译环节 | **零第三方 npm 依赖**，安装包直接加载 |
 | **安全起步** | 默认直接放开宿主全局读写与命令执行，误操作风险高 | **默认 `workspace-write` 独立工作区（`<dataDir>/workspace`）+ 部署/Memory 读写护栏**，且默认关闭命令、子代理与本地沉淀技能 |
@@ -313,6 +313,35 @@ node memory-handoff-audit/run.mjs --input ./missing.json
 git -C <skillsDir> revert --no-edit <bad-commit>
 node <skillsDir>/memory-handoff-audit/run.mjs --selftest
 ```
+
+---
+
+## AstrBot / MCP Quick Start
+
+`cortico-world-self-evolution` 内置零第三方依赖的标准 MCP stdio Server（`cortico-wse mcp`），可直接接入 AstrBot v4.30+ 等支持 stdio MCP 的宿主：
+
+1. **纯读写改安全起步（3 工具）**：
+```json
+{
+  "mcpServers": {
+    "self_evolution_sandbox": {
+      "active": true,
+      "command": "npx",
+      "args": [
+        "-y", "cortico-world-self-evolution", "mcp",
+        "--root", "/path/to/workspace",
+        "--data-dir", "/path/to/wse-data",
+        "--profile", "public",
+        "--mode", "workspace-write",
+        "--max-wait-ms", "25000"
+      ],
+      "env": { "CORTICO_WSE_PROFILE": "public" }
+    }
+  }
+}
+```
+2. **开启沙箱子代理档位**：在 `args` 追加 `--subagent --sandbox-only --sandbox-engine auto`（默认关闭 `workspace_run`，绝不暴露 `lane apply`；Linux AppArmor 宿主可通过 `env.CORTICO_WSE_BWRAP_PATH` 指向获准的 `bwrap` 绝对路径）。
+3. **安全与审批**：`workspace-write` 模式下自动拦截多硬链接文件（`WORKSPACE_HARDLINK_DENIED`）与 `.env`/越界路径；`bwrap`/`wsl-bwrap` 沙箱内置 `rlimit` 硬限额；所有沙箱支线补丁必须由人工通过 `cortico-wse lane inspect` 与 `cortico-wse lane apply --approve-hash <bundleHash>`（或伴生插件 `/wse approve`）审核合入。
 
 ---
 

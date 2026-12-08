@@ -2,6 +2,16 @@
 
 All notable changes to `cortico-world-self-evolution` are documented in this file.
 
+## [2.6.0] - 2026-12-09
+
+### Added
+- **Zero-dependency MCP stdio server (`cortico-wse mcp`, `src/mcp/`)**: Exposes `cortico-world-self-evolution` over standard JSON-RPC 2.0 stdio (NDJSON and `Content-Length` framing) with 0 third-party dependencies. Supports safe `workspace-write` / `read-only` startup, `--subagent --sandbox-only`, `--max-wait-ms` (default `25000`ms) with structured async polling hints for AstrBot `read_timeout_seconds` compatibility, `notifications/cancelled`, optional `notifications/progress`, and never exposes `lane apply`.
+- **Out-of-band `CORTICO_WSE_BWRAP_PATH` override (`src/sandbox/engines.mjs`)**: Allows Linux hosts with AppArmor userns restrictions to point `bwrap` at an approved absolute executable without modifying code; invalid overrides fail closed without silently falling back to `PATH`.
+
+### Security
+- **Multi-hardlink rejection (`WORKSPACE_HARDLINK_DENIED`, `src/runtime/files.mjs`)**: Rejects regular files with `nlink > 1` on `workspace_read`, `workspace_write`, and `workspace_edit` in `workspace-write` mode to prevent hardlink aliasing across workspace boundaries.
+- **Built-in `rlimit` enforcement for `bwrap` / `wsl-bwrap` (`src/sandbox/engines.mjs`, `src/sandbox/lanes.mjs`, `src/sandbox/bundle.mjs`)**: Automatically wraps `bwrap` and `wsl-bwrap` sandbox lanes with `prlimit` (or POSIX `sh -c 'ulimit ...'` fallback) to cap file size (`EFBIG`), processes, and open files, recording `rlimitApplied`, `rlimitMethod`, and `rlimits` in lane status and `evidence.json`.
+
 ## [2.5.0] - 2026-12-09
 
 ### Added

@@ -1,6 +1,6 @@
 {
   "name": "cortico-world-self-evolution",
-  "version": "2.5.0",
+  "version": "2.6.0",
   "type": "module",
   "description": "Cortico / Coopanion World for Linux and Windows starting safely in workspace-write mode with deployment/Memory guardrails, compile-time profile policy kernel, atomic file edits, shell commands, durable background jobs, coding agents with Git worktree or OS sandbox lanes (Podman/Docker/bwrap/WSL2 + human-only Apply Gate), and local Git-versioned skills (allowSkills).",
   "author": "rtmhjx (https://github.com/rtmhjx)",
