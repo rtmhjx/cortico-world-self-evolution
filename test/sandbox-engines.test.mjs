@@ -40,7 +40,7 @@ test('T-engine-2: Tier A prefers rootless Podman over Docker, flags docker group
       if (cmd.includes('podman')) return { code: 0, stdout: 'host:\n  security:\n    rootless: true\n', stderr: '' };
       return { code: 0, stdout: 'Server:\n Security Options:\n  seccomp\n', stderr: '' };
     },
-    groupsFn: async () => ['tina', 'docker'],
+    groupsFn: async () => ['devuser', 'docker'],
   });
   assert.equal(probeBoth.engines.podman.available, true);
   assert.equal(probeBoth.engines.podman.rootless, true);
@@ -113,7 +113,7 @@ test('T-engine-3: Tier B-Linux bwrap detects AppArmor userns block and construct
 });
 
 test('T-engine-4: Tier B-Win probes wsl.exe + bwrap and converts Windows paths to /mnt/<drive>', async () => {
-  assert.equal(toWslPath('C:\\Users\\tina\\lane\\work'), '/mnt/c/Users/tina/lane/work');
+  assert.equal(toWslPath('C:\\Users\\devuser\\lane\\work'), '/mnt/c/Users/devuser/lane/work');
 
   const probe = await detectSandboxEngines({
     platform: 'win32',
@@ -188,7 +188,7 @@ test('T-engine-5: Tier C requires explicit opt-in, emits --permission without ch
 });
 
 test('T-engine-6: buildSandboxSpawnSpec blocks unsafe extraRoBinds, colon specs, image flags, and tmpfs option injection', () => {
-  for (const badBind of ['/bot/.env', '/bot/.env.local', '/run/podman/podman.sock', '/tmp/x:/etc:rw', '/', '/etc/passwd', '/home/tina/.ssh/id_rsa']) {
+  for (const badBind of ['/bot/.env', '/bot/.env.local', '/run/podman/podman.sock', '/tmp/x:/etc:rw', '/', '/etc/passwd', '/home/devuser/.ssh/id_rsa']) {
     assert.throws(
       () => buildSandboxSpawnSpec('docker', { laneDir: '/tmp/l1/work', extraRoBinds: [badBind] }),
       /WORKSPACE_SANDBOX_UNSAFE_MOUNT/,
