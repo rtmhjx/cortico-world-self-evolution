@@ -190,16 +190,18 @@ test('T-skills-5: workspace_run records usage (command+args & script), reorders 
   writeFileSync(join(draftDir, 'run.mjs'), 'process.stdout.write("draft-ok");\n', 'utf8');
 
   const runTool = instance.tools().find(tool => tool.name === 'workspace_run').handler;
-  // 1) command + args hits beta-tool twice
+  // 1) command + args hits beta-tool twice, plus tight-pipe script without spaces hits beta-tool a 3rd time
   await runTool({ command: process.execPath, args: [join(betaDir, 'run.mjs')] });
   await runTool({ command: process.execPath, args: ['run.mjs'], cwd: betaDir });
+  const pipeChar = String.fromCharCode(124);
+  await runTool({ script: `${JSON.stringify(process.execPath)} ${join(betaDir, 'run.mjs')}${pipeChar}${JSON.stringify(process.execPath)} -e "process.stdin.resume()"` });
   // 2) script hits alpha-tool once, and _draft is ignored
   await runTool({ script: `${JSON.stringify(process.execPath)} ${JSON.stringify(join(alphaDir, 'run.mjs'))}` });
   await runTool({ command: process.execPath, args: [join(draftDir, 'run.mjs')] });
 
   const usagePath = join(ctx.dataDir, 'workspace-jobs', 'skill-usage.json');
   const usage = JSON.parse(readFileSync(usagePath, 'utf8'));
-  assert.equal(usage['beta-tool']?.count, 2);
+  assert.equal(usage['beta-tool']?.count, 3);
   assert.equal(usage['alpha-tool']?.count, 1);
   assert.equal(usage['gamma-draft'], undefined);
   assert.equal(usage._draft, undefined);

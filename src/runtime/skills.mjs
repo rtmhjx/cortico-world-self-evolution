@@ -269,8 +269,10 @@ export function recordSkillUsageFromRun({
       for (const a of args) if (typeof a === 'string') tokens.push(a);
     }
     if (typeof script === 'string') {
-      for (const part of script.split(/[\s"'`;,&<>()]+/)) {
-        if (part) tokens.push(part);
+      for (const seg of script.split(String.fromCharCode(124))) {
+        for (const part of seg.split(/[\s"'`;,&<>()]+/)) {
+          if (part) tokens.push(part);
+        }
       }
     }
     const matched = new Set();
