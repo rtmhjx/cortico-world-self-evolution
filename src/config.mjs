@@ -1,5 +1,16 @@
-import { isAbsolute, join } from 'node:path';
+import { realpathSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { isInside } from './runtime/paths.mjs';
+
+function realpathNearestSync(target) {
+  const abs = resolve(target);
+  try { return realpathSync(abs); }
+  catch (err) {
+    if (err?.code !== 'ENOENT') return abs;
+    const parent = dirname(abs);
+    return parent === abs ? abs : join(realpathNearestSync(parent), basename(abs));
+  }
+}
 
 export const ID = 'workspace';
 const toggles = { read: 'allowRead', write: 'allowWrite', execute: 'allowExecute' };
@@ -182,8 +193,10 @@ export function settings(ctx) {
   const root = hostPath(cfg, 'root', ctx?.botDir || '');
   const skills = skillsSettings(cfg);
   const skillsDir = skills.skillsDir || (root ? join(root, 'skills') : '');
-  if (!unrestricted && skills.allowSkills && skillsDir && (!root || !isInside(root, skillsDir))) {
-    throw new Error('skillsDir must be inside root in workspace-write mode');
+  if (!unrestricted && skills.allowSkills && skillsDir) {
+    if (!root || !isInside(realpathNearestSync(root), realpathNearestSync(skillsDir))) {
+      throw new Error('skillsDir must be inside root in workspace-write mode');
+    }
   }
   return {
     mode, unrestricted, permissions, maxWaitMs, defaultTimeoutMs, idleAlertMs,

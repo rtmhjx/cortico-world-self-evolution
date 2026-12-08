@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -70,6 +70,16 @@ test('T-skills-1: config validation, skillsEnabled gate, and workspace-write con
   );
   const full = settings({ ...ctx, cfg: { mode: 'danger-full-access', allowSkills: true, skillsDir: join(ctx.dir, 'out') } });
   assert.equal(full.skillsDir, join(ctx.dir, 'out'));
+  if (process.platform !== 'win32') {
+    const outside = join(ctx.dir, 'outside-skills');
+    mkdirSync(outside, { recursive: true });
+    const linkPath = join(ctx.botDir, 'linked-skills');
+    symlinkSync(outside, linkPath);
+    assert.throws(
+      () => settings({ ...ctx, cfg: { mode: 'workspace-write', allowSkills: true, skillsDir: linkPath } }),
+      /inside root/,
+    );
+  }
 });
 
 test('T-skills-2: allowSkills=false causes zero disk touch, empty prompt var, and unchanged tools', async t => {
@@ -129,6 +139,22 @@ test('T-skills-3: allowSkills=true seeds workspace without overwriting and _temp
   const badIn = runCli(['--input', JSON.stringify({ text: '', repeat: 99 })]);
   assert.equal(badIn.code, 2);
   assert.equal(badIn.json.ok, false);
+  const missingIn = runCli(['--input', join(skillsDir, 'does-not-exist.json')]);
+  assert.equal(missingIn.code, 3);
+  assert.equal(missingIn.json.ok, false);
+
+  // Seeding error (e.g. skillsDir points to an existing regular file) logs warning without blocking start()
+  const badCtx = await makeCtx(t, { mode: 'workspace-write', allowSkills: true });
+  writeFileSync(join(badCtx.botDir, 'skills'), 'not-a-directory', 'utf8');
+  const warnings = [];
+  const warnHost = {
+    ...makeHost(),
+    log: { info() {}, warn(ev, detail) { warnings.push({ ev, detail }); }, error() {} },
+  };
+  const warnInst = world.create(badCtx);
+  await warnInst.start(warnHost);
+  t.after(() => warnInst.stop());
+  assert.ok(warnings.some(w => w.ev === 'workspace.skills'));
 });
 
 test('T-skills-4: index filters platform, marks execute need, caps items & 1024B, and caches by mtime', async t => {
@@ -163,6 +189,20 @@ test('T-skills-4: index filters platform, marks execute need, caps items & 1024B
   assert.match(r2.text, /updated prompt desc/);
   assert.doesNotMatch(r2.text, /需执行权限/);
 
+  // Pure prompt skills and skills when executeAllowed=false must not expire after 30 days
+  const veryOld = new Date(Date.now() - LIMITS.skillsStaleMs - 86_400_000);
+  utimesSync(pPath, veryOld, veryOld);
+  utimesSync(join(skillsDir, 'prompt-only'), veryOld, veryOld);
+  const linPath = join(skillsDir, 'lin-exec', 'SKILL.md');
+  utimesSync(linPath, veryOld, veryOld);
+  utimesSync(join(skillsDir, 'lin-exec'), veryOld, veryOld);
+  const noExecRes = idx.render({ executeAllowed: false });
+  assert.match(noExecRes.text, /prompt-only:/);
+  assert.match(noExecRes.text, /lin-exec:/);
+  const withExecRes = idx.render({ executeAllowed: true });
+  assert.match(withExecRes.text, /prompt-only:/);
+  assert.doesNotMatch(withExecRes.text, /lin-exec:/);
+
   // Hard caps: maxItems and 1024 UTF-8 bytes
   for (let i = 0; i < 20; i++) {
     writeSkill(skillsDir, `bulk-${String(i).padStart(2, '0')}`, { desc: '很长的技能描述用于触发一千零二十四字节硬上限截断测试'.repeat(3) });
@@ -195,7 +235,8 @@ test('T-skills-5: workspace_run records usage (command+args & script), reorders 
   await runTool({ command: process.execPath, args: ['run.mjs'], cwd: betaDir });
   const pipeChar = String.fromCharCode(124);
   await runTool({ script: `${JSON.stringify(process.execPath)} ${join(betaDir, 'run.mjs')}${pipeChar}${JSON.stringify(process.execPath)} -e "process.stdin.resume()"` });
-  // 2) script hits alpha-tool once, and _draft is ignored
+  // 2) script hits alpha-tool once; cwd alone without skill token & _draft are ignored
+  await runTool({ command: process.execPath, args: ['-e', 'process.stdout.write("noop")'], cwd: betaDir });
   await runTool({ script: `${JSON.stringify(process.execPath)} ${JSON.stringify(join(alphaDir, 'run.mjs'))}` });
   await runTool({ command: process.execPath, args: [join(draftDir, 'run.mjs')] });
 
@@ -217,6 +258,13 @@ test('T-skills-5: workspace_run records usage (command+args & script), reorders 
   const afterStale = instance.envPromptVars()['workspace.skills'];
   assert.match(afterStale, /- beta-tool:/);
   assert.doesNotMatch(afterStale, /- alpha-tool:/);
+
+  // 4) Deleting a skill prunes its key from usage file on next write
+  rmSync(alphaDir, { recursive: true, force: true });
+  await runTool({ command: process.execPath, args: [join(betaDir, 'run.mjs')] });
+  const prunedUsage = JSON.parse(readFileSync(usagePath, 'utf8'));
+  assert.equal(prunedUsage['alpha-tool'], undefined);
+  assert.equal(prunedUsage['beta-tool']?.count, 4);
 });
 
 test('T-skills-6: webUi() exposes skills config group, badge, promptDocs var, and describe.json sync', async t => {

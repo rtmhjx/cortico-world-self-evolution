@@ -55,7 +55,7 @@ pnpm add cortico-world-self-evolution
 - **状态灯与徽标**显示工作区状态、当前模式（默认 `workspace-write`）、已启用工具数（默认 `3/6`，按需开启执行/子代理后变为 `5/6` 或 `6/6`）、子代理开关（默认关闭）、沉淀技能开关（默认关闭）与宿主 Shell。
 - **模式与工具权限**：默认以 `workspace-write`（仅限自身工作区 `botDir`）安全起步，且默认关闭 `allowExecute`。需要完整宿主路径与命令执行时，在下拉框手动切换为 `danger-full-access` 并打开 `allowExecute`（或在 `workspace-write` 下同时勾选 `allowExecute` 与 `unconfinedExecute`）；也可用开关单独启停读取（`allowRead`）与写改（`allowWrite`）。修改后点击「重启」按钮即可生效并同步刷新系统前缀。
 - **异步编码子代理**：默认关闭；需先手动启用 `allowExecute`（搭配 `danger-full-access` 或 `unconfinedExecute: true`），再开启 `allowSubagent` 并配置白名单适配器、并发上限、默认超时与 `custom` 命令 JSON 数组，保存后重启生效。
-- **本地沉淀技能**：默认关闭；具备 `allowRead` + `allowWrite` 即可开启 `allowSkills` 并自定义 `skillsDir`（默认 `<root>/skills`）与索引上限 `skillsIndexMax`（`1..32`，硬控 `<= 1 KB`）；纯自然语言技能无需开启 `allowExecute`。
+- **本地沉淀技能**：默认关闭；具备 `allowRead` + `allowWrite` 即可开启 `allowSkills` 并自定义 `skillsDir`（默认 `<root>/skills`）与索引上限 `skillsIndexMax`（`1..32`，索引列表硬控 `<= 1 KB`）；纯自然语言技能无需开启 `allowExecute`，保存后重启 World 生效。
 - **目录与执行参数**：使用原生目录选择器（`x-path`）挑选 `root` 与 `jobsDir`，以秒为单位调整同步等待上限（`maxWaitMs`），配置命令默认硬超时（`defaultTimeoutMs`）与后台静默无输出提醒阈值（`idleAlertMs`），或切换 `loginShell`。
 - **环境提示词（`ENV_PROMPT.md`）**：激活后自动向模型 `ENVIRONMENT` 系统前缀注入「自我进化」工具清单、协作纪律与（完整模式下可见的）内置 `SKILL.md` 路径，支持在 WebUI 提示词页签预览与按部署覆盖编辑。
 
@@ -103,7 +103,7 @@ pnpm add cortico-world-self-evolution
 | `allowSubagent` | `boolean`（默认 `false`） | 位于 WebUI「异步编码子代理」组；默认关闭，手动开启且需同时启用 `allowExecute`（及 `danger-full-access` 或 `unconfinedExecute: true`），保存后重启 World 生效 |
 | `allowSkills` | `boolean`（默认 `false`） | 位于 WebUI「本地沉淀技能」组；默认关闭（零磁盘触碰、零提示词追加），开启需具备 `read` 与 `write` 权限（纯自然语言技能无需开启 `allowExecute`） |
 | `skillsDir` | `string`（默认 `""`） | 本地技能目录绝对路径；留空默认 `<root>/skills`；`workspace-write` 模式下必须位于 `root` 内 |
-| `skillsIndexMax` | `integer`（默认 `12`） | 注入环境提示词的技能索引条目上限（`1` ~ `32`，整块索引严格不超过 `1024` 字节） |
+| `skillsIndexMax` | `integer`（默认 `12`） | 注入环境提示词的技能索引条目上限（`1` ~ `32`，索引列表严格不超过 `1024` 字节） |
 | `subagentAllowedAgents` | `string \| string[]`（默认包含全部 5 个适配器） | WebUI 填逗号分隔的名称，配置文件也接受字符串数组；`detect` 与 `spawn` 仅使用名单中的适配器，留空禁止全部 |
 | `subagentMaxConcurrent` | `integer`（默认 `3`） | 每个作业目录可同时运行 1–16 个子代理，满额时拒绝新任务 |
 | `subagentDefaultTimeoutMs` | `integer`（默认 `1800000`） | 从后台准备到 CLI 退出的超时，单次可传 `timeoutMs`，范围 100–2147483647 毫秒 |
@@ -187,7 +187,7 @@ pnpm add cortico-world-self-evolution
 1. **落草稿（`_draft/<name>/`）**：在得到用户认可后，参照 `_template/` 编写 `SKILL.md`、`run.mjs` 与 `fixtures/sample.json`。`_draft/` 不进提示词索引，也不计入 `skill-usage.json`。
 2. **诚实自测**：依次实跑 `--check`、`--selftest`、`--dry-run`，并用正常输入（`0`）、坏输入（`2`）与缺文件（`3`）覆盖边界分支。
 3. **二次复用**：用新的合成或真实数据再跑一次 `--input`，确认契约与裁量边界稳定。
-4. **转正存档**：移至 `<skillsDir>/<name>/` 顶层，重跑 `--selftest` 后在 `<skillsDir>` 执行 `git add && git commit`。
+4. **转正存档**：移至 `<skillsDir>/<name>/` 顶层，重跑 `--selftest` 后在 `<skillsDir>` 执行 `git add && git commit`（首次提交需在本地仓库配置 `git config user.name` 与 `user.email`；宿主未安装 Git 时会静默跳过版本管理）。
 5. **出错才修与回滚**：平时不主动重构稳定技能；真报错时携带失败证据回 `_draft/` 修补并重跑自测；若提交引入回归，直接 `git revert` 一键恢复。
 
 ### 3. 实战演化范例：把记忆库高频巡检沉淀为两个通用技能
@@ -233,6 +233,7 @@ entry: run.mjs
 4. **CLI 全边界实测输出（脱敏合成样本）**：
 
 ```bash
+# 以下示例默认 cwd 位于 <skillsDir>
 # 环境检查（exit 0）
 node memory-handoff-audit/run.mjs --check
 # => {"ok":true,"result":{"node":"24.19.0","platform":"linux"},"artifacts":[]}
@@ -250,7 +251,7 @@ node memory-handoff-audit/run.mjs --input ./missing.json
 
 5. **转正索引注入、计数排序与回滚闭环**：
 
-移出 `_draft/` 并 `git commit` 后，运行器按当前平台与 `workspace_run` 实测使用频次（30 天未用自动移出，整块硬控 `<= 1 KB`）自动注入系统提示词（未开启 `allowExecute` 时含 `entry` 技能自动追加 `[需执行权限]`）：
+移出 `_draft/` 并 `git commit` 后，运行器按当前平台与 `workspace_run` 实测使用频次自动注入系统提示词（开启执行权限时，可执行技能超过 30 天未用会自动移出索引，纯自然语言技能不会过期；索引列表硬控 `<= 1 KB`，未开启 `allowExecute` 时含 `entry` 技能自动追加 `[需执行权限]`）：
 
 ```text
 可用技能索引：

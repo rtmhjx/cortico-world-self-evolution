@@ -226,7 +226,13 @@ function create(ctx) {
           if (owner !== lease) return;
           const runCfg = settings(ctx);
           if (runCfg.deprecated.length) host?.log?.warn('workspace.config', { deprecated: runCfg.deprecated });
-          if (skillsEnabled(runCfg) && runCfg.skillsDir) ensureSkillsWorkspace(runCfg.skillsDir);
+          if (skillsEnabled(runCfg) && runCfg.skillsDir) {
+            try {
+              ensureSkillsWorkspace(runCfg.skillsDir);
+            } catch (err) {
+              host?.log?.warn('workspace.skills', { error: String(err) });
+            }
+          }
           const { openWorkspace } = await import('./runtime/index.mjs');
           if (owner !== lease) return;
           const runtime = await openWorkspace({

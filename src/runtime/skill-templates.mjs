@@ -105,7 +105,7 @@ if (idx >= 0) {
   try {
     raw = spec.trim().startsWith('{') ? spec : readFileSync(spec, 'utf8');
   } catch (err) {
-    emit(2, { ok: false, result: null, artifacts: [], next: \`Cannot read input: \${err.message}\` });
+    emit(err?.code === 'ENOENT' ? 3 : 2, { ok: false, result: null, artifacts: [], next: \`Cannot read input: \${err.message}\` });
   }
 } else if (dryRun) {
   raw = JSON.stringify({ text: 'dry-run', repeat: 1 });

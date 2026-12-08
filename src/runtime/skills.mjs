@@ -188,7 +188,7 @@ export function createSkillsIndex({
       const count = Number.isInteger(u?.count) && u.count > 0 ? u.count : 0;
       const lastUsedAt = typeof u?.lastUsedAt === 'number' ? u.lastUsedAt : 0;
       const refTime = lastUsedAt > 0 ? lastUsedAt : freshAt;
-      if (staleMs > 0 && now - refTime > staleMs) continue;
+      if (staleMs > 0 && executeAllowed && meta.entry && now - refTime > staleMs) continue;
       out.push({ dirName, meta, count, lastUsedAt, needsExecute: Boolean(meta.entry) && !executeAllowed });
     }
     out.sort((a, b) => {
@@ -228,18 +228,25 @@ function matchSkillName(skillsRoots, baseDir, token) {
   const t = token.trim();
   if (!t) return null;
   if (t.startsWith('-')) return null;
+  if (!t.includes('/') && !t.includes('\\') && !t.includes('.')) return null;
   const resolved = isAbsolute(t) ? resolve(t) : resolve(baseDir, t);
   const candidates = [resolved];
   try { candidates.push(realpathSync(resolved)); } catch { /* Path may not exist yet. */ }
   for (const root of skillsRoots) {
     for (const cand of candidates) {
       if (!isInside(root, cand)) continue;
+      const st = safeStat(cand);
+      if (!st) continue;
+      if (!st.isFile()) continue;
       const rel = relative(root, cand);
       if (!rel) continue;
-      const seg = rel.split(sep)[0].split('/')[0];
+      const parts = rel.split(sep).flatMap(p => p.split('/'));
+      const seg = parts[0];
       if (!seg) continue;
       if (seg.startsWith('.')) continue;
       if (RESERVED_DIRS.has(seg)) continue;
+      if (parts[1] === 'SKILL.md') continue;
+      if (parts[1] === 'fixtures') continue;
       if (existsSync(join(root, seg, 'SKILL.md'))) return seg;
     }
   }
@@ -263,7 +270,7 @@ export function recordSkillUsageFromRun({
     const realRoot = realDir(skillsDir);
     const skillsRoots = resolvedRoot === realRoot ? [resolvedRoot] : [resolvedRoot, realRoot];
     const baseDir = cwd ? resolve(cwd) : resolvedRoot;
-    const tokens = [baseDir];
+    const tokens = [];
     if (typeof command === 'string') tokens.push(command);
     if (Array.isArray(args)) {
       for (const a of args) if (typeof a === 'string') tokens.push(a);
@@ -272,16 +279,21 @@ export function recordSkillUsageFromRun({
       for (const seg of script.split(String.fromCharCode(124))) {
         for (const part of seg.split(/[\s"'`;,&<>()]+/)) {
           if (part) tokens.push(part);
+          if (tokens.length >= 64) break;
         }
+        if (tokens.length >= 64) break;
       }
     }
     const matched = new Set();
-    for (const tok of tokens) {
+    for (const tok of tokens.slice(0, 64)) {
       const name = matchSkillName(skillsRoots, baseDir, tok);
       if (name) matched.add(name);
     }
     if (matched.size === 0) return [];
     const map = readUsageMap(targetFile);
+    for (const key of Object.keys(map)) {
+      if (!existsSync(join(resolvedRoot, key, 'SKILL.md'))) delete map[key];
+    }
     for (const name of matched) {
       const prev = map[name];
       const prevCount = Number.isInteger(prev?.count) && prev.count > 0 ? prev.count : 0;

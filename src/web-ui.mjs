@@ -55,8 +55,8 @@ function workspaceConfigGroups(zh) {
     }),
     group(`${owner}:skills`, zh ? '本地沉淀技能' : 'Local Skills',
       zh
-        ? '默认关闭；开启后在技能目录自动初始化模板与 Git 仓库，按平台与使用频率向提示词注入精简技能索引。'
-        : 'Off by default. Enables local skill workspace seeding, Git versioning, and a compact platform-filtered index in the system prompt.', {
+        ? '默认关闭；开启后在技能目录自动初始化模板与 Git 仓库，按平台与使用频率向提示词注入精简技能索引，保存后重启 World 生效。'
+        : 'Off by default. Enables local skill workspace seeding, Git versioning, and a compact platform-filtered index in the system prompt; restart this World to apply.', {
       'worlds.workspace.allowSkills': field('boolean', zh ? '启用本地沉淀技能' : 'Enable Local Skills',
         zh
           ? '默认关闭。需同时具备读取与写入权限（allowRead + allowWrite）；纯自然语言技能无需开启命令执行。'
@@ -68,8 +68,8 @@ function workspaceConfigGroups(zh) {
         { 'x-path': { kind: 'directory' } }),
       'worlds.workspace.skillsIndexMax': field('integer', zh ? '索引条目上限' : 'Max Indexed Skills',
         zh
-          ? `注入环境提示词的技能条目上限（${LIMITS.skillsIndexMax.min}–${LIMITS.skillsIndexMax.max}，默认 ${LIMITS.skillsIndexMax.default}，整块严格不超过 1 KB）。`
-          : `Maximum skills injected into the environment prompt (${LIMITS.skillsIndexMax.min}–${LIMITS.skillsIndexMax.max}, default ${LIMITS.skillsIndexMax.default}, capped at 1 KB).`,
+          ? `注入环境提示词的技能条目上限（${LIMITS.skillsIndexMax.min}–${LIMITS.skillsIndexMax.max}，默认 ${LIMITS.skillsIndexMax.default}，索引列表严格不超过 1 KB）。`
+          : `Maximum skills injected into the environment prompt (${LIMITS.skillsIndexMax.min}–${LIMITS.skillsIndexMax.max}, default ${LIMITS.skillsIndexMax.default}, index list capped at 1 KB).`,
         { minimum: LIMITS.skillsIndexMax.min, maximum: LIMITS.skillsIndexMax.max }),
     }),
     group(`${owner}:runtime`, zh ? '目录与执行参数' : 'Directories & Execution',
