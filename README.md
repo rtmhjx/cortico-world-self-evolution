@@ -8,11 +8,12 @@
 
 ## 核心特性对比
 
-| 维度 | 常见轻量文件 / Shell 插件 | `cortico-world-self-evolution` v2.2.0 |
+| 维度 | 常见轻量文件 / Shell 插件 | `cortico-world-self-evolution` v2.3.0 |
 | --- | --- | --- |
 | **依赖体积** | 依赖大量打包器或原生插件，跨平台安装易卡在编译环节 | **零第三方 npm 依赖**，安装包直接加载 |
-| **安全起步** | 默认直接放开宿主全局读写与命令执行，误操作风险高 | **默认 `workspace-write` 自身工作区受限**，且默认关闭命令与子代理；开箱即用，完整权限由用户按需手动开启 |
-| **工具面密度** | 工具繁多、含顶层 `oneOf` 等复杂组合 Schema，拒收率高 | 默认 3 个文件工具（`read / write / edit`）；按需开启执行解锁 `run / job`（5 个），再开启编码子代理共 6 个 |
+| **安全起步** | 默认直接放开宿主全局读写与命令执行，误操作风险高 | **默认 `workspace-write` 自身工作区受限**，且默认关闭命令、子代理与本地沉淀技能；开箱即用，完整权限由用户按需手动开启 |
+| **工具面密度** | 工具繁多、含顶层 `oneOf` 等复杂组合 Schema，拒收率高 | 默认 3 个文件工具（`read / write / edit`）；按需开启执行解锁 `run / job`（5 个），再开启编码子代理共 6 个；开启 `allowSkills` 零新增工具 |
+| **能力沉淀** | 每次新会话重复手写脚本或口头提醒边界，易飘移 | 可选开启 `allowSkills`：本地 Git 管理「软外壳 `SKILL.md` + 纯 Node 24 硬内核 `run.mjs`」，草稿自测转正、按调用频次压在 1 KB 内注入索引 |
 | **任务模型** | 同步阻塞超时或靠模型死循环空轮询烧光上下文 | 开启 `allowExecute` 后，`workspace_run` 超时或 `waitMs: 0` 自动转持久化后台作业，完工由 `workspace.job` 唤醒原会话 |
 | **外部 CLI 调度** | 主对话干重活时聊天卡死 | 可显式开启 `workspace_subagent` 调度编码 CLI，按任务隔离 Git worktree，完工后由 `workspace.subagent` 回读交接摘要 |
 | **编辑安全** | `sed` / 重定向易转义炸裂、丢失可执行权限或卡死 CRLF | `workspace_read` 返回 `version`；`workspace_write` / `workspace_edit` 原子替换保留权限并自动兼容 CRLF |
@@ -51,9 +52,10 @@ pnpm add cortico-world-self-evolution
 ### WebUI 可视化配置（免手改 JSON）
 
 安装并加载后，进入 WebUI 左侧 **World → 自我进化**：
-- **状态灯与徽标**显示工作区状态、当前模式（默认 `workspace-write`）、已启用工具数（默认 `3/6`，按需开启执行/子代理后变为 `5/6` 或 `6/6`）、子代理开关（默认关闭）与宿主 Shell。
+- **状态灯与徽标**显示工作区状态、当前模式（默认 `workspace-write`）、已启用工具数（默认 `3/6`，按需开启执行/子代理后变为 `5/6` 或 `6/6`）、子代理开关（默认关闭）、沉淀技能开关（默认关闭）与宿主 Shell。
 - **模式与工具权限**：默认以 `workspace-write`（仅限自身工作区 `botDir`）安全起步，且默认关闭 `allowExecute`。需要完整宿主路径与命令执行时，在下拉框手动切换为 `danger-full-access` 并打开 `allowExecute`（或在 `workspace-write` 下同时勾选 `allowExecute` 与 `unconfinedExecute`）；也可用开关单独启停读取（`allowRead`）与写改（`allowWrite`）。修改后点击「重启」按钮即可生效并同步刷新系统前缀。
 - **异步编码子代理**：默认关闭；需先手动启用 `allowExecute`（搭配 `danger-full-access` 或 `unconfinedExecute: true`），再开启 `allowSubagent` 并配置白名单适配器、并发上限、默认超时与 `custom` 命令 JSON 数组，保存后重启生效。
+- **本地沉淀技能**：默认关闭；具备 `allowRead` + `allowWrite` 即可开启 `allowSkills` 并自定义 `skillsDir`（默认 `<root>/skills`）与索引上限 `skillsIndexMax`（`1..32`，硬控 `<= 1 KB`）；纯自然语言技能无需开启 `allowExecute`。
 - **目录与执行参数**：使用原生目录选择器（`x-path`）挑选 `root` 与 `jobsDir`，以秒为单位调整同步等待上限（`maxWaitMs`），配置命令默认硬超时（`defaultTimeoutMs`）与后台静默无输出提醒阈值（`idleAlertMs`），或切换 `loginShell`。
 - **环境提示词（`ENV_PROMPT.md`）**：激活后自动向模型 `ENVIRONMENT` 系统前缀注入「自我进化」工具清单、协作纪律与（完整模式下可见的）内置 `SKILL.md` 路径，支持在 WebUI 提示词页签预览与按部署覆盖编辑。
 
@@ -170,11 +172,98 @@ pnpm add cortico-world-self-evolution
 
 ## 本地沉淀技能（`allowSkills`）
 
-默认关闭（`allowSkills: false`），不创建目录、不写入文件、不向系统提示词追加内容，且不新增额外工具（`describe.tools` 仍为 6 个）。开启后需具备 `read` + `write` 权限：
+默认关闭（`allowSkills: false`），不创建目录、不写入文件、不向系统提示词追加内容，且不新增额外工具（`describe.tools` 仍为 6 个）。开启需具备 `read` + `write` 权限（纯自然语言技能无需开启 `allowExecute`）；首次启动自动在 `<skillsDir>`（默认 `<root>/skills`）种入 `SKILLS-GUIDE.md`、`_template/`、`_draft/`、`.gitignore` 并初始化本地 Git 仓库（绝不覆盖已有文件）。
 
-1. **目录契约与自动种入**：首次启动自动创建 `<skillsDir>`、`_draft/`、`_template/`（含 `SKILL.md`、`run.mjs`、`fixtures/sample.json`）、`SKILLS-GUIDE.md`、`.gitignore` 并初始化本地 Git 仓库（绝不覆盖已有文件）。
-2. **软硬分层与 World 零依赖**：`SKILL.md` 描述何时用、前置条件与模型裁量点；`run.mjs` 仅用 Node.js 24+ `node:` 内置模块，严禁直连其他 World 的本地端口或读写其 `dataDir`（跨 World 能力仅在 `requires` 软声明并附降级分支）。
-3. **草稿转正与回滚**：用户认可后先落 `_draft/<name>/`，通过 `--check` 与 `--selftest` 并二次真实复用再转正至顶层并 `git commit`；出错才修，回归直接 `git revert`。系统按当前平台与 `workspace_run` 实测使用计数动态排序（30 天未用自动移出索引，总量硬控 `<= 1 KB`）。
+### 1. 何时沉淀与「硬内核 / 软外壳」拆分法
+
+优先沉淀同时满足三个条件的活：**跨会话高频出现**、**包含易出错的确定性计算或校验**、**需要反复向模型重申边界条件**。确定值得固化后，按「算术与校验下沉，语义与裁量上浮」拆为两层：
+
+- **硬内核（`run.mjs`）**：纯 Node.js 24+ `node:` 内置模块实现，零第三方依赖。负责所有确定性处理（字段校验、时间差、比例统计、去重排序与固定 JSON 输出），统一支持 `--check`、`--selftest`、`--dry-run`、`--input <json-or-file>`；stdout 仅输出 `{ ok, result, artifacts, next? }`，退出码约定 `0` 成功、`2` 输入无效、`3` 环境或文件缺失。
+- **软外壳（`SKILL.md`）**：头部 YAML frontmatter 声明 `name`、`description`、`platforms`、`requires`、`sideEffects`、`entry`；正文写清何时触发、如何从上游准备输入、模型在哪些节点自主裁量，以及缺少外部能力时的降级方案。
+- **World 零依赖红线**：`run.mjs` 作为宿主机子进程运行时，**严禁直连其他 World 的本地端口或直接读写其 `dataDir` / 底层数据文件**。跨 World 协作仅在 `SKILL.md` 的 `requires` 软声明（如 `requires: [memory]`），由主循环调各自工具取数后通过 `--input` 传给脚本，无该 World 时按说明退化为本地导出 JSON 文件。
+
+### 2. 完整生命周期节奏
+
+1. **落草稿（`_draft/<name>/`）**：在得到用户认可后，参照 `_template/` 编写 `SKILL.md`、`run.mjs` 与 `fixtures/sample.json`。`_draft/` 不进提示词索引，也不计入 `skill-usage.json`。
+2. **诚实自测**：依次实跑 `--check`、`--selftest`、`--dry-run`，并用正常输入（`0`）、坏输入（`2`）与缺文件（`3`）覆盖边界分支。
+3. **二次复用**：用新的合成或真实数据再跑一次 `--input`，确认契约与裁量边界稳定。
+4. **转正存档**：移至 `<skillsDir>/<name>/` 顶层，重跑 `--selftest` 后在 `<skillsDir>` 执行 `git add && git commit`。
+5. **出错才修与回滚**：平时不主动重构稳定技能；真报错时携带失败证据回 `_draft/` 修补并重跑自测；若提交引入回归，直接 `git revert` 一键恢复。
+
+### 3. 实战演化范例：把记忆库高频巡检沉淀为两个通用技能
+
+以下过程来自真实开启 `allowSkills` 的预发演练（示例数据已完全脱敏合成），演示如何把「长周期会话的记忆库日常维护」拆解并转正：
+
+1. **痛点识别与分工**：
+   - **主范例 `memory-handoff-audit`（会话交接前漏网线索与噪声体检）**：交接前常需检查未引用原话是否被心跳/定时/桥接消息挤占。硬内核按角色与噪声前缀确定性算出信噪比、挤占预警（噪声 `> 50%`）并按时间倒序输出未引用真人候选；软外壳把「哪条值得升格」留给模型裁量。
+   - **对照范例 `memory-notes-hygiene`（备忘录与待观察便签一致性巡检）**：硬内核按 `nowIso`、`staleDays`、`maxChars` 确定性检出超期便签、缺来源引用 `refs` 的备忘、重名标题与超长条目并分级；软外壳规定由模型决定升格、补引或归档，无记忆 World 时退化为本地 JSON 清单。
+2. **转正后的目录结构**：
+
+```text
+<skillsDir>/
+  SKILLS-GUIDE.md
+  _template/
+  _draft/
+  memory-handoff-audit/
+    SKILL.md
+    run.mjs
+    fixtures/sample.json
+  memory-notes-hygiene/
+    SKILL.md
+    run.mjs
+    fixtures/sample.json
+```
+
+3. **软外壳头信息与输入契约（`memory-handoff-audit`）**：
+
+```yaml
+---
+name: memory-handoff-audit
+description: 统计会话原话信噪比并筛出未引用真人对话候选清单
+platforms: [linux, win32, darwin]
+requires: [memory]
+sideEffects: none
+entry: run.mjs
+---
+```
+
+- `memory-handoff-audit` 输入：`{ items: [{ id, role, channel, text, createdAt, cited }], noisePrefixes?: string[] }`
+- `memory-notes-hygiene` 输入：`{ nowIso, staleDays, maxChars?, notes: [{ id, kind, status, title, updatedAt, refs, chars }] }`
+
+4. **CLI 全边界实测输出（脱敏合成样本）**：
+
+```bash
+# 环境检查（exit 0）
+node memory-handoff-audit/run.mjs --check
+# => {"ok":true,"result":{"node":"24.19.0","platform":"linux"},"artifacts":[]}
+
+# 基于 fixtures/sample.json 自测（exit 0）
+node memory-handoff-audit/run.mjs --selftest
+# => {"ok":true,"result":{"total":7,"signalCount":3,"noiseCount":4,"signalRatio":0.4286,"noiseRatio":0.5714,"noiseCrowdingAlert":true,"candidateCount":2,...},"artifacts":[]}
+
+# 边界校验：坏输入 exit 2，缺失文件 exit 3
+node memory-handoff-audit/run.mjs --input '{"items":"bad"}'
+# => {"ok":false,"result":null,"artifacts":[],"next":"input.items must be an array"}
+node memory-handoff-audit/run.mjs --input ./missing.json
+# => {"ok":false,"result":null,"artifacts":[],"next":"Missing input file: ENOENT..."}
+```
+
+5. **转正索引注入、计数排序与回滚闭环**：
+
+移出 `_draft/` 并 `git commit` 后，运行器按当前平台与 `workspace_run` 实测使用频次（30 天未用自动移出，整块硬控 `<= 1 KB`）自动注入系统提示词（未开启 `allowExecute` 时含 `entry` 技能自动追加 `[需执行权限]`）：
+
+```text
+可用技能索引：
+- memory-handoff-audit: 统计会话原话信噪比并筛出未引用真人对话候选清单 [req:memory]
+- memory-notes-hygiene: 巡检备忘录与待观察便签的过期、缺引用、重名与超长异常 [req:memory]
+```
+
+经 `workspace_run` 真实调用已转正技能后，`skill-usage.json` 自动累计命中次数并动态重排（`_draft/` 始终不计数）。若后续改动引入回归，直接在 `<skillsDir>` 回滚并复跑自测即可恢复基线：
+
+```bash
+git -C <skillsDir> revert --no-edit <bad-commit>
+node <skillsDir>/memory-handoff-audit/run.mjs --selftest
+```
 
 ---
 

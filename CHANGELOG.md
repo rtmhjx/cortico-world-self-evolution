@@ -2,6 +2,14 @@
 
 All notable changes to `cortico-world-self-evolution` are documented in this file.
 
+## [2.3.0] - 2026-12-08
+
+### Added
+- **Opt-in local skills lifecycle (`allowSkills`) with zero new tools**: Added independent `allowSkills` (default `false`), `skillsDir` (default `<root>/skills`, validated inside `root` in `workspace-write` mode), and `skillsIndexMax` (`1..32`, default `12`) configuration behind a `read + write` gate (pure prompt skills work without `allowExecute`). Keeps `describe.tools` unchanged at 6 tools and performs zero disk writes or prompt injection when disabled.
+- **Non-overwriting workspace seeding & Git versioning (`src/runtime/skills.mjs`, `src/runtime/skill-templates.mjs`)**: On first `start()` when enabled, creates `_draft/`, `_template/{SKILL.md,run.mjs,fixtures/sample.json}`, `SKILLS-GUIDE.md`, and `.gitignore` using exclusive `wx` writes (never overwriting user files) and runs best-effort `git init` for one-command `git revert` rollback.
+- **Mtime-cached, platform-filtered 1 KB skill index & usage tracking**: Parses skill YAML frontmatter with zero third-party dependencies, filters by `process.platform`, annotates executable skills with `[需执行权限]` when `execute` is off, ignores `_draft`/`_template`, tracks real `workspace_run` invocations (handling `command+args`, `script`, and tight-pipe commands) in `skill-usage.json`, ranks by frequency/recency, evicts skills unused for >30 days, and caps injected prompt output at `skillsIndexMax` items and `1024` UTF-8 bytes.
+- **WebUI skills group, badge, and practical README showcase**: Added the bilingual `world:workspace:skills` configuration group, `沉淀技能 / Skills` status badge, `workspace.skills` prompt variable, full `test/skills.test.mjs` regression suite, and an end-to-end README methodology & sanitized example walkthrough.
+
 ## [2.2.0] - 2026-12-06
 
 ### Added
