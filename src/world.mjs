@@ -2,8 +2,9 @@ import { basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defaults, ID, permits, settings, skillsEnabled, subagentEnabled } from './config.mjs';
 import { isInside } from './runtime/paths.mjs';
+import { collectEnvSecretValues, redactSecrets } from './runtime/redact.mjs';
 import { resolveWorkspaceShell } from './runtime/shell.mjs';
-import { createSkillsIndex, ensureSkillsWorkspace, formatSkillsPrompt, resolveSkillUsageFile } from './runtime/skills.mjs';
+import { createSkillsIndex, ensureSkillsWorkspace, formatSkillsPrompt, resolveSkillApprovalFile, resolveSkillUsageFile } from './runtime/skills.mjs';
 import { getWorkspaceSpecs } from './tool-specs.mjs';
 import { workspaceWebUi } from './web-ui.mjs';
 
@@ -61,7 +62,7 @@ function envToolLine(name, shellName) {
   return `- \`workspace_run\`：以宿主账户权限跑本机命令或外部 CLI（${scriptHint}无管道或含引号中文参数优先用 \`command\` + \`args\`）；耗时任务传 \`waitMs: 0\` 后结束本轮等 \`workspace.job\` 唤醒，勿轮询。`;
 }
 
-async function deliverCompletion(host, job, { retry = false } = {}, toolEnabled) {
+async function deliverCompletion(host, job, { retry = false } = {}, toolEnabled, secretValues = []) {
   const type = job.subagent ? 'workspace.subagent' : 'workspace.job';
   const senderKey = `${type}:${job.id}`;
   if (retry) {
@@ -74,15 +75,15 @@ async function deliverCompletion(host, job, { retry = false } = {}, toolEnabled)
   const event = await host.pushEvent({
     source: ID, type, senderKey, origin: 'external',
     ts: new Date(job.endedAt ?? Date.now()).toISOString(),
-    text: (job.subagent ? `Coding agent ${job.subagent.agent} (${job.id}) ${job.state}${codeSuffix}.` :
-      `Workspace job ${job.id} ${job.state}${codeSuffix}${previewSuffix}.`) + hint,
+    text: redactSecrets((job.subagent ? `Coding agent ${job.subagent.agent} (${job.id}) ${job.state}${codeSuffix}.` :
+      `Workspace job ${job.id} ${job.state}${codeSuffix}${previewSuffix}.`) + hint, secretValues),
     meta: { jobId: job.id, state: job.state, ...(job.subagent && { subagentId: job.id, agent: job.subagent.agent }),
       ...(Number.isInteger(job.code) ? { code: job.code } : {}) },
   }, { trigger: 'flush' });
   if (!Number.isSafeInteger(event?.cursor)) throw new Error('Workspace job event has no host receipt');
 }
 
-async function deliverStall(host, job, toolEnabled) {
+async function deliverStall(host, job, toolEnabled, secretValues = []) {
   if (typeof host?.pushEvent !== 'function') return;
   const type = job.subagent ? 'workspace.subagent' : 'workspace.job';
   const senderKey = `${type}:${job.id}:stalled:${job.stalledCount}`;
@@ -97,9 +98,9 @@ async function deliverStall(host, job, toolEnabled) {
     senderKey,
     origin: 'external',
     ts: new Date().toISOString(),
-    text: (job.subagent
+    text: redactSecrets((job.subagent
       ? `Coding agent ${job.subagent.agent} (${job.id}) is still running with no new output for ${idleSec}s.`
-      : `Workspace job ${job.id} is still running with no new output for ${idleSec}s${previewSuffix}.`) + hint,
+      : `Workspace job ${job.id} is still running with no new output for ${idleSec}s${previewSuffix}.`) + hint, secretValues),
     meta: {
       jobId: job.id,
       state: 'running',
@@ -115,9 +116,22 @@ function create(ctx) {
   let active;
   let lifecycle = Promise.resolve();
   const shellName = basename(resolveWorkspaceShell());
-  const subagentGate = () => subagentEnabled(ctx?.cfg);
-  const executeGate = () => permits(ctx?.cfg, 'execute');
+
+  // Re-read the live config and policy on every call: tightening mode,
+  // unconfinedExecute, or profile boundaries after start must take effect
+  // immediately, and an unparseable/invalid config fails closed.
+  const executeGate = () => {
+    try {
+      const current = settings(ctx);
+      return current.policy.check('execute', '', current).allowed;
+    } catch { return false; }
+  };
+  const subagentGate = () => subagentEnabled(ctx?.cfg) && executeGate();
   const skillsGate = () => skillsEnabled(ctx?.cfg);
+  const specsFor = cfg => getWorkspaceSpecs({
+    ...cfg,
+    skillPath: cfg.unrestricted || (cfg.root && isInside(cfg.root, skillPath)) ? skillPath : undefined,
+  });
 
   function enqueue(work) {
     const result = lifecycle.then(work);
@@ -132,17 +146,25 @@ function create(ctx) {
   function currentState() {
     if (active) {
       const permissions = new Set([...active.cfg.permissions].filter(p => permits(ctx?.cfg, p)));
+      if (!executeGate()) permissions.delete('execute');
       const cfg = {
         ...active.cfg,
         permissions,
         allowSubagent: active.cfg.allowSubagent && subagentGate(),
         allowSkills: active.cfg.allowSkills && skillsGate(),
       };
-      return { cfg, specs: getWorkspaceSpecs(cfg) };
+      return { cfg, specs: specsFor(cfg) };
     }
     try {
       const cfg = settings(ctx);
-      return { cfg, specs: getWorkspaceSpecs(cfg) };
+      const permissions = new Set([...cfg.permissions]);
+      if (!cfg.policy.check('execute', '', cfg).allowed) permissions.delete('execute');
+      const effectiveCfg = {
+        ...cfg,
+        permissions,
+        allowSubagent: cfg.allowSubagent && permissions.has('execute'),
+      };
+      return { cfg: effectiveCfg, specs: specsFor(effectiveCfg) };
     } catch (error) {
       const unrestricted = ctx?.cfg?.mode === 'danger-full-access';
       return { cfg: { mode: unrestricted ? 'danger-full-access' : 'workspace-write', unrestricted }, specs: [], error };
@@ -170,10 +192,13 @@ function create(ctx) {
             skillsDir: cfg.skillsDir,
             maxItems: cfg.skillsIndexMax,
             usageFile: resolveSkillUsageFile(cfg.skillsDir, cfg.jobsDir),
+            approvalFile: resolveSkillApprovalFile(cfg.skillsDir, cfg.jobsDir),
+            requireSkillApproval: cfg.requireSkillApproval,
           });
         skillsPrompt = formatSkillsPrompt({
           skillsDir: cfg.skillsDir,
           indexResult: idx.render({ executeAllowed: cfg.permissions.has('execute') }),
+          requireSkillApproval: cfg.requireSkillApproval,
         });
       }
       return {
@@ -233,16 +258,18 @@ function create(ctx) {
               host?.log?.warn('workspace.skills', { error: String(err) });
             }
           }
+          const secretValues = collectEnvSecretValues({ botDir: ctx?.botDir, dataDir: ctx?.dataDir });
           const { openWorkspace } = await import('./runtime/index.mjs');
           if (owner !== lease) return;
           const runtime = await openWorkspace({
-            ...runCfg, isCurrent: () => owner === lease, subagentGate, executeGate,
+            ...runCfg, createRoot: runCfg.rootIsDefault, isCurrent: () => owner === lease, subagentGate, executeGate,
+            secretValues,
             onJobComplete: (job, attempt) => owner === lease ?
               deliverCompletion(host, job, attempt, () => owner === lease &&
-                (job.subagent ? runCfg.allowSubagent && subagentGate() : executeGate())) : false,
+                (job.subagent ? runCfg.allowSubagent && subagentGate() : executeGate()), secretValues) : false,
             onJobStall: job => owner === lease ?
               deliverStall(host, job, () => owner === lease &&
-                (job.subagent ? runCfg.allowSubagent && subagentGate() : executeGate())) : false,
+                (job.subagent ? runCfg.allowSubagent && subagentGate() : executeGate()), secretValues) : false,
             onJobError: error => host?.log?.warn('workspace.job', { error: String(error) }),
           });
           if (owner !== lease) { await runtime.dispose(); return; }

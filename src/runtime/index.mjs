@@ -1,15 +1,18 @@
+import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DEFAULT_WAIT_LIMIT, defaultWait, LIMITS, PERMS, permits, skillsEnabled, skillsSettings, subagentEnabled, subagentSettings, validDefaultTimeout, validIdleAlert, validTimeout, validWaitLimit } from '../config.mjs';
+import { createPolicy } from '../policy/index.mjs';
 import { getWorkspaceSpecs } from '../tool-specs.mjs';
 import { CommandJobs } from './command-jobs.mjs';
 import { fileTools } from './files.mjs';
-import { resolveFromRoot, workspacePaths } from './paths.mjs';
+import { workspacePaths } from './paths.mjs';
 import { executeCommand } from './process.mjs';
+import { jobPreview } from './redact.mjs';
 import { resolveWorkspaceShell, scriptArguments } from './shell.mjs';
-import { createSkillsIndex, recordSkillUsageFromRun, resolveSkillUsageFile } from './skills.mjs';
+import { createSkillsIndex, recordSkillUsageFromRun, resolveSkillApprovalFile, resolveSkillUsageFile } from './skills.mjs';
 import { subagentTool } from './subagents.mjs';
 
-function commandTools(jobs, cwdFor, { maxWaitMs, defaultTimeoutMs, processEnv, envDenylist, isolateScope, loginShell, executeGate, onRun }) {
+function commandTools(jobs, cwdFor, { maxWaitMs, defaultTimeoutMs, processEnv, envDenylist, isolateScope, loginShell, executeGate, onRun, secretValues = [] }) {
   const shell = resolveWorkspaceShell(processEnv);
   const gate = () => { if (executeGate?.() === false) throw new Error('WORKSPACE_PERMISSION_DENIED'); };
   return {
@@ -30,7 +33,7 @@ function commandTools(jobs, cwdFor, { maxWaitMs, defaultTimeoutMs, processEnv, e
       const directory = await cwdFor(cwd);
       gate();
       onRun?.({ script, command, args, cwd: directory });
-      const preview = (scripted ? script : [command, ...args].join(' ')).replace(/\s+/g, ' ').trim().slice(0, LIMITS.previewMaxChars);
+      const preview = jobPreview(scripted ? script : [command, ...args].join(' '), LIMITS.previewMaxChars, secretValues);
       const executable = scripted ? shell : command;
       async function execute(runSignal, onChunk) {
         const prepared = scripted ? scriptArguments(script, { loginShell }) : { args };
@@ -53,7 +56,8 @@ function commandTools(jobs, cwdFor, { maxWaitMs, defaultTimeoutMs, processEnv, e
 export async function openWorkspace(options) {
   const { mode, unrestricted = !mode || mode === 'danger-full-access', maxWaitMs = DEFAULT_WAIT_LIMIT,
     defaultTimeoutMs = LIMITS.timeoutMs.defaultCommand, idleAlertMs = LIMITS.idleAlertMs.default,
-    jobsDir, isCurrent = () => true, onJobComplete, onJobStall, onJobError } = options;
+    root, createRoot = false, jobsDir, isCurrent = () => true, onJobComplete, onJobStall, onJobError,
+    secretValues = [] } = options;
   if (!validWaitLimit(maxWaitMs)) {
     throw new TypeError(`maxWaitMs must be a safe integer between ${LIMITS.waitMs.min} and ${LIMITS.waitMs.max}`);
   }
@@ -63,33 +67,55 @@ export async function openWorkspace(options) {
   if (!validIdleAlert(idleAlertMs)) {
     throw new TypeError(`idleAlertMs must be 0 or a safe integer between ${LIMITS.idleAlertMs.min} and ${LIMITS.idleAlertMs.max}`);
   }
+  // Only the implicit default root is created; an explicitly configured root
+  // must already exist so typos stay visible.
+  if (createRoot && root) await mkdir(root, { recursive: true });
   const permissions = new Set(PERMS.filter(p => permits(options, p)));
   const subagents = subagentSettings(options);
   const skills = skillsSettings(options);
   const paths = await workspacePaths({ ...options, unrestricted });
   const resolvedSkillsDir = skills.skillsDir ? skills.skillsDir : join(paths.root, 'skills');
+  const policy = options.policy ?? createPolicy({
+    ...options,
+    root: paths.root,
+    skillsDir: resolvedSkillsDir,
+    unrestricted,
+    permissions,
+  });
   const useSkills = skillsEnabled({ ...options, permissions });
   const skillUsageFile = useSkills ? resolveSkillUsageFile(resolvedSkillsDir, jobsDir) : '';
+  const skillApprovalFile = useSkills ? resolveSkillApprovalFile(resolvedSkillsDir, jobsDir) : '';
   const skillsIndex = useSkills
-    ? createSkillsIndex({ skillsDir: resolvedSkillsDir, maxItems: skills.skillsIndexMax, usageFile: skillUsageFile })
+    ? createSkillsIndex({
+      skillsDir: resolvedSkillsDir,
+      maxItems: skills.skillsIndexMax,
+      usageFile: skillUsageFile,
+      approvalFile: skillApprovalFile,
+      requireSkillApproval: skills.requireSkillApproval,
+    })
     : null;
   const onRun = useSkills
     ? info => recordSkillUsageFromRun({ skillsDir: resolvedSkillsDir, usageFile: skillUsageFile, ...info })
     : undefined;
-  function cwdFor(cwd) {
-    if (cwd === undefined) return paths.root;
+  async function cwdFor(cwd) {
+    if (cwd === undefined) return paths.verifyResolved(paths.root, false);
     if (typeof cwd !== 'string' || !cwd.trim()) throw new TypeError('cwd must be a non-empty string');
-    if (unrestricted) return resolveFromRoot(paths.root, cwd);
-    if (!permissions.has('read')) throw new Error('WORKSPACE_PERMISSION_DENIED');
+    if (!unrestricted && !permissions.has('read')) throw new Error('WORKSPACE_PERMISSION_DENIED');
     return paths.target(cwd);
   }
   const jobs = permissions.has('execute') && jobsDir
-    ? new CommandJobs({ directory: jobsDir, notify: onJobComplete, onStall: onJobStall, onError: onJobError, maxWaitMs, idleAlertMs })
+    ? new CommandJobs({
+      directory: jobsDir, notify: onJobComplete, onStall: onJobStall, onError: onJobError,
+      maxWaitMs, idleAlertMs, secretValues,
+    })
     : null;
-  const executeGate = () => isCurrent() && permits(options, 'execute') && options.executeGate?.() !== false;
-  const tools = { ...fileTools(paths.target), ...commandTools(jobs, cwdFor, { ...options, maxWaitMs, defaultTimeoutMs, executeGate, onRun }),
+  const executeGate = () => isCurrent() && policy.check('execute', '', { unrestricted }).allowed && options.executeGate?.() !== false;
+  const tools = {
+    ...fileTools(paths.target, paths.verifyResolved),
+    ...commandTools(jobs, cwdFor, { ...options, maxWaitMs, defaultTimeoutMs, executeGate, onRun, secretValues }),
     workspace_subagent: subagentTool(jobs, cwdFor, { ...options, ...subagents, permissions,
-      subagentGate: () => executeGate() && subagentEnabled(options) && options.subagentGate?.() !== false }) };
+      subagentGate: () => executeGate() && subagentEnabled(options) && options.subagentGate?.() !== false }),
+  };
   const shutdown = new AbortController();
   const pending = new Set();
   let closing;
@@ -113,5 +139,5 @@ export async function openWorkspace(options) {
     }
     return closing;
   }
-  return { handlers, jobs, skillsIndex, dispose };
+  return { handlers, jobs, skillsIndex, policy, dispose };
 }

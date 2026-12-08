@@ -32,6 +32,10 @@ function workspaceConfigGroups(zh) {
         zh
           ? '仅在 workspace-write 模式下同时手动开启「允许运行本机命令」时必填：确认知晓 workspace_run 子进程不受目录沙箱限制。'
           : 'Required only when mode is workspace-write and command execution is enabled: acknowledge that workspace_run is not OS-sandboxed.', { 'x-warning': true }),
+      'worlds.workspace.allowDeploymentAccess': field('boolean', zh ? '允许访问部署与记忆目录' : 'Allow Deployment & Memory Access',
+        zh
+          ? '默认关闭：文件工具与默认命令 cwd 无法读写 Memory、.env、config.json、providers、会话数据与扩展代码。仅在确需时手动开启；护栏在启动时定格，修改后重启 World 生效。'
+          : 'Off by default: file tools and the default command cwd cannot read or write Memory, .env, config.json, providers, session data, or extension code. Manually enable only when needed; the guard is fixed at startup, so restart the World to apply.', { 'x-warning': true }),
     }),
     group(`${owner}:subagents`, zh ? '异步编码子代理' : 'Background Coding Agents',
       zh ? '默认关闭；手动开启后可将编码任务异步交给本机 CLI 处理，保存后重启 World 生效。' :
@@ -71,6 +75,10 @@ function workspaceConfigGroups(zh) {
           ? `注入环境提示词的技能条目上限（${LIMITS.skillsIndexMax.min}–${LIMITS.skillsIndexMax.max}，默认 ${LIMITS.skillsIndexMax.default}，索引列表严格不超过 1 KB）。`
           : `Maximum skills injected into the environment prompt (${LIMITS.skillsIndexMax.min}–${LIMITS.skillsIndexMax.max}, default ${LIMITS.skillsIndexMax.default}, index list capped at 1 KB).`,
         { minimum: LIMITS.skillsIndexMax.min, maximum: LIMITS.skillsIndexMax.max }),
+      'worlds.workspace.requireSkillApproval': field('boolean', zh ? '开启技能人工审批（公开部署推荐开启）' : 'Require Skill Approval (Recommended for Public Deployments)',
+        zh
+          ? '默认关闭（兼容无审批本地测试）；公开部署推荐开启。开启后仅 approved-skills.json 中 sha256 校验一致的技能进入提示词索引，未审批（pending_review）或被篡改（tampered）的技能将被拦截。'
+          : 'Off by default for local compatibility; recommended for public deployments. When enabled, only skills whose SKILL.md sha256 matches approved-skills.json enter the prompt index; pending_review or tampered skills are blocked.', { 'x-warning': true }),
     }),
     group(`${owner}:runtime`, zh ? '目录与执行参数' : 'Directories & Execution',
       zh
@@ -78,8 +86,8 @@ function workspaceConfigGroups(zh) {
         : 'Configure the default workspace root, durable job directory (local disk only, avoid NFS/SMB), synchronous wait limit, and stall-guard parameters.', {
       'worlds.workspace.root': field('string', zh ? '工作区根目录' : 'Workspace Root',
         zh
-          ? '本机绝对路径；留空时默认使用当前部署目录（botDir）。相对路径与默认命令 cwd 均以此为起点。'
-          : 'Absolute path on the host; leave blank to use the deployment directory (botDir).', { 'x-path': { kind: 'directory' } }),
+          ? '本机绝对路径；留空时默认使用 <dataDir>/workspace（无 dataDir 时为部署目录 botDir），并在启动时自动创建。相对路径与默认命令 cwd 均以此为起点。'
+          : 'Absolute path on the host; leave blank to use <dataDir>/workspace (botDir when there is no dataDir), created at startup. Relative paths and the default command cwd start here.', { 'x-path': { kind: 'directory' } }),
       'worlds.workspace.jobsDir': field('string', zh ? '后台作业目录' : 'Background Jobs Directory',
         zh
           ? '本机绝对路径；留空时默认使用 <dataDir>/workspace-jobs。依赖 SQLite 锁，请勿置于网络盘。'

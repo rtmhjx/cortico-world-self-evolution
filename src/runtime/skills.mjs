@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { createHash, timingSafeEqual } from 'node:crypto';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { LIMITS } from '../config.mjs';
 import { isInside } from './paths.mjs';
@@ -13,6 +14,7 @@ import {
 } from './skill-templates.mjs';
 
 const RESERVED_DIRS = new Set(['_draft', '_template']);
+const SHA256_RE = /^[0-9a-f]{64}$/;
 
 function writeIfMissing(filePath, content) {
   try {
@@ -24,6 +26,81 @@ function writeIfMissing(filePath, content) {
 
 export function resolveSkillUsageFile(skillsDir, jobsDir = '') {
   return jobsDir ? join(jobsDir, 'skill-usage.json') : join(skillsDir, '.skill-usage.json');
+}
+
+export function resolveSkillApprovalFile(skillsDir, jobsDir = '') {
+  return jobsDir ? join(jobsDir, 'approved-skills.json') : join(skillsDir, 'approved-skills.json');
+}
+
+export function computeSkillSha256(contentOrBuffer) {
+  return createHash('sha256').update(contentOrBuffer).digest('hex');
+}
+
+function safeEqualHex(a, b) {
+  if (!SHA256_RE.test(a) || !SHA256_RE.test(b)) return false;
+  return timingSafeEqual(Buffer.from(a, 'hex'), Buffer.from(b, 'hex'));
+}
+
+export function readApprovedSkills(approvalFile) {
+  if (!approvalFile) return {};
+  let parsed;
+  try {
+    parsed = JSON.parse(readFileSync(approvalFile, 'utf8'));
+  } catch {
+    return {};
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+  const rawMap = parsed.skills && typeof parsed.skills === 'object' && !Array.isArray(parsed.skills)
+    ? parsed.skills
+    : parsed;
+  const out = {};
+  for (const [key, entry] of Object.entries(rawMap)) {
+    if (!key || key === 'version') continue;
+    const rawHash = typeof entry === 'string'
+      ? entry
+      : (entry && typeof entry === 'object' && typeof entry.sha256 === 'string' ? entry.sha256 : '');
+    const sha256 = rawHash.trim().toLowerCase();
+    if (!SHA256_RE.test(sha256)) continue;
+    out[key] = {
+      sha256,
+      ...(entry && typeof entry === 'object' && typeof entry.name === 'string' ? { name: entry.name } : {}),
+      ...(entry && typeof entry === 'object' && typeof entry.approvedAt === 'string' ? { approvedAt: entry.approvedAt } : {}),
+    };
+  }
+  return out;
+}
+
+export function approveSkill({ skillsDir, jobsDir = '', approvalFile, skillDirName }) {
+  if (typeof skillDirName !== 'string' || !skillDirName.trim() ||
+      skillDirName.includes('/') || skillDirName.includes('\\') ||
+      skillDirName.startsWith('.') || RESERVED_DIRS.has(skillDirName)) {
+    throw new Error('INVALID_SKILL_NAME: skillDirName must be a top-level skill directory name');
+  }
+  const targetFile = approvalFile || resolveSkillApprovalFile(skillsDir, jobsDir);
+  const mdPath = join(skillsDir, skillDirName, 'SKILL.md');
+  const raw = readFileSync(mdPath);
+  const meta = parseSkillFrontmatter(raw.toString('utf8'));
+  if (!meta) throw new Error(`INVALID_SKILL_FRONTMATTER: ${mdPath}`);
+  const sha256 = computeSkillSha256(raw);
+  const approvedAt = new Date().toISOString();
+
+  let existing = {};
+  try {
+    const parsed = JSON.parse(readFileSync(targetFile, 'utf8'));
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      existing = parsed.skills && typeof parsed.skills === 'object' && !Array.isArray(parsed.skills)
+        ? { ...parsed.skills }
+        : { ...parsed };
+    }
+  } catch { /* Create new approval file. */ }
+  delete existing.version;
+  existing[skillDirName] = { sha256, name: meta.name, approvedAt };
+
+  mkdirSync(dirname(targetFile), { recursive: true });
+  const tmp = `${targetFile}.${process.pid}.${Date.now()}.tmp`;
+  writeFileSync(tmp, JSON.stringify({ version: 1, skills: existing }, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
+  renameSyncWithRetry(tmp, targetFile);
+  return { dirName: skillDirName, sha256, approvedAt, approvalFile: targetFile };
 }
 
 export function ensureSkillsWorkspace(skillsDir) {
@@ -96,6 +173,10 @@ function safeStat(p) {
   try { return statSync(p); } catch { return null; }
 }
 
+function safeLstat(p) {
+  try { return lstatSync(p); } catch { return null; }
+}
+
 function statSig(st) {
   return st ? `${st.size}:${st.mtimeMs}:${st.ctimeMs}` : '';
 }
@@ -121,16 +202,23 @@ function truncateChars(str, max) {
   return chars.length > max ? chars.slice(0, max - 1).join('') + '…' : chars.join('');
 }
 
+function realDir(dir) {
+  try { return realpathSync(dir); } catch { return resolve(dir); }
+}
+
 export function createSkillsIndex({
   skillsDir,
   maxItems = LIMITS.skillsIndexMax.default,
   maxBytes = LIMITS.skillsIndexBytes,
   staleMs = LIMITS.skillsStaleMs,
   usageFile = resolveSkillUsageFile(skillsDir),
+  approvalFile = resolveSkillApprovalFile(skillsDir),
+  requireSkillApproval = false,
   platform = process.platform,
 }) {
   const fileCache = new Map();
   let usageCache = { sig: '', data: {} };
+  let approvalCache = { sig: '', data: {} };
   let readCount = 0;
 
   function loadUsage() {
@@ -141,9 +229,18 @@ export function createSkillsIndex({
     return usageCache.data;
   }
 
+  function loadApprovals() {
+    const sig = statSig(safeStat(approvalFile));
+    if (sig !== approvalCache.sig) {
+      approvalCache = { sig, data: sig ? readApprovedSkills(approvalFile) : {} };
+    }
+    return approvalCache.data;
+  }
+
   function scanEntries() {
     if (!skillsDir) return [];
     if (!existsSync(skillsDir)) return [];
+    const realRoot = realDir(skillsDir);
     let dirents;
     try { dirents = readdirSync(skillsDir, { withFileTypes: true }); } catch { return []; }
     const seen = new Set();
@@ -153,24 +250,35 @@ export function createSkillsIndex({
       if (d.name.startsWith('.')) continue;
       if (RESERVED_DIRS.has(d.name)) continue;
       const dirPath = join(skillsDir, d.name);
+      if (!isInside(realRoot, realDir(dirPath))) continue;
       const mdPath = join(dirPath, 'SKILL.md');
+      const mdLink = safeLstat(mdPath);
+      if (!mdLink) continue;
+      if (mdLink.isSymbolicLink() && !isInside(realRoot, realDir(mdPath))) continue;
       const mdStat = safeStat(mdPath);
-      if (!mdStat) continue;
-      if (!mdStat.isFile()) continue;
+      if (!mdStat || !mdStat.isFile()) continue;
       seen.add(mdPath);
       const sig = statSig(mdStat);
       let cached = fileCache.get(mdPath);
       if (!cached ? true : cached.sig !== sig) {
         readCount += 1;
         let meta = null;
-        try { meta = parseSkillFrontmatter(readFileSync(mdPath, 'utf8')); } catch { meta = null; }
-        cached = { sig, meta };
+        let sha256 = '';
+        try {
+          const raw = readFileSync(mdPath);
+          sha256 = computeSkillSha256(raw);
+          meta = parseSkillFrontmatter(raw.toString('utf8'));
+        } catch {
+          meta = null;
+          sha256 = '';
+        }
+        cached = { sig, meta, sha256 };
         fileCache.set(mdPath, cached);
       }
       if (!cached.meta) continue;
       const dirStat = safeStat(dirPath);
       const freshAt = Math.max(mdStat.mtimeMs, dirStat ? dirStat.mtimeMs : 0);
-      entries.push({ dirName: d.name, meta: cached.meta, freshAt });
+      entries.push({ dirName: d.name, meta: cached.meta, sha256: cached.sha256, freshAt });
     }
     for (const key of fileCache.keys()) {
       if (!seen.has(key)) fileCache.delete(key);
@@ -178,18 +286,52 @@ export function createSkillsIndex({
     return entries;
   }
 
-  function list({ executeAllowed = false, now = Date.now() } = {}) {
+  function evaluateApproval(entry, approvals) {
+    if (!requireSkillApproval) return { approvalStatus: 'not_required', expectedSha256: null };
+    const record = approvals[entry.dirName];
+    if (!record || !record.sha256) return { approvalStatus: 'pending_review', expectedSha256: null };
+    if (record.name && record.name !== entry.meta.name) {
+      return { approvalStatus: 'tampered', expectedSha256: record.sha256 };
+    }
+    if (!safeEqualHex(record.sha256, entry.sha256)) {
+      return { approvalStatus: 'tampered', expectedSha256: record.sha256 };
+    }
+    return { approvalStatus: 'approved', expectedSha256: record.sha256 };
+  }
+
+  function inspect({ executeAllowed = false, now = Date.now() } = {}) {
     const usage = loadUsage();
-    const out = [];
-    for (const item of scanEntries()) {
-      const { meta, dirName, freshAt } = item;
-      if (meta.platforms.length > 0 && !meta.platforms.includes(platform)) continue;
+    const approvals = requireSkillApproval ? loadApprovals() : {};
+    return scanEntries().map(item => {
+      const { meta, dirName, sha256, freshAt } = item;
       const u = usage[dirName] ?? usage[meta.name];
       const count = Number.isInteger(u?.count) && u.count > 0 ? u.count : 0;
       const lastUsedAt = typeof u?.lastUsedAt === 'number' ? u.lastUsedAt : 0;
       const refTime = lastUsedAt > 0 ? lastUsedAt : freshAt;
-      if (staleMs > 0 && executeAllowed && meta.entry && now - refTime > staleMs) continue;
-      out.push({ dirName, meta, count, lastUsedAt, needsExecute: Boolean(meta.entry) && !executeAllowed });
+      const platformMatched = meta.platforms.length === 0 || meta.platforms.includes(platform);
+      const stale = staleMs > 0 && executeAllowed && Boolean(meta.entry) && now - refTime > staleMs;
+      const { approvalStatus, expectedSha256 } = evaluateApproval(item, approvals);
+      return {
+        dirName,
+        meta,
+        sha256,
+        expectedSha256,
+        approvalStatus,
+        platformMatched,
+        stale,
+        count,
+        lastUsedAt,
+        needsExecute: Boolean(meta.entry) && !executeAllowed,
+      };
+    });
+  }
+
+  function list({ executeAllowed = false, now = Date.now(), includeUnapproved = false } = {}) {
+    const out = [];
+    for (const item of inspect({ executeAllowed, now })) {
+      if (!item.platformMatched || item.stale) continue;
+      if (requireSkillApproval && !includeUnapproved && item.approvalStatus !== 'approved') continue;
+      out.push(item);
     }
     out.sort((a, b) => {
       if (b.count !== a.count) return b.count - a.count;
@@ -200,6 +342,9 @@ export function createSkillsIndex({
   }
 
   function render({ executeAllowed = false, now = Date.now() } = {}) {
+    const all = inspect({ executeAllowed, now });
+    const pendingReviewCount = all.filter(item => item.approvalStatus === 'pending_review').length;
+    const tamperedCount = all.filter(item => item.approvalStatus === 'tampered').length;
     const items = list({ executeAllowed, now });
     const lines = [];
     let bytes = 0;
@@ -213,14 +358,16 @@ export function createSkillsIndex({
       lines.push(line);
       bytes += addBytes;
     }
-    return { text: lines.join('\n'), count: lines.length, totalMatched: items.length };
+    return {
+      text: lines.join('\n'),
+      count: lines.length,
+      totalMatched: items.length,
+      pendingReviewCount,
+      tamperedCount,
+    };
   }
 
-  return { list, render, getReadCount: () => readCount };
-}
-
-function realDir(dir) {
-  try { return realpathSync(dir); } catch { return resolve(dir); }
+  return { list, inspect, render, getReadCount: () => readCount };
 }
 
 function matchSkillName(skillsRoots, baseDir, token) {
@@ -306,15 +453,20 @@ export function recordSkillUsageFromRun({
   }
 }
 
-export function formatSkillsPrompt({ skillsDir, indexResult }) {
+export function formatSkillsPrompt({ skillsDir, indexResult, requireSkillApproval = false }) {
   const guidePath = join(skillsDir, 'SKILLS-GUIDE.md');
   const head = [
     `本地沉淀技能已开启（目录 \`${skillsDir}\`，手册 \`${guidePath}\`）：`,
     '- 仅在用户认可后先落 `_draft/<name>/`（参考 `_template/`），跑过 `--check`/`--selftest` 并二次真实复用后再转正并 `git commit`；出错才修，回归即 `git revert`。',
     '- `run.mjs` 限纯 Node 24 内置模块且禁连其他 World 端口或 `dataDir`；禁写隐私与凭据。',
   ];
+  if (requireSkillApproval) {
+    head.push('- 已开启技能人工审批（`requireSkillApproval`）：仅 `approved-skills.json` sha256 校验通过的技能进入索引。');
+  }
   if (indexResult && indexResult.text) {
     head.push('可用技能索引：', indexResult.text);
+  } else if (requireSkillApproval && (indexResult?.pendingReviewCount > 0 || indexResult?.tamperedCount > 0)) {
+    head.push('当前尚无已审批通过的可用技能（存在未审批或校验不匹配的技能，已拦截注入）。');
   } else {
     head.push('当前尚无已转正的可用技能。');
   }

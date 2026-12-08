@@ -2,7 +2,12 @@ import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, r
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { LIMITS } from '../config.mjs';
+import { jobPreview } from './redact.mjs';
 import { renameSyncWithRetry } from './rename.mjs';
+
+const JOB_STATES = new Set([
+  'running', 'completed', 'failed', 'cancelled', 'timed-out', 'oom-killed', 'interrupted', 'unknown-after-restart',
+]);
 
 export class JobStore {
   records = new Map();
@@ -11,16 +16,17 @@ export class JobStore {
     directory,
     {
       notify,
-      onError,
+      onError = () => {},
       maxRetained = LIMITS.maxRetainedJobs,
       maxAgeMs = LIMITS.maxJobAgeMs,
       isPinned = () => false,
+      secretValues = [],
     },
   ) {
     if (typeof directory !== 'string' || !directory) throw new TypeError('INVALID_JOBS_DIRECTORY');
     if (!Number.isSafeInteger(maxRetained) || maxRetained < 1) throw new TypeError('INVALID_MAX_RETAINED');
     if (!Number.isFinite(maxAgeMs) || maxAgeMs <= 0) throw new TypeError('INVALID_MAX_AGE_MS');
-    Object.assign(this, { directory, maxRetained, maxAgeMs, isPinned });
+    Object.assign(this, { directory, maxRetained, maxAgeMs, isPinned, secretValues });
     mkdirSync(directory, { recursive: true, mode: 0o700 });
     this.owner = new DatabaseSync(join(directory, '.workspace-jobs-lock.sqlite'));
     try {
@@ -33,7 +39,7 @@ export class JobStore {
     }
   }
 
-  restore(notify, onError) {
+  restore(notify, onError = () => {}) {
     for (const item of readdirSync(this.directory, { withFileTypes: true })) {
       const { name } = item;
       if (name.endsWith('.json.tmp')) { rmSync(join(this.directory, name), { force: true }); continue; }
@@ -42,7 +48,15 @@ export class JobStore {
       try {
         entry = JSON.parse(readFileSync(join(this.directory, name), 'utf8'));
         if (name !== entry.id + '.json' || !Number.isFinite(entry.startedAt)) throw new Error('WORKSPACE_JOB_INVALID_RECORD');
+        if (!JOB_STATES.has(entry.state)) throw new Error(`WORKSPACE_JOB_INVALID_RECORD: unknown state ${JSON.stringify(entry.state)}`);
       } catch (error) { onError(error); continue; }
+      // Records are attacker-influenced files on disk: never surface their raw
+      // preview/command text, and drop counters that cannot be a real count.
+      if (entry.preview !== undefined) entry.preview = jobPreview(entry.preview, LIMITS.previewMaxChars, this.secretValues);
+      if (entry.command !== undefined) entry.command = jobPreview(entry.command, LIMITS.previewMaxChars, this.secretValues);
+      if (entry.noticeAttempts !== undefined && !(Number.isSafeInteger(entry.noticeAttempts) && entry.noticeAttempts >= 0)) {
+        delete entry.noticeAttempts;
+      }
       if (entry.state === 'running') {
         entry.state = 'unknown-after-restart';
         entry.endedAt = Date.now();

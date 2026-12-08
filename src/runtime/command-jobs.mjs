@@ -4,6 +4,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { DEFAULT_WAIT_LIMIT, LIMITS, validIdleAlert, validWaitLimit } from '../config.mjs';
 import { JobStore } from './job-store.mjs';
 import { createCapture } from './output.mjs';
+import { jobPreview } from './redact.mjs';
 
 const entryKind = entry => (entry?.subagent ? 'subagent' : 'job');
 const defaultPinned = entry => Boolean(entry.subagent?.worktree && !entry.subagent.cleaned);
@@ -37,12 +38,13 @@ export class CommandJobs {
     maxWaitMs = DEFAULT_WAIT_LIMIT,
     idleAlertMs = 0,
     isPinned = defaultPinned,
+    secretValues = [],
     ...retention
   } = {}) {
     if (!validWaitLimit(maxWaitMs)) throw new TypeError('INVALID_MAX_WAIT_MS');
     if (!validIdleAlert(idleAlertMs)) throw new TypeError('INVALID_IDLE_ALERT_MS');
-    Object.assign(this, { notify, onStall, onError, maxWaitMs, idleAlertMs });
-    this.store = new JobStore(directory, { ...retention, notify, onError, isPinned });
+    Object.assign(this, { notify, onStall, onError, maxWaitMs, idleAlertMs, secretValues });
+    this.store = new JobStore(directory, { ...retention, notify, onError, isPinned, secretValues });
     this.scheduleDelivery();
   }
 
@@ -192,10 +194,13 @@ export class CommandJobs {
   async run(meta, waitMs, signal, execute) {
     if (this.closing) throw new Error('WORKSPACE_CLOSED');
     if (!Number.isInteger(waitMs) || waitMs < 0 || waitMs > this.maxWaitMs) throw new Error('INVALID_WAIT_MS');
+    if (this.running.size >= LIMITS.maxRunningJobs) {
+      throw new Error(`WORKSPACE_JOB_LIMIT: at most ${LIMITS.maxRunningJobs} jobs may run at once; wait for or cancel one.`);
+    }
     signal?.throwIfAborted();
 
     const commandName = basename(meta.command);
-    const preview = (meta.preview || commandName).slice(0, LIMITS.previewMaxChars);
+    const preview = jobPreview(meta.preview || commandName, LIMITS.previewMaxChars, this.secretValues);
     const entry = { id: randomUUID(), command: commandName, preview, state: 'running', startedAt: Date.now() };
     if (meta.subagent) entry.subagent = { ...meta.subagent };
     this.store.save(entry);

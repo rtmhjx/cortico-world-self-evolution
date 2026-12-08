@@ -37,15 +37,19 @@ export function killTree(child, { unit, processEnv } = {}) {
     const taskkill = windowsSystemPath(processEnv, 'System32', 'taskkill.exe');
     return new Promise(resolve => {
       const killer = spawn(taskkill, ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
-      killer.once('error', () => { child.kill(); resolve(false); });
-      killer.once('close', code => resolve(code === 0));
+      // A failed launcher or a non-zero taskkill exit does not mean the child
+      // survived: fall back to child.kill() and to the observed exit state.
+      killer.once('error', () => resolve(child.kill() || child.exitCode !== null || child.signalCode !== null));
+      killer.once('close', code => resolve(code === 0 || child.exitCode !== null || child.signalCode !== null));
     });
   }
   const scopeStop = unit ? systemdCommand('systemctl', ['--user', 'stop', unit], processEnv) : undefined;
   try {
     process.kill(-child.pid, 'SIGKILL');
     return scopeStop ? scopeStop.then(() => true) : Promise.resolve(true);
-  } catch {
+  } catch (error) {
+    // ESRCH means the process group is already gone: that is a confirmed stop.
+    if (error.code === 'ESRCH') return scopeStop ? scopeStop.then(res => res !== null) : Promise.resolve(true);
     child.kill('SIGKILL');
     return scopeStop ? scopeStop.then(res => res !== null) : Promise.resolve(false);
   }
@@ -152,7 +156,11 @@ export async function spawnCommand(wrapped, {
       }
       throw error;
     });
-    if (termination !== undefined && !await termination) throw new Error('WORKSPACE_TERMINATION_UNVERIFIED');
+    // Re-read the child's own state before blaming termination: a natural exit
+    // racing a timeout/cancel must not be reported as unverified.
+    if (termination !== undefined && !await termination && child.exitCode === null && child.signalCode === null) {
+      throw new Error('WORKSPACE_TERMINATION_UNVERIFIED');
+    }
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener('abort', onAbort);
@@ -167,12 +175,14 @@ export async function executeCommand(argv, options = {}) {
   const env = processEnv ?? process.env;
   const wantScope = process.platform === 'linux' && (isolateScope ?? (env.TINA_WORKSPACE_ISOLATE_SCOPE === '1'));
   const unscoped = { argv };
-  const scoped = wantScope ? buildIsolatedCommand(argv, { env, isolateScope: true, ...await (systemdRun ??= findSystemdRun()) }) : unscoped;
+  const systemdInfo = wantScope ? (options.systemdRun ?? await (systemdRun ??= findSystemdRun())) : {};
+  const scoped = wantScope ? buildIsolatedCommand(argv, { env, isolateScope: true, ...systemdInfo }) : unscoped;
 
   const startedAt = performance.now();
   let result = await spawnCommand(scoped, options);
   let scopeResult;
   let enforcement;
+  let degradedDiagnostic;
   if (scoped.unitName) {
     const unit = `${scoped.unitName}.scope`;
     if (result.code !== 0 || result.reason) {
@@ -184,17 +194,21 @@ export async function executeCommand(argv, options = {}) {
       const remaining = timeoutMs === undefined ? undefined : Math.ceil(timeoutMs - (performance.now() - startedAt));
       if (signal?.aborted) result.reason = 'aborted';
       else if (remaining !== undefined && remaining <= 0) result.reason = 'timeout';
-      else {
+      else if (isolateScope !== true) {
+        // Retry without the scope, but say so in the receipt: the command did
+        // run without memory isolation.
         result = await spawnCommand(unscoped, { ...options, timeoutMs: remaining });
-        enforcement = undefined;
+        enforcement = 'none';
+        degradedDiagnostic = 'systemd scope did not start; command ran without memory isolation.';
         scopeResult = undefined;
       }
     }
   }
   const { code, signal: exitSignal, reason, output, truncated } = result;
   const { diagnostic, ...oom } = classifyExitDiagnostic({ code, signal: exitSignal, reason, scopeResult });
+  const note = diagnostic ?? degradedDiagnostic;
   return {
     code, signal: exitSignal, reason, ...(enforcement ? { enforcement } : {}),
-    output, truncated, ...oom, ...(diagnostic ? { diagnostic } : {}),
+    output, truncated, ...oom, ...(note ? { diagnostic: note } : {}),
   };
 }

@@ -15,6 +15,7 @@ export function getWorkspaceSpecs(cfg = {}) {
     description: `Read a UTF-8 file in 64 KiB pages, or list a directory, ${scope}. Relative paths start at the workspace root. ` +
       `Pass offset=nextOffset while complete is false.` + (skillPath ? ` Read ${skillPath} before your first edit or command.` : ''),
     parameters: obj({ path: str, offset: { type: 'integer', minimum: 0 },
+      limit: { type: 'integer', minimum: LIMITS.readBytes.min, maximum: LIMITS.readBytes.max },
       version: { type: 'string', description: 'Optional. Fail if the file no longer has this version.' } }, ['path']),
   });
   if (perms.has('write')) specs.push({

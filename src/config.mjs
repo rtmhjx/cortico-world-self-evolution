@@ -1,16 +1,7 @@
-import { realpathSync } from 'node:fs';
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
-import { isInside } from './runtime/paths.mjs';
-
-function realpathNearestSync(target) {
-  const abs = resolve(target);
-  try { return realpathSync(abs); }
-  catch (err) {
-    if (err?.code !== 'ENOENT') return abs;
-    const parent = dirname(abs);
-    return parent === abs ? abs : join(realpathNearestSync(parent), basename(abs));
-  }
-}
+import { isAbsolute, join, relative, resolve } from 'node:path';
+import { createPolicy } from './policy/index.mjs';
+import { MAX_PROFILE, resolveProfile } from './policy/profile.mjs';
+import { isInside, realpathNearestSync } from './runtime/paths.mjs';
 
 export const ID = 'workspace';
 const toggles = { read: 'allowRead', write: 'allowWrite', execute: 'allowExecute' };
@@ -34,6 +25,8 @@ export const LIMITS = Object.freeze({
   readBytes: Object.freeze({ min: 4, max: 262_144, default: 65_536 }),
   dirEntriesMax: 1000,
   changedFilesMax: 100,
+  editFileBytesMax: 8 * 1024 * 1024,
+  maxRunningJobs: 8,
   skillsIndexMax: Object.freeze({ min: 1, max: 32, default: 12 }),
   skillsIndexBytes: 1024,
   skillsStaleMs: 30 * 86400_000,
@@ -75,8 +68,10 @@ export function skillsSettings({
   allowSkills = false,
   skillsDir = '',
   skillsIndexMax = LIMITS.skillsIndexMax.default,
+  requireSkillApproval = false,
 } = {}) {
   if (typeof allowSkills !== 'boolean') throw new Error('allowSkills must be a boolean');
+  if (typeof requireSkillApproval !== 'boolean') throw new Error('requireSkillApproval must be a boolean');
   if (typeof skillsDir !== 'string' || (skillsDir.trim() && !isAbsolute(skillsDir.trim()))) {
     throw new Error('skillsDir must be empty or an absolute path on the World host');
   }
@@ -86,7 +81,7 @@ export function skillsSettings({
     `skillsIndexMax must be an integer from ${LIMITS.skillsIndexMax.min} to ${LIMITS.skillsIndexMax.max}`,
     Error,
   );
-  return { allowSkills, skillsDir: skillsDir.trim(), skillsIndexMax };
+  return { allowSkills, skillsDir: skillsDir.trim(), skillsIndexMax, requireSkillApproval };
 }
 
 // The API 6 generic config editor supports text and numeric pairs, but no
@@ -145,6 +140,7 @@ export function defaults() {
     defaultTimeoutMs: LIMITS.timeoutMs.defaultCommand, idleAlertMs: LIMITS.idleAlertMs.default,
     allowRead: true, allowWrite: true, allowExecute: false, permissions: [...PERMS],
     protectedPaths: [], unconfinedExecute: false, loginShell: true, envDenylist: [],
+    allowDeploymentAccess: false,
     ...subagentSettings(),
     ...skillsSettings(),
   };
@@ -158,6 +154,29 @@ function hostPath(cfg, key, fallback) {
   return path.trim() || fallback;
 }
 
+const samePathName = (a, b) => Boolean(a) && Boolean(b) && relative(resolve(a), resolve(b)) === '';
+
+// Deployment roots are read+write guarded unless the operator opts out. The
+// current root, the package directory and subagent worktrees stay reachable
+// inside the guarded root that contains them; a deeper guarded root (for
+// example <botDir>/memory) still wins over an exemption on its parent.
+function deploymentGuardPaths({ botDir, dataDir, packageDir, root, jobsDir }) {
+  const guardedPaths = [];
+  if (botDir) {
+    guardedPaths.push(
+      join(botDir, 'memory'),
+      join(botDir, 'workspace'),
+      join(botDir, '.env'),
+      join(botDir, 'config.json'),
+      join(botDir, 'providers'),
+    );
+  }
+  if (dataDir) guardedPaths.push(dataDir);
+  if (packageDir) guardedPaths.push(packageDir);
+  const guardedExemptPaths = [root, packageDir, jobsDir ? join(jobsDir, 'worktrees') : ''].filter(Boolean);
+  return { guardedPaths, guardedExemptPaths };
+}
+
 export function settings(ctx) {
   const cfg = { ...defaults(), ...ctx?.cfg };
   const { mode, maxWaitMs, defaultTimeoutMs, idleAlertMs, protectedPaths, isolateScope, loginShell, envDenylist } = cfg;
@@ -169,7 +188,7 @@ export function settings(ctx) {
   if (!validIdleAlert(idleAlertMs)) {
     throw new Error(`idleAlertMs must be 0 or an integer from ${LIMITS.idleAlertMs.min} to ${LIMITS.idleAlertMs.max}`);
   }
-  for (const key of [...Object.values(toggles), 'unconfinedExecute', 'loginShell']) {
+  for (const key of [...Object.values(toggles), 'unconfinedExecute', 'loginShell', 'allowDeploymentAccess']) {
     if (typeof cfg[key] !== 'boolean') throw new Error(`${key} must be a boolean`);
   }
   if (!Array.isArray(cfg.permissions) || cfg.permissions.some(p => p !== 'network' && !PERMS.includes(p))) {
@@ -190,7 +209,22 @@ export function settings(ctx) {
   if (!Array.isArray(envDenylist) || envDenylist.some(k => typeof k !== 'string' || !k)) {
     throw new Error('envDenylist must be an array of non-empty variable names');
   }
-  const root = hostPath(cfg, 'root', ctx?.botDir || '');
+
+  const botDir = ctx?.botDir || '';
+  const dataDir = ctx?.dataDir || '';
+  const packageDir = ctx?.packageDir || '';
+  const root = hostPath(cfg, 'root', dataDir ? join(dataDir, 'workspace') : botDir);
+  const jobsDir = hostPath(cfg, 'jobsDir', dataDir ? join(dataDir, 'workspace-jobs') : '');
+  const rootIsDefault = !cfg.root.trim();
+
+  const { guardedPaths, guardedExemptPaths } = cfg.allowDeploymentAccess
+    ? { guardedPaths: [], guardedExemptPaths: [] }
+    : deploymentGuardPaths({ botDir, dataDir, packageDir, root, jobsDir });
+
+  const guardedProtectedPaths = packageDir && !samePathName(packageDir, botDir) && !samePathName(packageDir, root)
+    ? [...protectedPaths, packageDir]
+    : [...protectedPaths];
+
   const skills = skillsSettings(cfg);
   const skillsDir = skills.skillsDir || (root ? join(root, 'skills') : '');
   if (!unrestricted && skills.allowSkills && skillsDir) {
@@ -198,12 +232,59 @@ export function settings(ctx) {
       throw new Error('skillsDir must be inside root in workspace-write mode');
     }
   }
+  const skillApprovalFile = skills.allowSkills && skillsDir
+    ? (jobsDir ? join(jobsDir, 'approved-skills.json') : join(skillsDir, 'approved-skills.json'))
+    : '';
+  if (skills.allowSkills && skills.requireSkillApproval && skillApprovalFile) {
+    if (!guardedProtectedPaths.some(p => samePathName(p, skillApprovalFile))) {
+      guardedProtectedPaths.push(skillApprovalFile);
+    }
+  }
+
+  const subagents = subagentSettings(cfg);
+  const processEnv = ctx?.processEnv ?? process.env;
+  const profileInfo = resolveProfile({
+    maxProfile: MAX_PROFILE,
+    processEnv,
+    homeDir: ctx?.homeDir,
+    platform: ctx?.platform,
+    root,
+    botDir,
+    packageDir,
+    permissions,
+    guardedPaths,
+    guardedExemptPaths,
+    protectedPaths: guardedProtectedPaths,
+  });
+  const policy = createPolicy({
+    maxProfile: MAX_PROFILE,
+    profileInfo,
+    root,
+    botDir,
+    packageDir,
+    skillsDir,
+    unrestricted,
+    permissions,
+    unconfinedExecute: cfg.unconfinedExecute,
+    allowSubagent: subagents.allowSubagent,
+    allowSkills: skills.allowSkills,
+    requireSkillApproval: skills.requireSkillApproval,
+    protectedPaths: guardedProtectedPaths,
+    guardedPaths,
+    guardedExemptPaths,
+    processEnv,
+    homeDir: ctx?.homeDir,
+    platform: ctx?.platform,
+  });
+
   return {
     mode, unrestricted, permissions, maxWaitMs, defaultTimeoutMs, idleAlertMs,
-    protectedPaths, loginShell, isolateScope, envDenylist, ...subagentSettings(cfg),
-    ...skills, skillsDir,
-    root,
-    jobsDir: hostPath(cfg, 'jobsDir', ctx?.dataDir ? join(ctx.dataDir, 'workspace-jobs') : ''),
+    protectedPaths: guardedProtectedPaths, loginShell, isolateScope, envDenylist, ...subagents,
+    ...skills, skillsDir, skillApprovalFile,
+    unconfinedExecute: cfg.unconfinedExecute,
+    root, rootIsDefault, jobsDir, botDir, dataDir, packageDir,
+    guardedPaths, guardedExemptPaths, allowDeploymentAccess: cfg.allowDeploymentAccess,
+    profile: policy.profile, maxProfile: policy.maxProfile, policy,
     deprecated: [
       cfg.search === true && 'search',
       cfg.download?.enabled === true && 'download',
