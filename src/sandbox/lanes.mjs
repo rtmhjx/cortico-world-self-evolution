@@ -10,6 +10,7 @@ import {
   assertSafeNodeArgs,
   buildSandboxSpawnSpec,
   detectSandboxEngines,
+  resolveSandboxRlimits,
   selectSandboxEngine,
 } from './engines.mjs';
 import { generateLaneBundle, inspectLaneBundle } from './bundle.mjs';
@@ -276,9 +277,11 @@ export class LaneManager {
     processEnv = process.env,
     platform = process.platform,
     secretValues = [],
+    rlimits,
     onAudit,
   } = {}) {
     if (!lanesDir || typeof lanesDir !== 'string') throw new TypeError('lanesDir is required');
+    const validatedRlimits = rlimits !== undefined ? resolveSandboxRlimits({ rlimits }) : undefined;
     Object.assign(this, {
       lanesDir: resolve(lanesDir),
       defaultTtlMs,
@@ -289,6 +292,7 @@ export class LaneManager {
       processEnv,
       platform,
       secretValues,
+      rlimits: validatedRlimits,
       onAudit,
     });
   }
@@ -342,6 +346,7 @@ export class LaneManager {
     network = 'none',
     ttlMs = this.defaultTtlMs,
     allowWeakFallback,
+    rlimits,
     policy,
     signal,
   } = {}) {
@@ -349,6 +354,7 @@ export class LaneManager {
     if (network !== 'none') {
       throw new Error(`WORKSPACE_LANE_NETWORK_DENIED: network "${network}" is not permitted (only "none")`);
     }
+    const effectiveRlimits = rlimits !== undefined ? resolveSandboxRlimits({ rlimits }) : this.rlimits;
     if (policy) {
       const lanePolicy = policy.forLane({ id: laneId, root: sourceRoot, network });
       const dec = lanePolicy.check('spawn', '', { sandboxRequired: true });
@@ -381,6 +387,8 @@ export class LaneManager {
         bundleDir: join(dir, 'bundle'),
         engine: selected.engine,
         executable: selected.executable,
+        ...(selected.prlimitPath !== undefined && { prlimitPath: selected.prlimitPath }),
+        ...(effectiveRlimits && { rlimits: effectiveRlimits }),
         tier: selected.tier,
         isolation: selected.isolation,
         isTrueSandbox: Boolean(selected.isTrueSandbox),
@@ -421,14 +429,20 @@ export class LaneManager {
     }
   }
 
-  async startRunner(laneId, { policy, signal } = {}) {
+  async startRunner(laneId, { policy, signal, rlimits } = {}) {
     const meta = await this.readMeta(laneId);
     if (policy) {
       const dec = policy.forLane({ id: laneId, root: meta.workDir, network: meta.network }).check('run', '', { sandboxRequired: true });
       if (!dec.allowed) throw new Error(`${dec.code}: ${dec.reason}`);
     }
+    const effectiveRlimits = rlimits !== undefined ? resolveSandboxRlimits({ rlimits }) : meta.rlimits;
     const spawnSpec = buildSandboxSpawnSpec(
-      { engine: meta.engine, tier: meta.tier, executable: meta.executable },
+      {
+        engine: meta.engine,
+        tier: meta.tier,
+        executable: meta.executable,
+        ...(meta.prlimitPath !== undefined && { prlimitPath: meta.prlimitPath }),
+      },
       {
         laneDir: meta.workDir,
         homeDir: meta.homeDir,
@@ -437,6 +451,7 @@ export class LaneManager {
         laneLabel: laneId,
         platform: this.platform,
         processEnv: this.processEnv,
+        ...(effectiveRlimits && { rlimits: effectiveRlimits }),
       },
     );
     const child = spawn(spawnSpec.command, spawnSpec.args, {
@@ -453,7 +468,18 @@ export class LaneManager {
     const onAbort = () => client.kill();
     signal?.addEventListener('abort', onAbort, { once: true });
 
-    await this.saveMeta(laneId, { ...meta, state: 'running', pid: child.pid });
+    const runningMeta = {
+      ...meta,
+      state: 'running',
+      pid: child.pid,
+      ...(spawnSpec.rlimitApplied && {
+        rlimitApplied: true,
+        rlimitMethod: spawnSpec.rlimitMethod,
+        rlimits: spawnSpec.rlimits,
+      }),
+    };
+    await this.saveMeta(laneId, runningMeta);
+    session.meta = runningMeta;
     try {
       const pong = await client.ping();
       if (!pong?.credentialFree) {
@@ -464,7 +490,7 @@ export class LaneManager {
       client.kill();
       this.activeRuns.delete(laneId);
       signal?.removeEventListener('abort', onAbort);
-      await this.saveMeta(laneId, { ...meta, state: 'failed', pid: null, error: err.message }).catch(() => {});
+      await this.saveMeta(laneId, { ...runningMeta, state: 'failed', pid: null, error: err.message }).catch(() => {});
       throw err;
     }
   }
@@ -481,11 +507,12 @@ export class LaneManager {
     ttlMs = this.defaultTtlMs,
     timeoutMs = 60_000,
     allowWeakFallback,
+    rlimits,
     policy,
     exportedArtifacts = [],
     signal,
   } = {}) {
-    const meta = await this.createLane({ id, sourceRoot, engine, network, ttlMs, allowWeakFallback, policy, signal });
+    const meta = await this.createLane({ id, sourceRoot, engine, network, ttlMs, allowWeakFallback, rlimits, policy, signal });
     const startedAt = new Date().toISOString();
     let runnerCtx;
     let hostEvidence = {
@@ -505,7 +532,12 @@ export class LaneManager {
     const combinedSignal = signal ? AbortSignal.any([signal, stopController.signal]) : stopController.signal;
 
     try {
-      runnerCtx = await this.startRunner(meta.laneId, { policy, signal: combinedSignal });
+      runnerCtx = await this.startRunner(meta.laneId, { policy, signal: combinedSignal, rlimits });
+      if (runnerCtx.spawnSpec?.rlimitApplied) {
+        hostEvidence.rlimitApplied = true;
+        hostEvidence.rlimitMethod = runnerCtx.spawnSpec.rlimitMethod;
+        hostEvidence.rlimits = runnerCtx.spawnSpec.rlimits;
+      }
       runnerCtx.session.controller = stopController;
       const { client } = runnerCtx;
 
@@ -521,7 +553,12 @@ export class LaneManager {
           throw new Error(`WORKSPACE_SANDBOX_RUN_RESTRICTED: weak-node-permission cannot run non-Node binary "${agentExe}"`);
         }
         const agentSpec = buildSandboxSpawnSpec(
-          { engine: meta.engine, tier: meta.tier, executable: meta.executable },
+          {
+            engine: meta.engine,
+            tier: meta.tier,
+            executable: meta.executable,
+            ...(meta.prlimitPath !== undefined && { prlimitPath: meta.prlimitPath }),
+          },
           {
             laneDir: meta.workDir,
             homeDir: meta.homeDir,
@@ -532,6 +569,7 @@ export class LaneManager {
             laneLabel: `${meta.laneId}-agent`,
             platform: this.platform,
             processEnv: this.processEnv,
+            ...(meta.rlimits && { rlimits: meta.rlimits }),
           },
         );
         const agentRes = await spawnSpecProcess(agentSpec, { stdin: prompt ?? '', timeoutMs, signal: combinedSignal });
@@ -626,6 +664,11 @@ export class LaneManager {
       exitCode: hostEvidence.exitCode,
       bundleHash: bundle.manifest.bundleHash,
       patchSummary: bundle.patchSummary,
+      ...(hostEvidence.rlimitApplied && {
+        rlimitApplied: true,
+        rlimitMethod: hostEvidence.rlimitMethod,
+        rlimits: hostEvidence.rlimits,
+      }),
       ...(failureError && { error: redactSecrets(failureError.message, this.secretValues) }),
     };
     await this.saveMeta(meta.laneId, completedMeta);
@@ -639,6 +682,11 @@ export class LaneManager {
       isolation: meta.isolation,
       isTrueSandbox: meta.isTrueSandbox,
       network: meta.network,
+      ...(hostEvidence.rlimitApplied && {
+        rlimitApplied: true,
+        rlimitMethod: hostEvidence.rlimitMethod,
+        rlimits: hostEvidence.rlimits,
+      }),
       exitCode: hostEvidence.exitCode,
       bundleHash: bundle.manifest.bundleHash,
       patchSummary: bundle.patchSummary,
@@ -677,6 +725,11 @@ export class LaneManager {
       isolation: meta.isolation,
       isTrueSandbox: meta.isTrueSandbox,
       network: meta.network,
+      ...(meta.rlimitApplied && {
+        rlimitApplied: true,
+        rlimitMethod: meta.rlimitMethod,
+        rlimits: meta.rlimits,
+      }),
       sourceRoot: meta.sourceRoot,
       createdAt: meta.createdAt,
       expiresAt: meta.expiresAt,

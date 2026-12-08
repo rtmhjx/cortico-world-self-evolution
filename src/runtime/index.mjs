@@ -172,7 +172,7 @@ export async function openWorkspace(options) {
   }
   const executeGate = () => isCurrent() && policy.check('execute', '', { unrestricted }).allowed && options.executeGate?.() !== false;
   const tools = {
-    ...fileTools(paths.target, paths.verifyResolved),
+    ...fileTools(paths.target, paths.verifyResolved, { unrestricted }),
     ...commandTools(jobs, cwdFor, { ...options, maxWaitMs, defaultTimeoutMs, executeGate, onRun, secretValues, laneManager }),
     workspace_subagent: subagentTool(jobs, cwdFor, { ...options, ...subagents, permissions, policy, laneManager,
       subagentGate: () => executeGate() && subagentEnabled(options) && options.subagentGate?.() !== false }),

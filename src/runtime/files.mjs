@@ -8,10 +8,20 @@ import { samePath } from './paths.mjs';
 import { renameWithRetry } from './rename.mjs';
 
 const NOFOLLOW = constants.O_NOFOLLOW ?? 0;
-const READ_FLAGS = constants.O_RDONLY | NOFOLLOW;
+const NONBLOCK = constants.O_NONBLOCK ?? 0;
+const READ_FLAGS = constants.O_RDONLY | NOFOLLOW | NONBLOCK;
+const WRITE_INSPECT_FLAGS = constants.O_WRONLY | NOFOLLOW | NONBLOCK;
 
 const conflict = () => new Error('WORKSPACE_REVISION_CONFLICT: Read this file again at offset 0 without version to get its current version.');
 const versionOf = st => `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
+
+function assertNoHardlink(st, { unrestricted = false, context = 'in restricted mode' } = {}) {
+  if (!unrestricted && st?.isFile?.() && st.nlink > 1) {
+    throw new Error(
+      `WORKSPACE_HARDLINK_DENIED: refusing multi-hardlink file (nlink=${st.nlink}) ${context}`,
+    );
+  }
+}
 
 async function fileStat(targetPath) {
   try { return await stat(targetPath, { bigint: true }); }
@@ -38,7 +48,7 @@ function decodeUtf8(bytes, partial = false) {
   }
 }
 
-async function verifyOpenedTarget(targetPath, handle, write, verifyPath) {
+async function verifyOpenedTarget(targetPath, handle, write, verifyPath, { unrestricted = false } = {}) {
   const [handleStat, linkStat, actualPath] = await Promise.all([
     handle.stat({ bigint: true }),
     lstat(targetPath, { bigint: true }),
@@ -54,6 +64,7 @@ async function verifyOpenedTarget(targetPath, handle, write, verifyPath) {
     throw new Error('WORKSPACE_PATH_OUTSIDE: path resolution changed during open');
   }
   if (verifyPath) await verifyPath(actualPath, write);
+  assertNoHardlink(handleStat, { unrestricted });
   return handleStat;
 }
 
@@ -68,12 +79,22 @@ async function verifyDirectoryTarget(targetPath, write, verifyPath) {
   if (verifyPath) await verifyPath(actualPath, write);
 }
 
-async function openReadNoFollow(targetPath) {
+async function openReadNoFollow(targetPath, { fallbackWriteOnly = false } = {}) {
   try {
     return await open(targetPath, READ_FLAGS);
   } catch (error) {
     if (error?.code === 'ELOOP') {
       throw new Error('WORKSPACE_PATH_OUTSIDE: target changed to symbolic link', { cause: error });
+    }
+    if (fallbackWriteOnly && error?.code === 'EACCES') {
+      try {
+        return await open(targetPath, WRITE_INSPECT_FLAGS);
+      } catch (writeError) {
+        if (writeError?.code === 'ELOOP') {
+          throw new Error('WORKSPACE_PATH_OUTSIDE: target changed to symbolic link', { cause: writeError });
+        }
+        throw writeError;
+      }
     }
     throw error;
   }
@@ -91,7 +112,7 @@ async function listDirectory(targetPath, verifyPath) {
   return { type: 'directory', entries: names, truncated: entries.length > names.length };
 }
 
-async function readPage(target, verifyPath, path, offset, limit, version, signal) {
+async function readPage(target, verifyPath, path, offset, limit, version, signal, unrestricted = false) {
   const targetPath = await target(path);
   signal.throwIfAborted();
   const before = await fileStat(targetPath);
@@ -108,7 +129,7 @@ async function readPage(target, verifyPath, path, offset, limit, version, signal
   const buf = Buffer.allocUnsafe(Math.min(limit, size - offset));
   const handle = await openReadNoFollow(targetPath);
   try {
-    const openedStat = await verifyOpenedTarget(targetPath, handle, false, verifyPath);
+    const openedStat = await verifyOpenedTarget(targetPath, handle, false, verifyPath, { unrestricted });
     if (!openedStat.isFile() || versionOf(openedStat) !== current) throw conflict();
     for (let n = 0; n < buf.length;) {
       signal.throwIfAborted();
@@ -167,22 +188,40 @@ export async function createExclusive(targetPath, text, signal, verifyPath) {
   }
 }
 
-async function replace(targetPath, text, before, signal, verifyPath) {
-  await verifyDirectoryTarget(dirname(targetPath), true, null);
-  const targetLink = await lstat(targetPath);
-  if (targetLink.isSymbolicLink()) {
-    throw new Error('WORKSPACE_PATH_OUTSIDE: target changed to symbolic link');
+async function inspectExistingTarget(targetPath, before, verifyPath, unrestricted) {
+  let handle;
+  try {
+    handle = await openReadNoFollow(targetPath, { fallbackWriteOnly: true });
+  } catch (error) {
+    if (error?.code === 'EACCES') {
+      const linkStat = await lstat(targetPath, { bigint: true });
+      if (linkStat.isSymbolicLink()) {
+        throw new Error('WORKSPACE_PATH_OUTSIDE: target changed to symbolic link');
+      }
+      await verifyDirectoryTarget(dirname(targetPath), true, null);
+      if (verifyPath) await verifyPath(await realpath(targetPath), true);
+      assertNoHardlink(linkStat, { unrestricted });
+      if (!linkStat.isFile() || versionOf(linkStat) !== versionOf(before)) throw conflict();
+      return;
+    }
+    throw error;
   }
+  try {
+    const openedStat = await verifyOpenedTarget(targetPath, handle, true, verifyPath, { unrestricted });
+    if (!openedStat.isFile() || versionOf(openedStat) !== versionOf(before)) throw conflict();
+  } finally {
+    await handle.close();
+  }
+}
+
+async function replace(targetPath, text, before, signal, verifyPath, unrestricted = false) {
+  await verifyDirectoryTarget(dirname(targetPath), true, null);
+  await inspectExistingTarget(targetPath, before, verifyPath, unrestricted);
   const temp = join(dirname(targetPath), `.cortico-ws-${randomUUID()}.tmp`);
   await writeNew(temp, text, signal, Number(before.mode & 0o7777n));
   try {
     await verifyDirectoryTarget(dirname(targetPath), true, null);
-    if (verifyPath) await verifyPath(await realpath(targetPath), true);
-    const recheckLink = await lstat(targetPath);
-    if (recheckLink.isSymbolicLink()) {
-      throw new Error('WORKSPACE_PATH_OUTSIDE: target changed to symbolic link');
-    }
-    await assertVersion(targetPath, versionOf(before));
+    await inspectExistingTarget(targetPath, before, verifyPath, unrestricted);
     await renameWithRetry(temp, targetPath, { signal });
   } catch (error) {
     await unlink(temp).catch(() => {});
@@ -190,7 +229,7 @@ async function replace(targetPath, text, before, signal, verifyPath) {
   }
 }
 
-export function fileTools(target, verifyPath) {
+export function fileTools(target, verifyPath, { unrestricted = false } = {}) {
   async function mutateFile(path, version, signal, prepare) {
     const targetPath = await target(path, true);
     return withPathLock(targetPath, async () => {
@@ -201,7 +240,7 @@ export function fileTools(target, verifyPath) {
         await assertVersion(targetPath, version);
         return { version, ...receipt };
       }
-      if (before) await replace(targetPath, text, before, signal, verifyPath);
+      if (before) await replace(targetPath, text, before, signal, verifyPath, unrestricted);
       else await createExclusive(targetPath, text, signal, verifyPath);
       return { version: versionOf(await stat(targetPath, { bigint: true })), ...receipt };
     });
@@ -213,7 +252,7 @@ export function fileTools(target, verifyPath) {
         throw new TypeError(`limit must be an integer from ${LIMITS.readBytes.min} to ${LIMITS.readBytes.max} bytes`);
       }
       if (version !== undefined) validateVersion(version);
-      return readPage(target, verifyPath, path, offset, limit, version, signal);
+      return readPage(target, verifyPath, path, offset, limit, version, signal, unrestricted);
     },
     workspace_write({ path, text, version }, signal) {
       if (typeof text !== 'string') throw new TypeError('text must be a UTF-8 string');
@@ -227,7 +266,7 @@ export function fileTools(target, verifyPath) {
         const handle = await openReadNoFollow(targetPath);
         let original;
         try {
-          const openedStat = await verifyOpenedTarget(targetPath, handle, true, verifyPath);
+          const openedStat = await verifyOpenedTarget(targetPath, handle, true, verifyPath, { unrestricted });
           const size = Number(openedStat.size);
           if (size > LIMITS.editFileBytesMax) {
             throw new Error(

@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { constants, lstatSync } from 'node:fs';
+import { constants, lstatSync, readFileSync } from 'node:fs';
 import { access, readFile, stat } from 'node:fs/promises';
 import { dirname, isAbsolute, join, posix, resolve, win32 } from 'node:path';
 import { promisify } from 'node:util';
@@ -18,6 +18,69 @@ export const SANDBOX_TIERS = Object.freeze({
 
 const DEFAULT_SANDBOX_IMAGE = 'node:24-alpine';
 const CONTAINER_PATH = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
+
+// Built-in rlimit ceilings for bwrap / wsl-bwrap so sandboxed workloads remain
+// bounded even on hosts without systemd-run cgroups.
+// NOTE: RLIMIT_AS is intentionally NOT imposed on Node.js 24 workloads because
+// V8 reserves >4 GiB of virtual address space (CodeRange / pointer-compression
+// cage / Wasm trap handler); capping RLIMIT_AS to 1-2 GiB causes immediate
+// startup OOM crashes ("Failed to reserve virtual memory for CodeRange").
+// Physical memory limits remain handled by systemd-run cgroups (MemoryMax=1G)
+// when available on Linux, or Tier A container --memory=1g.
+export const DEFAULT_BWRAP_RLIMITS = Object.freeze({
+  coreBytes: 0,
+  cpuSeconds: 300,
+  fsizeBytes: 128 * 1024 * 1024,
+  nofile: 1024,
+  nproc: 128,
+});
+
+const RLIMIT_RANGES = Object.freeze({
+  cpuSeconds: Object.freeze({ min: 1, max: 86_400 }),
+  fsizeBytes: Object.freeze({ min: 1024, max: 10 * 1024 * 1024 * 1024 }),
+  nofile: Object.freeze({ min: 16, max: 1_048_576 }),
+  nproc: Object.freeze({ min: 1, max: 65_536 }),
+});
+
+// Pure static POSIX /bin/sh wrapper (all numeric limits passed via positional
+// argv, zero string interpolation). Prefers `prlimit` when present inside the
+// namespace/WSL2 distro and falls back to portable POSIX `ulimit` across dash,
+// bash, and Alpine busybox ash.
+const RLIMIT_SH_WRAPPER = [
+  'cpu="$1"; fbytes="$2"; fblocks="$3"; nofile="$4"; nproc="$5"; shift 5',
+  'if command -v prlimit >/dev/null 2>&1; then',
+  '  clamp_p() {',
+  '    flag="$1"; req="$2"',
+  '    cur=$(prlimit -o HARD --noheadings "$flag" 2>/dev/null || true)',
+  '    set -- $cur; cur="${1:-}"',
+  '    case "$cur" in',
+  '      ""|unlimited|*[!0-9]*) printf "%s" "$req" ;;',
+  '      *) [ "$cur" -lt "$req" ] && printf "%s" "$cur" || printf "%s" "$req" ;;',
+  '    esac',
+  '  }',
+  '  exec prlimit --core=0 "--cpu=$(clamp_p --cpu "$cpu")" "--fsize=$(clamp_p --fsize "$fbytes")" "--nofile=$(clamp_p --nofile "$nofile")" "--nproc=$(clamp_p --nproc "$nproc")" -- "$@"',
+  'fi',
+  'had_posix=0; [ "${POSIXLY_CORRECT+set}" = set ] && had_posix=1 && old_posix="$POSIXLY_CORRECT"',
+  'POSIXLY_CORRECT=1',
+  'clamp_u() {',
+  '  flag="$1"; req="$2"',
+  '  cur=$(ulimit -H "$flag" 2>/dev/null || true)',
+  '  set -- $cur; cur="${1:-}"',
+  '  case "$cur" in',
+  '    ""|unlimited|*[!0-9]*) val="$req" ;;',
+  '    *) [ "$cur" -lt "$req" ] && val="$cur" || val="$req" ;;',
+  '  esac',
+  '  ulimit "$flag" "$val" 2>/dev/null || ulimit -S "$flag" "$val"',
+  '}',
+  'ulimit -c 0 2>/dev/null || ulimit -S -c 0',
+  'clamp_u -t "$cpu"',
+  'clamp_u -f "$fblocks"',
+  'clamp_u -n "$nofile"',
+  'if (ulimit -u >/dev/null 2>&1); then clamp_u -u "$nproc"; else clamp_u -p "$nproc"; fi',
+  'if [ "$had_posix" -eq 1 ]; then POSIXLY_CORRECT="$old_posix"; else unset POSIXLY_CORRECT; fi',
+  'exec "$@"',
+].join('\n');
+
 const BWRAP_PROBE_ARGS = Object.freeze([
   '--ro-bind', '/', '/',
   '--dev', '/dev',
@@ -214,7 +277,7 @@ function isDockerRootless(stdout) {
   return /rootless/i.test(stdout) && (/Security Options:[\s\S]*rootless/i.test(stdout) || /Context:\s*rootless/i.test(stdout));
 }
 
-function bwrapRootBindings(nodePath) {
+function bwrapRootBindings(nodePath, prlimitPath) {
   const binds = ['--ro-bind', '/usr', '/usr'];
   for (const dir of ['/bin', '/lib', '/lib64']) {
     try {
@@ -230,13 +293,135 @@ function bwrapRootBindings(nodePath) {
   }
   binds.push('--ro-bind-try', '/etc/ld.so.cache', '/etc/ld.so.cache');
   binds.push('--ro-bind-try', '/etc/alternatives', '/etc/alternatives');
-  if (nodePath && isAbsolute(nodePath)) {
-    const nodeDir = dirname(resolve(nodePath));
-    if (!nodeDir.startsWith('/usr/') && nodeDir !== '/usr' && !nodeDir.startsWith('/bin/')) {
-      binds.push('--ro-bind-try', nodeDir, nodeDir);
+  for (const exePath of [nodePath, prlimitPath]) {
+    if (exePath && isAbsolute(exePath)) {
+      const exeDir = dirname(resolve(exePath));
+      if (!exeDir.startsWith('/usr/') && exeDir !== '/usr' && !exeDir.startsWith('/bin/') && exeDir !== '/bin') {
+        if (!binds.includes(exeDir)) binds.push('--ro-bind-try', exeDir, exeDir);
+      }
     }
   }
   return binds;
+}
+
+export function resolveSandboxRlimits(spec = {}) {
+  const nested = spec?.rlimits;
+  if (nested !== undefined && (nested === null || typeof nested !== 'object' || Array.isArray(nested))) {
+    throw new Error('WORKSPACE_SANDBOX_UNSAFE_LIMIT: rlimits must be a plain object');
+  }
+  const validateInt = (key, val, min, max) => {
+    if (!Number.isSafeInteger(val) || val < min || val > max) {
+      throw new Error(
+        `WORKSPACE_SANDBOX_UNSAFE_LIMIT: invalid rlimit ${key} "${val}" (expected safe integer ${min}..${max})`,
+      );
+    }
+    return val;
+  };
+  for (const container of [spec, nested]) {
+    if (!container) continue;
+    if (container.coreBytes !== undefined && container.coreBytes !== 0) {
+      throw new Error(`WORKSPACE_SANDBOX_UNSAFE_LIMIT: invalid rlimit coreBytes "${container.coreBytes}" (must be 0)`);
+    }
+    for (const [key, { min, max }] of Object.entries(RLIMIT_RANGES)) {
+      if (container[key] !== undefined) validateInt(key, container[key], min, max);
+    }
+  }
+  return {
+    coreBytes: 0,
+    cpuSeconds: nested?.cpuSeconds ?? spec?.cpuSeconds ?? DEFAULT_BWRAP_RLIMITS.cpuSeconds,
+    fsizeBytes: nested?.fsizeBytes ?? spec?.fsizeBytes ?? DEFAULT_BWRAP_RLIMITS.fsizeBytes,
+    nofile: nested?.nofile ?? spec?.nofile ?? DEFAULT_BWRAP_RLIMITS.nofile,
+    nproc: nested?.nproc ?? spec?.nproc ?? DEFAULT_BWRAP_RLIMITS.nproc,
+  };
+}
+
+export function parseProcSelfLimits(rawText) {
+  if (typeof rawText !== 'string' || !rawText) return {};
+  const map = {
+    'Max core file size': 'coreBytes',
+    'Max cpu time': 'cpuSeconds',
+    'Max file size': 'fsizeBytes',
+    'Max open files': 'nofile',
+    'Max processes': 'nproc',
+  };
+  const out = {};
+  for (const line of rawText.split(/\r?\n/)) {
+    for (const [label, key] of Object.entries(map)) {
+      if (!line.startsWith(label)) continue;
+      const parts = line.slice(label.length).trim().split(/\s+/);
+      const hardRaw = parts[1];
+      if (hardRaw && /^\d+$/.test(hardRaw)) {
+        const hard = Number(hardRaw);
+        if (Number.isSafeInteger(hard) && hard >= 0) out[key] = hard;
+      }
+      break;
+    }
+  }
+  return out;
+}
+
+function readCurrentHostHardLimits() {
+  if (process.platform !== 'linux') return {};
+  try {
+    return parseProcSelfLimits(readFileSync('/proc/self/limits', 'utf8'));
+  } catch {
+    return {};
+  }
+}
+
+function clampRlimitsToHard(requested, hardLimits) {
+  const effective = { ...requested };
+  if (!hardLimits || typeof hardLimits !== 'object') return effective;
+  for (const key of ['coreBytes', 'cpuSeconds', 'fsizeBytes', 'nofile', 'nproc']) {
+    const hard = hardLimits[key];
+    if (Number.isSafeInteger(hard) && hard >= 0 && hard < effective[key]) {
+      effective[key] = hard;
+    }
+  }
+  return effective;
+}
+
+function isDefaultExecutableSync(exePath) {
+  try {
+    const st = lstatSync(exePath);
+    return st.isFile() && (st.mode & 0o111) !== 0;
+  } catch {
+    return false;
+  }
+}
+
+function wrapCommandWithRlimit(innerCmd, { prlimitPath, rlimits }) {
+  if (prlimitPath) {
+    return {
+      rlimitMethod: 'prlimit',
+      argv: [
+        prlimitPath,
+        `--core=${rlimits.coreBytes}`,
+        `--cpu=${rlimits.cpuSeconds}`,
+        `--fsize=${rlimits.fsizeBytes}`,
+        `--nofile=${rlimits.nofile}`,
+        `--nproc=${rlimits.nproc}`,
+        '--',
+        ...innerCmd,
+      ],
+    };
+  }
+  const fsizeBlocks = Math.max(1, Math.floor(rlimits.fsizeBytes / 512));
+  return {
+    rlimitMethod: 'posix-sh-ulimit',
+    argv: [
+      '/bin/sh',
+      '-c',
+      RLIMIT_SH_WRAPPER,
+      'cortico-rlimit',
+      String(rlimits.cpuSeconds),
+      String(rlimits.fsizeBytes),
+      String(fsizeBlocks),
+      String(rlimits.nofile),
+      String(rlimits.nproc),
+      ...innerCmd,
+    ],
+  };
 }
 
 async function resolveBwrapOverride(processEnv, { statFn, accessFn, signal } = {}) {
@@ -463,11 +648,13 @@ export async function detectSandboxEngines(options = {}) {
         });
         if (res.code === 0) {
           const systemdInfo = systemdRun === undefined ? await findSystemdRun() : (systemdRun || {});
+          const prlimitPath = await resolveExec('prlimit', processEnv, signal);
           engines.bwrap = {
             engine: 'bwrap',
             tier: 'B-Linux',
             available: true,
             executable: bwrapPath,
+            prlimitPath: prlimitPath || null,
             isolation: 'namespace',
             isTrueSandbox: true,
             apparmorRestricted: false,
@@ -686,6 +873,7 @@ export function buildSandboxSpawnSpec(engineOrName, spec = {}) {
   assertSafeMountPath(homeDir, 'homeDir');
   assertSafeMountPath(runnerPath, 'runnerPath');
   for (const bind of extraRoBinds) assertSafeMountPath(bind, 'extraRoBind', { isExtraRoBind: true });
+  const requestedRlimits = resolveSandboxRlimits(spec);
 
   const runnerInSandbox = '/opt/cortico/lane-runner.mjs';
 
@@ -742,6 +930,25 @@ export function buildSandboxSpawnSpec(engineOrName, spec = {}) {
     const innerCmd = runnerPath
       ? [nodePath, runnerInSandbox, '--root', '/lane']
       : [command || nodePath, ...args];
+    let effectivePrlimitPath = null;
+    if (spec.prlimitPath !== undefined) {
+      if (spec.prlimitPath !== null) {
+        if (typeof spec.prlimitPath !== 'string' || !posix.isAbsolute(spec.prlimitPath) || /[\x00-\x1f\x7f\s]/.test(spec.prlimitPath)) {
+          throw new Error(`WORKSPACE_SANDBOX_UNSAFE_LIMIT: invalid prlimitPath "${spec.prlimitPath}"`);
+        }
+        effectivePrlimitPath = spec.prlimitPath;
+      }
+    } else if (engine.prlimitPath !== undefined) {
+      effectivePrlimitPath = engine.prlimitPath || null;
+    } else if (platform === 'linux' && process.platform === 'linux') {
+      effectivePrlimitPath = isDefaultExecutableSync('/usr/bin/prlimit') ? '/usr/bin/prlimit' : null;
+    }
+    const hostHardLimits = spec.hostHardLimits ?? (platform === 'linux' ? readCurrentHostHardLimits() : {});
+    const effectiveRlimits = clampRlimitsToHard(requestedRlimits, hostHardLimits);
+    const rlimitWrap = wrapCommandWithRlimit(innerCmd, {
+      prlimitPath: effectivePrlimitPath,
+      rlimits: effectiveRlimits,
+    });
     const bwrapArgs = [
       '--unshare-all',
       '--die-with-parent',
@@ -751,7 +958,7 @@ export function buildSandboxSpawnSpec(engineOrName, spec = {}) {
       '--setenv', 'LANG', 'C.UTF-8',
       '--setenv', 'NODE_NO_WARNINGS', '1',
       '--setenv', 'LANE_ROOT', '/lane',
-      ...bwrapRootBindings(nodePath),
+      ...bwrapRootBindings(nodePath, effectivePrlimitPath),
       '--dev', '/dev',
       '--proc', '/proc',
       '--tmpfs', '/tmp',
@@ -761,7 +968,7 @@ export function buildSandboxSpawnSpec(engineOrName, spec = {}) {
       ...(homeDir ? ['--bind', homeDir, '/lane-home'] : []),
       '--chdir', '/lane',
       '--',
-      ...innerCmd,
+      ...rlimitWrap.argv,
     ];
     const scopePath = useSystemdScope ? engine.systemdRun?.systemdRunPath : '';
     const finalCmd = scopePath || bwrapExe;
@@ -780,6 +987,9 @@ export function buildSandboxSpawnSpec(engineOrName, spec = {}) {
       isolation: 'namespace',
       isTrueSandbox: true,
       network: 'none',
+      rlimitApplied: true,
+      rlimitMethod: rlimitWrap.rlimitMethod,
+      rlimits: effectiveRlimits,
       command: finalCmd,
       args: finalArgs,
       env: cleanHostProbeEnv(processEnv),
@@ -795,6 +1005,10 @@ export function buildSandboxSpawnSpec(engineOrName, spec = {}) {
     const innerCmd = runnerPath
       ? ['node', runnerInSandbox, '--root', '/lane']
       : [command || 'node', ...args];
+    const rlimitWrap = wrapCommandWithRlimit(innerCmd, {
+      prlimitPath: null,
+      rlimits: requestedRlimits,
+    });
     const wslBwrapArgs = [
       '--exec', 'bwrap',
       '--unshare-all',
@@ -819,7 +1033,7 @@ export function buildSandboxSpawnSpec(engineOrName, spec = {}) {
       ...(wslHome ? ['--bind', wslHome, '/lane-home'] : []),
       '--chdir', '/lane',
       '--',
-      ...innerCmd,
+      ...rlimitWrap.argv,
     ];
     return {
       engine: 'wsl-bwrap',
@@ -827,6 +1041,9 @@ export function buildSandboxSpawnSpec(engineOrName, spec = {}) {
       isolation: 'namespace',
       isTrueSandbox: true,
       network: 'none',
+      rlimitApplied: true,
+      rlimitMethod: rlimitWrap.rlimitMethod,
+      rlimits: requestedRlimits,
       command: wslExe,
       args: wslBwrapArgs,
       env: cleanHostProbeEnv(processEnv),

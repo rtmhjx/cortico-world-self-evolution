@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import {
   buildSandboxSpawnSpec,
+  DEFAULT_BWRAP_RLIMITS,
   detectSandboxEngines,
   selectSandboxEngine,
   toWslPath,
@@ -37,6 +38,7 @@ test('T-engine-1: real host detectSandboxEngines reports honest diagnostics with
 test('T-engine-2: Tier A prefers rootless Podman over Docker, flags docker group as root-equivalent, and builds hardened args', async () => {
   const probeBoth = await detectSandboxEngines({
     platform: 'linux',
+    processEnv: {},
     findExec: async name => (name === 'podman' || name === 'docker' ? `/usr/bin/${name}` : null),
     execProbe: async (cmd, args) => {
       assert.deepEqual(args, ['info']);
@@ -80,6 +82,7 @@ test('T-engine-2: Tier A prefers rootless Podman over Docker, flags docker group
 test('T-engine-3: Tier B-Linux bwrap detects AppArmor userns block and constructs clean namespace spec when available', async () => {
   const blocked = await detectSandboxEngines({
     platform: 'linux',
+    processEnv: {},
     findExec: async name => (name === 'bwrap' ? '/usr/bin/bwrap' : null),
     readFileFn: async () => '1\n',
     execProbe: async () => ({ code: 1, stdout: '', stderr: 'bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted' }),
@@ -91,6 +94,7 @@ test('T-engine-3: Tier B-Linux bwrap detects AppArmor userns block and construct
 
   const ok = await detectSandboxEngines({
     platform: 'linux',
+    processEnv: {},
     findExec: async name => (name === 'bwrap' ? '/usr/bin/bwrap' : null),
     readFileFn: async () => '0\n',
     execProbe: async () => ({ code: 0, stdout: '', stderr: '' }),
@@ -106,6 +110,9 @@ test('T-engine-3: Tier B-Linux bwrap detects AppArmor userns block and construct
     laneLabel: 'lane-42',
   });
   assert.equal(spec.command, '/usr/bin/systemd-run');
+  assert.equal(spec.rlimitApplied, true);
+  assert.equal(spec.rlimitMethod, 'posix-sh-ulimit');
+  assert.equal(spec.rlimits.coreBytes, 0);
   assert.ok(spec.args.includes('--unshare-all'));
   assert.ok(spec.args.includes('--die-with-parent'));
   assert.ok(spec.args.includes('--clearenv'));
@@ -113,6 +120,39 @@ test('T-engine-3: Tier B-Linux bwrap detects AppArmor userns block and construct
   assert.ok(spec.args.includes('C.UTF-8'));
   assert.ok(spec.args.includes('/tmp/lane/work'));
   assert.ok(spec.args.includes('--chdir'));
+  assert.ok(spec.args.includes('/bin/sh'));
+
+  const withPrlimit = await detectSandboxEngines({
+    platform: 'linux',
+    processEnv: {},
+    findExec: async name => (name === 'bwrap' || name === 'prlimit' ? `/usr/bin/${name}` : null),
+    readFileFn: async () => '0\n',
+    execProbe: async () => ({ code: 0, stdout: '', stderr: '' }),
+    systemdRun: {},
+  });
+  assert.equal(withPrlimit.engines.bwrap.prlimitPath, '/usr/bin/prlimit');
+  const prlimitSpec = buildSandboxSpawnSpec(withPrlimit.engines.bwrap, {
+    laneDir: '/tmp/lane/work',
+    runnerPath: '/repo/src/sandbox/lane-runner.mjs',
+    rlimits: { cpuSeconds: 120, fsizeBytes: 10_485_760, nofile: 256, nproc: 64 },
+    hostHardLimits: { nofile: 512 },
+  });
+  assert.equal(prlimitSpec.rlimitApplied, true);
+  assert.equal(prlimitSpec.rlimitMethod, 'prlimit');
+  assert.deepEqual(prlimitSpec.rlimits, {
+    coreBytes: 0,
+    cpuSeconds: 120,
+    fsizeBytes: 10_485_760,
+    nofile: 256,
+    nproc: 64,
+  });
+  assert.ok(prlimitSpec.args.includes('/usr/bin/prlimit'));
+  assert.ok(prlimitSpec.args.includes('--core=0'));
+  assert.ok(prlimitSpec.args.includes('--cpu=120'));
+  assert.ok(prlimitSpec.args.includes('--fsize=10485760'));
+  assert.ok(prlimitSpec.args.includes('--nofile=256'));
+  assert.ok(prlimitSpec.args.includes('--nproc=64'));
+  assert.ok(!prlimitSpec.args.some(a => a.startsWith('--as=')));
 });
 
 test('T-engine-4: Tier B-Win probes wsl.exe + bwrap and converts Windows paths to /mnt/<drive>', async () => {
@@ -142,6 +182,10 @@ test('T-engine-4: Tier B-Win probes wsl.exe + bwrap and converts Windows paths t
   assert.equal(spec.command, 'C:\\Windows\\System32\\wsl.exe');
   assert.equal(spec.args[0], '--exec');
   assert.equal(spec.args[1], 'bwrap');
+  assert.equal(spec.rlimitApplied, true);
+  assert.equal(spec.rlimitMethod, 'posix-sh-ulimit');
+  assert.deepEqual(spec.rlimits, DEFAULT_BWRAP_RLIMITS);
+  assert.ok(spec.args.includes('/bin/sh'));
   assert.ok(spec.args.includes('/mnt/d/data/lanes/abc/work'));
   assert.ok(spec.args.includes('/mnt/d/data/lanes/abc/home'));
   assert.ok(spec.args.includes('/mnt/c/ext/src/sandbox/lane-runner.mjs'));
@@ -150,6 +194,7 @@ test('T-engine-4: Tier B-Win probes wsl.exe + bwrap and converts Windows paths t
 test('T-engine-5: Tier C requires explicit opt-in, emits --permission without child_process, and blocks flag escalation', async () => {
   const onlyWeak = await detectSandboxEngines({
     platform: 'linux',
+    processEnv: {},
     findExec: async () => null,
     readFileFn: async () => null,
   });

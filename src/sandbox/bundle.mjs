@@ -307,6 +307,11 @@ export async function generateLaneBundle({
       isolation: engineInfo.isolation,
       isTrueSandbox: Boolean(engineInfo.isTrueSandbox),
       network: hostEvidence.network ?? 'none',
+      ...(hostEvidence.rlimitApplied && {
+        rlimitApplied: true,
+        rlimitMethod: hostEvidence.rlimitMethod ?? null,
+        rlimits: hostEvidence.rlimits ?? null,
+      }),
       exitCode: hostEvidence.exitCode ?? null,
       signal: hostEvidence.signal ?? null,
       timedOut: Boolean(hostEvidence.timedOut),

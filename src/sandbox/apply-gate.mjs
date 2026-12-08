@@ -1,6 +1,6 @@
 import { execFile, spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
-import { lstat, mkdir, readFile, realpath, rename, unlink, writeFile } from 'node:fs/promises';
+import { constants, existsSync } from 'node:fs';
+import { lstat, mkdir, open, realpath, rename, unlink, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { timingSafeEqual } from 'node:crypto';
 import { devNull } from 'node:os';
@@ -267,6 +267,74 @@ export function parseUnifiedDiff(patchText) {
   return patches;
 }
 
+const NOFOLLOW = constants.O_NOFOLLOW ?? 0;
+const NONBLOCK = constants.O_NONBLOCK ?? 0;
+const READ_INSPECT_FLAGS = constants.O_RDONLY | NOFOLLOW | NONBLOCK;
+const WRITE_INSPECT_FLAGS = constants.O_WRONLY | NOFOLLOW | NONBLOCK;
+
+function assertTargetStatNoHardlink(st, relPath) {
+  if (st?.isFile?.() && st.nlink > 1) {
+    throw new Error(
+      `WORKSPACE_HARDLINK_DENIED: refusing multi-hardlink apply target (nlink=${st.nlink}) (${relPath})`,
+    );
+  }
+}
+
+async function openTargetChecked(filePath, relPath, { fallbackWriteOnly = true } = {}) {
+  let handle;
+  try {
+    handle = await open(filePath, READ_INSPECT_FLAGS);
+  } catch (err) {
+    if (err?.code === 'ENOENT') return null;
+    if (err?.code === 'ELOOP') {
+      throw new Error(`WORKSPACE_LANE_UNSAFE_PATCH: destination contains symbolic link (${relPath})`, { cause: err });
+    }
+    if (fallbackWriteOnly && err?.code === 'EACCES') {
+      try {
+        handle = await open(filePath, WRITE_INSPECT_FLAGS);
+      } catch (writeErr) {
+        if (writeErr?.code === 'ENOENT') return null;
+        if (writeErr?.code === 'ELOOP') {
+          throw new Error(`WORKSPACE_LANE_UNSAFE_PATCH: destination contains symbolic link (${relPath})`, { cause: writeErr });
+        }
+        if (writeErr?.code === 'EACCES') {
+          const linkStat = await lstat(filePath, { bigint: true }).catch(e => (e.code === 'ENOENT' ? null : Promise.reject(e)));
+          if (!linkStat) return null;
+          if (linkStat.isSymbolicLink()) {
+            throw new Error(`WORKSPACE_LANE_UNSAFE_PATCH: destination contains symbolic link (${relPath})`);
+          }
+          assertTargetStatNoHardlink(linkStat, relPath);
+          return { handle: null, stat: linkStat };
+        }
+        throw writeErr;
+      }
+    } else {
+      throw err;
+    }
+  }
+  try {
+    const [hStat, lStat] = await Promise.all([
+      handle.stat({ bigint: true }),
+      lstat(filePath, { bigint: true }),
+    ]);
+    if (lStat.isSymbolicLink() || hStat.dev !== lStat.dev || hStat.ino !== lStat.ino) {
+      throw new Error(`WORKSPACE_LANE_UNSAFE_PATCH: destination changed or is a symbolic link (${relPath})`);
+    }
+    assertTargetStatNoHardlink(hStat, relPath);
+    return { handle, stat: hStat };
+  } catch (err) {
+    await handle.close().catch(() => {});
+    throw err;
+  }
+}
+
+async function assertTargetNoHardlink(filePath, relPath) {
+  const opened = await openTargetChecked(filePath, relPath);
+  if (!opened) return null;
+  if (opened.handle) await opened.handle.close().catch(() => {});
+  return opened.stat;
+}
+
 async function assertNoSymlinkChain(rootDir, relPath) {
   const realRoot = await realpath(rootDir);
   const parts = relPath.split(/[\\/]+/).filter(Boolean);
@@ -300,9 +368,22 @@ export async function applyUnifiedDiffSafe(targetDir, patchText) {
 
     let origText = '';
     if (!filePatch.isNew) {
-      origText = await readFile(destPath, 'utf8');
-    } else if (existsSync(destPath)) {
-      throw new Error(`WORKSPACE_EXISTS: new file already exists in target (${relPath})`);
+      const opened = await openTargetChecked(destPath, relPath, { fallbackWriteOnly: false });
+      if (!opened) {
+        const missingErr = new Error(`ENOENT: no such file or directory, open '${destPath}'`);
+        missingErr.code = 'ENOENT';
+        throw missingErr;
+      }
+      try {
+        origText = await opened.handle.readFile('utf8');
+      } finally {
+        await opened.handle.close().catch(() => {});
+      }
+    } else {
+      await assertTargetNoHardlink(destPath, relPath);
+      if (existsSync(destPath)) {
+        throw new Error(`WORKSPACE_EXISTS: new file already exists in target (${relPath})`);
+      }
     }
 
     const hadTrailingNewline = origText.endsWith('\n');
@@ -347,7 +428,8 @@ export async function applyUnifiedDiffSafe(targetDir, patchText) {
   }
 
   for (const op of planned) {
-    await assertNoSymlinkChain(realTarget, op.relPath);
+    const dest = await assertNoSymlinkChain(realTarget, op.relPath);
+    await assertTargetNoHardlink(dest, op.relPath);
     if (op.isDelete) {
       await unlink(op.destPath);
     } else {
@@ -355,7 +437,8 @@ export async function applyUnifiedDiffSafe(targetDir, patchText) {
       const tmp = join(dirname(op.destPath), `.cortico-apply-${randomUUID()}.tmp`);
       await writeFile(tmp, op.nextText, { encoding: 'utf8', mode: 0o644, flag: 'wx' });
       try {
-        await assertNoSymlinkChain(realTarget, op.relPath);
+        const rechecked = await assertNoSymlinkChain(realTarget, op.relPath);
+        await assertTargetNoHardlink(rechecked, op.relPath);
         await rename(tmp, op.destPath);
       } catch (err) {
         await unlink(tmp).catch(() => {});
@@ -457,6 +540,7 @@ export async function verifyAndApplyBundle({
       }
     }
     const resolvedDest = await assertNoSymlinkChain(realTarget, relPath);
+    await assertTargetNoHardlink(resolvedDest, relPath);
     if (isGuardedPath(resolvedDest, guardedRoots, guardedExempts)) {
       throw new Error(`WORKSPACE_DEPLOYMENT_PATH: lane apply target hits guarded deployment path (${relPath})`);
     }
@@ -478,10 +562,14 @@ export async function verifyAndApplyBundle({
     };
   }
 
-  // Re-verify bundle hash right before writing to narrow TOCTOU window.
+  // Re-verify bundle hash and destination hardlinks right before writing to narrow TOCTOU window.
   const preApplyCheck = await inspectLaneBundle({ laneDir, bundleDir });
   if (!preApplyCheck.valid || !hashesEqual(preApplyCheck.recomputedBundleHash, approvedBundleHash.trim())) {
     throw new Error('WORKSPACE_LANE_HASH_MISMATCH: bundle modified before apply');
+  }
+  for (const relPath of allTargets) {
+    const resolvedDest = await assertNoSymlinkChain(realTarget, relPath);
+    await assertTargetNoHardlink(resolvedDest, relPath);
   }
 
   const gitEnv = normalizeSpawnEnv(processEnv, undefined, {

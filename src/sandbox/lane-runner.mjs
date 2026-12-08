@@ -1,13 +1,15 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { constants, realpathSync } from 'node:fs';
+import { constants, readFileSync, realpathSync } from 'node:fs';
 import { lstat, mkdir, open, readdir, readlink, realpath, rename, unlink } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep, win32 } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const NOFOLLOW = constants.O_NOFOLLOW ?? 0;
-const READ_FLAGS = constants.O_RDONLY | NOFOLLOW;
+const NONBLOCK = constants.O_NONBLOCK ?? 0;
+const READ_FLAGS = constants.O_RDONLY | NOFOLLOW | NONBLOCK;
+const WRITE_INSPECT_FLAGS = constants.O_WRONLY | NOFOLLOW | NONBLOCK;
 const MAX_LINE_BYTES = 8 * 1024 * 1024;
 const MAX_EDIT_BYTES = 8 * 1024 * 1024;
 const ALLOWED_ENV = new Set(['PATH', 'HOME', 'LANG', 'LC_ALL', 'NODE_NO_WARNINGS', 'LANE_ROOT', 'HOSTNAME', 'TERM', 'TZ', 'SYSTEMROOT', 'WINDIR']);
@@ -153,6 +155,12 @@ export function createLaneRunner({ laneRoot, mode = 'sandbox' } = {}) {
     return real;
   }
 
+  function assertNoHardlink(st, context = 'inside sandbox lane') {
+    if (st?.isFile?.() && st.nlink > 1) {
+      throw makeErr('WORKSPACE_HARDLINK_DENIED', `refusing multi-hardlink file (nlink=${st.nlink}) ${context}`);
+    }
+  }
+
   async function openVerifiedRead(targetPath) {
     let handle;
     try { handle = await open(targetPath, READ_FLAGS); } catch (err) {
@@ -165,8 +173,51 @@ export function createLaneRunner({ laneRoot, mode = 'sandbox' } = {}) {
       if (lStat.isSymbolicLink() || hStat.dev !== lStat.dev || hStat.ino !== lStat.ino || !isInside(realRoot, actual) || hasGitSegment(relative(realRoot, actual))) {
         throw makeErr('WORKSPACE_PATH_OUTSIDE', 'target changed or escaped LANE_ROOT during open');
       }
+      assertNoHardlink(hStat);
       return { handle, stat: hStat };
     } catch (err) { await handle.close().catch(() => {}); throw err; }
+  }
+
+  async function inspectExistingWriteTarget(safeTarget) {
+    let handle;
+    try {
+      handle = await open(safeTarget, READ_FLAGS);
+    } catch (err) {
+      if (err?.code === 'ENOENT') return null;
+      if (err?.code === 'ELOOP') throw makeErr('WORKSPACE_PATH_OUTSIDE', 'cannot write through symlink');
+      if (err?.code === 'EACCES') {
+        try {
+          handle = await open(safeTarget, WRITE_INSPECT_FLAGS);
+        } catch (writeErr) {
+          if (writeErr?.code === 'ENOENT') return null;
+          if (writeErr?.code === 'ELOOP') throw makeErr('WORKSPACE_PATH_OUTSIDE', 'cannot write through symlink');
+          if (writeErr?.code === 'EACCES') {
+            const lStat = await lstat(safeTarget, { bigint: true }).catch(e => (e.code === 'ENOENT' ? null : Promise.reject(e)));
+            if (!lStat) return null;
+            if (lStat.isSymbolicLink()) throw makeErr('WORKSPACE_PATH_OUTSIDE', 'cannot write through symlink');
+            assertNoHardlink(lStat);
+            return lStat;
+          }
+          throw writeErr;
+        }
+      } else {
+        throw err;
+      }
+    }
+    try {
+      const [hStat, lStat, actual] = await Promise.all([
+        handle.stat({ bigint: true }),
+        lstat(safeTarget, { bigint: true }),
+        realpath(safeTarget),
+      ]);
+      if (lStat.isSymbolicLink() || hStat.dev !== lStat.dev || hStat.ino !== lStat.ino || !isInside(realRoot, actual) || hasGitSegment(relative(realRoot, actual))) {
+        throw makeErr('WORKSPACE_PATH_OUTSIDE', 'target changed or escaped LANE_ROOT during write');
+      }
+      assertNoHardlink(hStat);
+      return hStat;
+    } finally {
+      await handle.close().catch(() => {});
+    }
   }
 
   async function atomicWrite(targetPath, text, { createOnly = false } = {}) {
@@ -177,8 +228,7 @@ export function createLaneRunner({ laneRoot, mode = 'sandbox' } = {}) {
       throw makeErr('WORKSPACE_PATH_OUTSIDE', 'parent directory escaped LANE_ROOT');
     }
     const safeTarget = join(actualParent, basename(targetPath));
-    const existing = await lstat(safeTarget).catch(e => (e.code === 'ENOENT' ? null : Promise.reject(e)));
-    if (existing?.isSymbolicLink()) throw makeErr('WORKSPACE_PATH_OUTSIDE', 'cannot write through symlink');
+    const existing = await inspectExistingWriteTarget(safeTarget);
     if (createOnly && existing) throw makeErr('WORKSPACE_EXISTS', 'file already exists');
     if (createOnly) {
       const fd = await open(safeTarget, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | NOFOLLOW, 0o666);
@@ -191,18 +241,50 @@ export function createLaneRunner({ laneRoot, mode = 'sandbox' } = {}) {
     const fd = await open(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | NOFOLLOW, 0o600);
     try {
       await fd.writeFile(text, 'utf8');
-      if (existing && process.platform !== 'win32') await fd.chmod(existing.mode & 0o7777).catch(() => {});
+      if (existing && process.platform !== 'win32') await fd.chmod(Number(existing.mode & 0o7777n)).catch(() => {});
       await fd.sync();
       await fd.close();
-      if ((await lstat(safeTarget).catch(() => null))?.isSymbolicLink()) throw makeErr('WORKSPACE_PATH_OUTSIDE', 'target changed to symlink');
+      await inspectExistingWriteTarget(safeTarget);
       await rename(temp, safeTarget);
     } catch (err) { await fd.close().catch(() => {}); await unlink(temp).catch(() => {}); throw err; }
     return Buffer.byteLength(text, 'utf8');
   }
 
+  function readSelfRlimits() {
+    if (process.platform !== 'linux') return null;
+    try {
+      const raw = readFileSync('/proc/self/limits', 'utf8');
+      const pick = label => {
+        const m = new RegExp(`^${label}\\s+(\\S+)\\s+(\\S+)`, 'm').exec(raw);
+        if (!m) return null;
+        const parse = v => (v === 'unlimited' ? null : Number(v));
+        return { soft: parse(m[1]), hard: parse(m[2]) };
+      };
+      return {
+        coreBytes: pick('Max core file size'),
+        cpuSeconds: pick('Max cpu time'),
+        fsizeBytes: pick('Max file size'),
+        nofile: pick('Max open files'),
+        nproc: pick('Max processes'),
+      };
+    } catch {
+      return null;
+    }
+  }
+
   const methods = {
     async ping() {
-      return { pong: true, pid: process.pid, root: realRoot, mode: childAllowed ? 'sandbox' : 'weak', childAllowed, envKeys: Object.keys(process.env).sort(), credentialFree: true };
+      const rlimits = readSelfRlimits();
+      return {
+        pong: true,
+        pid: process.pid,
+        root: realRoot,
+        mode: childAllowed ? 'sandbox' : 'weak',
+        childAllowed,
+        envKeys: Object.keys(process.env).sort(),
+        credentialFree: true,
+        ...(rlimits && { rlimits }),
+      };
     },
     async list({ path = '.' } = {}) {
       const dirPath = await resolveSafePath(path, { allowRoot: true });

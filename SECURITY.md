@@ -87,6 +87,12 @@ the deployment itself.
 - **Check-then-open verification**: file reads, edits, and writes re-verify `lstat` (no trailing
   symlink swap), `dev`/`ino` parity against the opened file descriptor, parent directory `realpath`,
   and policy containment (`O_NOFOLLOW` on POSIX).
+- **Multi-hardlink rejection (`WORKSPACE_HARDLINK_DENIED`)**: in restricted mode (`!unrestricted` /
+  `workspace-write`), sandbox lanes (`src/sandbox/lane-runner.mjs`), and the host Apply Gate
+  (`src/sandbox/apply-gate.mjs`), regular files are checked via the opened descriptor's `fstat.nlink`
+  and rejected with `WORKSPACE_HARDLINK_DENIED` whenever `nlink > 1`, preventing hardlink aliasing to
+  files outside the allowed root or protected targets. Directories (which naturally have `nlink >= 2`
+  on POSIX) and `danger-full-access` (`unrestricted`) mode are not blocked.
 - **Protected paths**: `workspace_write`/`workspace_edit` cannot write into `protectedPaths`
   (`WORKSPACE_PROTECTED_PATH`). This is write-only; reads remain allowed.
 - **Live execute gate**: re-read from live config and policy on every call. Tightening `mode`,
@@ -113,10 +119,10 @@ the deployment itself.
 credential-free worker (`src/sandbox/lane-runner.mjs`) inside the selected isolation tier:
 
 - **Tier A (`podman` / `docker`)**: Rootless Podman preferred; launches with `--rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --pids-limit 128 --memory 1g --tmpfs /tmp:rw,noexec,nosuid,size=128m`. Never mounts `docker.sock`. When `docker` group membership is detected on non-rootless Docker, `dockerGroupEquivalentToRoot: true` is surfaced honestly.
-- **Tier B-Linux (`bwrap`) / Tier B-Win (`wsl-bwrap`)**: Verified via a real `--unshare-all --die-with-parent --clearenv` smoke probe. When Ubuntu AppArmor (`apparmor_restrict_unprivileged_userns=1`) blocks unprivileged userns, `bwrap` reports `available: false` with actionable remediation rather than silent false availability. Native Windows AppContainer is deferred to v2.6.
+- **Tier B-Linux (`bwrap`) / Tier B-Win (`wsl-bwrap`)**: Verified via a real `--unshare-all --die-with-parent --clearenv` smoke probe. When Ubuntu AppArmor (`apparmor_restrict_unprivileged_userns=1`) blocks unprivileged userns, `bwrap` reports `available: false` with actionable remediation rather than silent false availability. Both `bwrap` and `wsl-bwrap` apply built-in process `rlimit` ceilings (`RLIMIT_CORE=0`, `RLIMIT_CPU`, `RLIMIT_FSIZE`, `RLIMIT_NOFILE`, `RLIMIT_NPROC`) via `prlimit` (or a zero-dependency POSIX `/bin/sh` `ulimit` fallback when `prlimit` is absent) even on hosts without `systemd-run` cgroups (`RLIMIT_AS` is intentionally omitted so Node.js 24 V8 virtual address space reservations do not crash on startup). Native Windows AppContainer is deferred to v2.6.
 - **Tier C (`weak-node-permission`)**: Honest weak fallback (`isolation: 'weak'`, `isTrueSandbox: false`). Runs `node --permission --allow-fs-read=<laneDir> --allow-fs-write=<laneDir>` without `child_process` and with a minimal environment whitelist. Refused by default (`WORKSPACE_SANDBOX_UNAVAILABLE`) unless `allowWeakSandbox` / `allowWeakFallback` is explicitly enabled.
 - **Tracked snapshots instead of `git worktree`**: `createTrackedSnapshot()` exports tracked files (excluding `.git/`, `node_modules/`, `.env*`, and outside symlinks) into `<dataDir>/lanes/<laneId>/work/` and runs a standalone `git init` with `core.hooksPath=/dev/null` and `core.fsmonitor=false`. `<dataDir>/lanes/` remains inside guarded `dataDir`, blocking direct LLM tampering via `workspace_read`/`workspace_write`.
-- **Evidence trust separation & `bundleHash`-bound Apply Gate**: `evidence.json` separates `hostVerified` (`trusted: true`) from `sandboxReported` (`trusted: false`). Patch application (`apply`) is never exposed as an LLM tool; only the human CLI (`cortico-wse lane apply <id> --approve-hash <hash> --target <dir>`) and exported host API can apply bundles, after recomputing `bundleHash` (TOCTOU protection) and rejecting `..`, `.git/`, `.gitmodules`, symlinks (`120000`), mode changes (`100755`), `guardedPaths`, and unconfirmed `protectedPaths`.
+- **Evidence trust separation & `bundleHash`-bound Apply Gate**: `evidence.json` separates `hostVerified` (`trusted: true`) from `sandboxReported` (`trusted: false`). Patch application (`apply`) is never exposed as an LLM tool; only the human CLI (`cortico-wse lane apply <id> --approve-hash <hash> --target <dir>`) and exported host API can apply bundles, after recomputing `bundleHash` (TOCTOU protection) and rejecting `..`, `.git/`, `.gitmodules`, symlinks (`120000`), mode changes (`100755`), multi-hardlink targets (`WORKSPACE_HARDLINK_DENIED`), `guardedPaths`, and unconfirmed `protectedPaths`.
 
 ## Validation before promotion
 
@@ -155,9 +161,12 @@ References:
    including API keys, unless `envDenylist` is configured.
 3. **Coding agents have no OS sandbox.** The CLI runs with host-account rights. A Git worktree
    isolates files only, not execution or network access.
-4. **Path-resolution gaps.** Hard links are not resolved by `realpath`; NTFS alternate data
-   streams, TOCTOU windows outside atomic file descriptor operations, and case-sensitive directory
-   semantics on Windows remain inherent gaps.
+4. **Path-resolution & kernel/mount boundaries.** Restricted mode, sandbox lanes, and the Apply Gate
+   reject multi-hardlink regular files via opened-handle `fstat.nlink > 1` (`WORKSPACE_HARDLINK_DENIED`).
+   However, hard links created or mutated outside file-tool calls (such as unsandboxed `workspace_run` or
+   `danger-full-access`), bind mounts, kernel/mount-layer aliasing, NTFS alternate data streams, TOCTOU
+   windows outside atomic file descriptor operations, and case-sensitive directory semantics on Windows
+   remain inherent platform boundaries.
 5. **Orphan processes and pinned worktrees.** After a crash or forced kill, background
    processes may survive as orphans, and unfinished worktrees can stay pinned. Clean up
    manually if needed.
