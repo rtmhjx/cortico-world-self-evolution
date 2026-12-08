@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import {
   buildSandboxSpawnSpec,
@@ -210,4 +213,100 @@ test('T-engine-6: buildSandboxSpawnSpec blocks unsafe extraRoBinds, colon specs,
     () => buildSandboxSpawnSpec('docker', { laneDir: '/tmp/l1/work', pidsLimit: -1 }),
     /WORKSPACE_SANDBOX_UNSAFE_MOUNT/,
   );
+});
+
+test('T-engine-7: CORTICO_WSE_BWRAP_PATH override validates executable path, rejects invalid overrides without fallback, and propagates executable', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'wse-bwrap-override-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const validExe = join(dir, 'custom-bwrap');
+  const nonExec = join(dir, 'nonexec-bwrap');
+  const subDir = join(dir, 'bwrap-dir');
+  writeFileSync(validExe, '#!/bin/sh\nexit 0\n', 'utf8');
+  chmodSync(validExe, 0o755);
+  writeFileSync(nonExec, '#!/bin/sh\nexit 0\n', 'utf8');
+  chmodSync(nonExec, 0o644);
+  mkdirSync(subDir, { recursive: true });
+
+  const probed = [];
+  const ok = await detectSandboxEngines({
+    platform: 'linux',
+    processEnv: { PATH: '/usr/bin:/bin', CORTICO_WSE_BWRAP_PATH: validExe },
+    readFileFn: async () => '1\n',
+    groupsFn: async () => ['devuser'],
+    findExec: async name => (name === 'bwrap' ? '/usr/bin/bwrap' : null),
+    execProbe: async (cmd, args) => {
+      probed.push({ cmd, args });
+      return cmd === validExe ? { code: 0, stdout: '', stderr: '' } : { code: 1, stdout: '', stderr: 'RTM_NEWADDR: Operation not permitted' };
+    },
+    systemdRun: {},
+  });
+  assert.equal(ok.engines.bwrap.available, true);
+  assert.equal(ok.engines.bwrap.executable, validExe);
+  assert.equal(ok.strongAvailable, true);
+  assert.equal(ok.recommended.engine, 'bwrap');
+  assert.deepEqual(probed.map(p => p.cmd), [validExe]);
+
+  const spawnSpec = buildSandboxSpawnSpec(ok.engines.bwrap, {
+    laneDir: join(dir, 'lane-work'),
+    runnerPath: '/repo/src/sandbox/lane-runner.mjs',
+  });
+  assert.equal(spawnSpec.command, validExe);
+
+  for (const badOverride of [
+    'relative/bwrap',
+    '/tmp/bad bwrap',
+    ` ${validExe}`,
+    `${validExe}\n--evil`,
+    `${validExe}\0`,
+    join(dir, 'missing-bwrap'),
+    subDir,
+    nonExec,
+  ]) {
+    let resolvedDefaultBwrap = false;
+    const bad = await detectSandboxEngines({
+      platform: 'linux',
+      processEnv: { PATH: '/usr/bin:/bin', CORTICO_WSE_BWRAP_PATH: badOverride },
+      readFileFn: async () => '0\n',
+      groupsFn: async () => ['devuser'],
+      findExec: async name => {
+        if (name === 'bwrap') resolvedDefaultBwrap = true;
+        return name === 'bwrap' ? '/usr/bin/bwrap' : null;
+      },
+      execProbe: async () => ({ code: 0, stdout: '', stderr: '' }),
+    });
+    assert.equal(resolvedDefaultBwrap, false, `must not fall back to PATH bwrap for invalid override ${JSON.stringify(badOverride)}`);
+    assert.equal(bad.engines.bwrap.available, false);
+    assert.equal(bad.engines.bwrap.executable, undefined);
+    assert.match(bad.engines.bwrap.reason, /CORTICO_WSE_BWRAP_PATH/);
+    assert.equal(bad.strongAvailable, false);
+  }
+
+  const probeFailed = await detectSandboxEngines({
+    platform: 'linux',
+    processEnv: { PATH: '/usr/bin:/bin', CORTICO_WSE_BWRAP_PATH: validExe },
+    readFileFn: async () => '1\n',
+    groupsFn: async () => ['devuser'],
+    findExec: async () => null,
+    execProbe: async cmd => {
+      assert.equal(cmd, validExe);
+      return { code: 1, stdout: '', stderr: 'bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted' };
+    },
+  });
+  assert.equal(probeFailed.engines.bwrap.available, false);
+  assert.equal(probeFailed.engines.bwrap.executable, validExe);
+  assert.equal(probeFailed.engines.bwrap.apparmorRestricted, true);
+  assert.ok(probeFailed.engines.bwrap.remediation.includes(validExe));
+
+  const emptyUnset = await detectSandboxEngines({
+    platform: 'linux',
+    processEnv: { PATH: '/usr/bin:/bin', CORTICO_WSE_BWRAP_PATH: '' },
+    readFileFn: async () => '0\n',
+    groupsFn: async () => ['devuser'],
+    findExec: async name => (name === 'bwrap' ? '/usr/bin/bwrap' : null),
+    execProbe: async cmd => ({ code: cmd === '/usr/bin/bwrap' ? 0 : 1, stdout: '', stderr: '' }),
+    systemdRun: {},
+  });
+  assert.equal(emptyUnset.engines.bwrap.available, true);
+  assert.equal(emptyUnset.engines.bwrap.executable, '/usr/bin/bwrap');
 });

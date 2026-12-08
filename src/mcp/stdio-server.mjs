@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { defaults, settings } from '../config.mjs';
+import { defaults, LIMITS, settings, validWaitLimit } from '../config.mjs';
 import { MAX_PROFILE, normalizeProfile } from '../policy/profile.mjs';
 import { canonical, resolveFromRoot } from '../runtime/paths.mjs';
 import { collectEnvSecretValues, redactSecrets } from '../runtime/redact.mjs';
@@ -12,8 +12,10 @@ import { createFrameReader, formatFrame } from './framing.mjs';
 
 const PKG_ROOT = fileURLToPath(new URL('../..', import.meta.url));
 const PKG_META = JSON.parse(readFileSync(join(PKG_ROOT, 'package.json'), 'utf8'));
-const SUPPORTED_PROTOCOL_VERSIONS = new Set(['2025-03-26', '2024-11-05']);
+const SUPPORTED_PROTOCOL_VERSIONS = new Set(['2025-06-18', '2025-03-26', '2024-11-05']);
 const DEFAULT_PROTOCOL_VERSION = '2025-03-26';
+const DEFAULT_MCP_MAX_WAIT_MS = 25_000;
+const DEFAULT_PROGRESS_INTERVAL_MS = 5_000;
 
 const JSONRPC_ERR = Object.freeze({
   PARSE_ERROR: -32700,
@@ -39,12 +41,12 @@ function defaultDataDirForRoot(absRoot) {
   return join(tmpdir(), 'cortico-wse-mcp', hash);
 }
 
-function mcpDescriptionFor(spec, sandboxOnly) {
+function mcpDescriptionFor(spec, sandboxOnly, maxWaitMs) {
   let desc = spec.description;
   if (spec.name === 'workspace_run') {
     desc = desc.replace(
       'wake on workspace.job. End the turn instead of polling.',
-      'return a running job id (MCP stdio has no push wake; poll workspace_job action="read").',
+      `return a running job id (sync wait capped at ${maxWaitMs}ms to stay within MCP read timeouts; poll workspace_job action="read" with id).`,
     );
   } else if (spec.name === 'workspace_subagent') {
     const base = desc.replace(
@@ -83,11 +85,17 @@ function buildMcpContext(options) {
     processEnv.CORTICO_WSE_PROFILE = normalizeProfile(options.profile, '--profile');
   }
 
+  const maxWaitMs = options.maxWaitMs ?? DEFAULT_MCP_MAX_WAIT_MS;
+  if (!validWaitLimit(maxWaitMs)) {
+    throw new Error(`Invalid --max-wait-ms (${maxWaitMs}): must be an integer from ${LIMITS.waitMs.min} to ${LIMITS.waitMs.max}`);
+  }
+
   const cfg = {
     ...defaults(),
     enabled: true,
     mode: 'workspace-write',
     root: absRoot,
+    maxWaitMs,
     allowRead: true,
     allowWrite: !readOnly,
     allowExecute: needInternalExecute,
@@ -114,6 +122,7 @@ function buildMcpContext(options) {
       exposeRun: wantExecute,
       sandboxOnly,
       allowDeploymentAccess: false,
+      maxWaitMs,
       absRoot,
       absDataDir,
       absBotDir,
@@ -158,10 +167,15 @@ export async function createMcpStdioServer(options = {}) {
   });
   const realRoot = await canonical(mcpPolicy.absRoot);
 
+  const progressIntervalMs = Number.isSafeInteger(options.progressIntervalMs) && options.progressIntervalMs >= 10
+    ? options.progressIntervalMs
+    : DEFAULT_PROGRESS_INTERVAL_MS;
+
   let initialized = false;
   let closed = false;
   let activeFrameMode = 'ndjson';
   const inFlight = new Set();
+  const activeRequests = new Map();
   const abortAll = new AbortController();
   let resolveClosed;
   const closedDeferred = new Promise(r => { resolveClosed = r; });
@@ -204,24 +218,50 @@ export async function createMcpStdioServer(options = {}) {
     };
   }
 
-  function enrichToolOutput(toolName, rawJson) {
+  function sendNotification(method, params, frameMode) {
+    send({ jsonrpc: '2.0', method, ...(params !== undefined ? { params } : {}) }, frameMode);
+  }
+
+  function extractProgressToken(params) {
+    const token = isPlainObject(params?._meta) ? params._meta.progressToken : undefined;
+    if (typeof token === 'string' && token.length > 0) return token;
+    if (typeof token === 'number' && Number.isFinite(token)) return token;
+    return undefined;
+  }
+
+  function enrichToolOutput(toolName, rawJson, { clampedWait } = {}) {
     const safeRaw = redactSecrets(rawJson, secretValues);
-    if (toolName !== 'workspace_run' && toolName !== 'workspace_subagent') return safeRaw;
+    if (toolName !== 'workspace_run' && toolName !== 'workspace_subagent' && toolName !== 'workspace_job') {
+      return safeRaw;
+    }
     try {
       const parsed = JSON.parse(safeRaw);
-      if (parsed && typeof parsed === 'object' && parsed.state === 'running') {
-        parsed.mcpAsyncHint = toolName === 'workspace_subagent'
+      if (!isPlainObject(parsed)) return safeRaw;
+      let modified = false;
+      const securitySummary = {
+        profile: resolvedCfg.profile,
+        maxProfile: MAX_PROFILE,
+        mode: mcpPolicy.requestedMode,
+        sandboxOnly: mcpPolicy.sandboxOnly,
+        applyGate: 'human-cli-only',
+      };
+      if ((toolName === 'workspace_run' || toolName === 'workspace_subagent') && parsed.state === 'running') {
+        const isSub = toolName === 'workspace_subagent';
+        parsed.mcpAsyncHint = isSub
           ? 'MCP stdio has no push wake; poll workspace_subagent(action="read", id) or workspace_job(action="status", laneId) for completion.'
           : 'MCP stdio has no push wake; poll workspace_job(action="read", id) for live output and completion.';
-        parsed.securitySummary = {
-          profile: resolvedCfg.profile,
-          maxProfile: MAX_PROFILE,
-          mode: mcpPolicy.requestedMode,
-          sandboxOnly: mcpPolicy.sandboxOnly,
-          applyGate: 'human-cli-only',
-        };
-        return redactSecrets(JSON.stringify(parsed), secretValues);
+        parsed.pollTool = isSub ? 'workspace_subagent' : 'workspace_job';
+        parsed.pollArgs = isSub && parsed.laneId
+          ? { action: 'read', id: parsed.id }
+          : { action: 'read', id: parsed.id };
+        if (clampedWait) parsed.mcpWaitClamped = clampedWait;
+        parsed.securitySummary = securitySummary;
+        modified = true;
+      } else if ((toolName === 'workspace_subagent' || toolName === 'workspace_job') && (parsed.laneId || parsed.bundleHash)) {
+        parsed.applyGate = 'human-cli-only';
+        modified = true;
       }
+      if (modified) return redactSecrets(JSON.stringify(parsed), secretValues);
     } catch { /* Preserve original JSON text. */ }
     return safeRaw;
   }
@@ -239,7 +279,7 @@ export async function createMcpStdioServer(options = {}) {
     }
   }
 
-  async function handleToolCall(params) {
+  async function handleToolCall(params, { signal, frameMode } = {}) {
     if (!isPlainObject(params) || typeof params.name !== 'string' || !params.name.trim()) {
       throw { rpcCode: JSONRPC_ERR.INVALID_PARAMS, message: 'tools/call requires non-empty string params.name' };
     }
@@ -247,7 +287,7 @@ export async function createMcpStdioServer(options = {}) {
       throw { rpcCode: JSONRPC_ERR.INVALID_PARAMS, message: 'tools/call params.arguments must be an object' };
     }
     const name = params.name.trim();
-    const args = params.arguments ?? {};
+    const rawArgs = params.arguments ?? {};
 
     const tool = getExposedTools().find(t => t.name === name);
     if (!tool) {
@@ -258,7 +298,7 @@ export async function createMcpStdioServer(options = {}) {
     }
 
     const required = Array.isArray(tool.parameters?.required) ? tool.parameters.required : [];
-    const missing = required.filter(key => !Object.hasOwn(args, key) || args[key] === undefined);
+    const missing = required.filter(key => !Object.hasOwn(rawArgs, key) || rawArgs[key] === undefined);
     if (missing.length > 0) {
       throw {
         rpcCode: JSONRPC_ERR.INVALID_PARAMS,
@@ -266,17 +306,43 @@ export async function createMcpStdioServer(options = {}) {
       };
     }
 
-    if (mcpPolicy.sandboxOnly && name === 'workspace_subagent' && args.action === 'spawn' && args.sandbox !== true) {
+    if (mcpPolicy.sandboxOnly && name === 'workspace_subagent' && rawArgs.action === 'spawn' && rawArgs.sandbox !== true) {
       return toolErrorResult(
         'WORKSPACE_SANDBOX_REQUIRED',
         'MCP server is running in --sandbox-only mode; workspace_subagent spawn requires sandbox=true',
       );
     }
 
+    let callArgs = rawArgs;
+    let clampedWait;
+    if (name === 'workspace_run' && Number.isInteger(rawArgs.waitMs) && rawArgs.waitMs > mcpPolicy.maxWaitMs) {
+      callArgs = { ...rawArgs, waitMs: mcpPolicy.maxWaitMs };
+      clampedWait = { requestedMs: rawArgs.waitMs, effectiveMs: mcpPolicy.maxWaitMs };
+    }
+
+    const progressToken = extractProgressToken(params);
+    let progressTick = 0;
+    let progressTimer = null;
+    const emitProgress = message => {
+      if (progressToken === undefined || closed) return;
+      progressTick += 1;
+      sendNotification('notifications/progress', {
+        progressToken,
+        progress: progressTick,
+        message,
+      }, frameMode);
+    };
+    if (progressToken !== undefined) {
+      emitProgress(`Running ${name}`);
+      progressTimer = setInterval(() => emitProgress(`Still running ${name}`), progressIntervalMs);
+      progressTimer.unref?.();
+    }
+
+    const callSignal = signal ? AbortSignal.any([abortAll.signal, signal]) : abortAll.signal;
     try {
-      if (FILE_TOOLS.has(name)) await enforceDotEnvGuard(args);
-      const rawText = await tool.handler(args, { signal: abortAll.signal });
-      const outText = enrichToolOutput(name, rawText);
+      if (FILE_TOOLS.has(name)) await enforceDotEnvGuard(callArgs);
+      const rawText = await tool.handler(callArgs, { signal: callSignal });
+      const outText = enrichToolOutput(name, rawText, { clampedWait });
       return {
         content: [{ type: 'text', text: outText }],
         isError: false,
@@ -285,6 +351,8 @@ export async function createMcpStdioServer(options = {}) {
       const msg = String(err?.message || err);
       const codeMatch = msg.match(/^([A-Z][A-Z0-9_]{3,})\b/);
       return toolErrorResult(codeMatch ? codeMatch[1] : 'WORKSPACE_TOOL_ERROR', msg);
+    } finally {
+      if (progressTimer) clearInterval(progressTimer);
     }
   }
 
@@ -297,12 +365,22 @@ export async function createMcpStdioServer(options = {}) {
     const isNotification = !Object.hasOwn(msg, 'id') || msg.id === undefined;
     const { id, method, params } = msg;
 
-    if (method === 'notifications/initialized' || method === 'notifications/cancelled') {
-      if (method === 'notifications/initialized') initialized = true;
+    if (method === 'notifications/initialized') {
+      initialized = true;
+      return;
+    }
+    if (method === 'notifications/cancelled') {
+      const reqId = isPlainObject(params) ? params.requestId : undefined;
+      if (reqId !== undefined) {
+        const ctrl = activeRequests.get(reqId);
+        ctrl?.abort(new Error('WORKSPACE_REQUEST_CANCELLED: cancelled by MCP client'));
+      }
       return;
     }
     if (isNotification) return;
 
+    const reqController = new AbortController();
+    activeRequests.set(id, reqController);
     try {
       if (method === 'initialize') {
         const reqVer = isPlainObject(params) && typeof params.protocolVersion === 'string'
@@ -314,7 +392,7 @@ export async function createMcpStdioServer(options = {}) {
           capabilities: { tools: { listChanged: false } },
           serverInfo: { name: PKG_META.name, version: PKG_META.version },
           instructions: [
-            `cortico-world-self-evolution MCP server (profile=${resolvedCfg.profile}, maxProfile=${MAX_PROFILE}, mode=${mcpPolicy.requestedMode}).`,
+            `cortico-world-self-evolution MCP server (profile=${resolvedCfg.profile}, maxProfile=${MAX_PROFILE}, mode=${mcpPolicy.requestedMode}, maxWaitMs=${mcpPolicy.maxWaitMs}).`,
             'All file operations enforce root containment, symlink checks, and deployment/.env guardrails.',
             'Sandbox lane patches are never auto-applied via MCP; humans must verify bundleHash and run `cortico-wse lane apply`.',
           ].join(' '),
@@ -328,24 +406,29 @@ export async function createMcpStdioServer(options = {}) {
       if (method === 'tools/list') {
         const tools = getExposedTools().map(spec => ({
           name: spec.name,
-          description: mcpDescriptionFor(spec, mcpPolicy.sandboxOnly),
+          description: mcpDescriptionFor(spec, mcpPolicy.sandboxOnly, mcpPolicy.maxWaitMs),
           inputSchema: spec.parameters,
         }));
         sendResult(id, { tools }, frameMode);
         return;
       }
       if (method === 'tools/call') {
-        const result = await handleToolCall(params);
-        sendResult(id, result, frameMode);
+        const result = await handleToolCall(params, { signal: reqController.signal, frameMode });
+        if (!reqController.signal.aborted) {
+          sendResult(id, result, frameMode);
+        }
         return;
       }
       sendError(id, JSONRPC_ERR.METHOD_NOT_FOUND, `Method not found: ${method}`, undefined, frameMode);
     } catch (err) {
+      if (reqController.signal.aborted) return;
       if (err && typeof err.rpcCode === 'number') {
         sendError(id, err.rpcCode, err.message, undefined, frameMode);
         return;
       }
       sendError(id, JSONRPC_ERR.INTERNAL_ERROR, redactSecrets(String(err?.message || err), secretValues), undefined, frameMode);
+    } finally {
+      activeRequests.delete(id);
     }
   }
 

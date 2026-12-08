@@ -62,10 +62,18 @@ function startMcpClient(args = [], { mode = 'ndjson', env = {} } = {}) {
     const id = nextId++;
     const payload = { jsonrpc: '2.0', id, method, ...(params !== undefined ? { params } : {}) };
     child.stdin.write(formatFrame(payload, mode));
-    const resp = await nextMessage();
-    assert.equal(resp.jsonrpc, '2.0');
-    assert.equal(resp.id, id);
-    return resp;
+    const notifications = [];
+    while (true) {
+      const resp = await nextMessage();
+      assert.equal(resp.jsonrpc, '2.0');
+      if (resp.id === undefined && typeof resp.method === 'string') {
+        notifications.push(resp);
+        continue;
+      }
+      assert.equal(resp.id, id);
+      if (notifications.length > 0) resp._notifications = notifications;
+      return resp;
+    }
   }
 
   function notify(method, params) {
@@ -400,6 +408,68 @@ describe('MCP stdio server (zero-dependency JSON-RPC 2.0)', () => {
       const exit = await client.closeClean();
       assert.equal(exit.code, 0);
       assert.match(exit.stdout, /^Content-Length: \d+\r\n\r\n/);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it('clamps workspace_run waitMs to --max-wait-ms, emits optional notifications/progress, and negotiates 2025-06-18', async () => {
+    const base = mkdtempSync(join(tmpdir(), 'wse-mcp-astrbot-'));
+    const root = join(base, 'ws');
+    const dataDir = join(base, 'data');
+    mkdirSync(root, { recursive: true });
+    mkdirSync(dataDir, { recursive: true });
+
+    const client = startMcpClient([
+      '--root', root,
+      '--data-dir', dataDir,
+      '--execute',
+      '--max-wait-ms', '200',
+    ]);
+    try {
+      const init = await client.request('initialize', { protocolVersion: '2025-06-18' });
+      assert.equal(init.result.protocolVersion, '2025-06-18');
+      assert.match(init.result.instructions, /maxWaitMs=200/);
+
+      // Requesting waitMs > maxWaitMs clamps safely instead of throwing or blocking AstrBot read timeout
+      const runRes = await client.request('tools/call', {
+        name: 'workspace_run',
+        arguments: {
+          command: process.execPath,
+          args: ['-e', 'setTimeout(() => console.log("done-after-clamp"), 500)'],
+          waitMs: 5000,
+        },
+        _meta: { progressToken: 'tok-1' },
+      });
+      assert.equal(runRes.result.isError, false);
+      assert.ok(Array.isArray(runRes._notifications) && runRes._notifications.length >= 1);
+      assert.equal(runRes._notifications[0].method, 'notifications/progress');
+      assert.equal(runRes._notifications[0].params.progressToken, 'tok-1');
+
+      const started = JSON.parse(runRes.result.content[0].text);
+      assert.equal(started.state, 'running');
+      assert.deepEqual(started.mcpWaitClamped, { requestedMs: 5000, effectiveMs: 200 });
+      assert.equal(started.pollTool, 'workspace_job');
+      assert.deepEqual(started.pollArgs, { action: 'read', id: started.id });
+      assert.equal(started.securitySummary.applyGate, 'human-cli-only');
+
+      // Poll until done
+      let doneJob = null;
+      for (let i = 0; i < 30; i++) {
+        await new Promise(r => setTimeout(r, 80));
+        const poll = await client.request('tools/call', {
+          name: 'workspace_job',
+          arguments: started.pollArgs,
+        });
+        assert.equal(poll._notifications, undefined);
+        const parsed = JSON.parse(poll.result.content[0].text);
+        if (parsed.state !== 'running') { doneJob = parsed; break; }
+      }
+      assert.ok(doneJob);
+      assert.equal(doneJob.state, 'completed');
+
+      const exit = await client.closeClean();
+      assert.equal(exit.code, 0);
     } finally {
       rmSync(base, { recursive: true, force: true });
     }

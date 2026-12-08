@@ -270,6 +270,7 @@ function create(ctx) {
           const runtime = await openWorkspace({
             ...runCfg, createRoot: runCfg.rootIsDefault, isCurrent: () => owner === lease, subagentGate, executeGate,
             secretValues,
+            ...(ctx?.processEnv && { processEnv: ctx.processEnv }),
             ...(ctx?.detectSandboxEngines && { detectSandboxEngines: ctx.detectSandboxEngines }),
             ...(ctx?.allowWeakFallback !== undefined && { allowWeakFallback: ctx.allowWeakFallback }),
             ...(ctx?.onLaneAudit && { onLaneAudit: ctx.onLaneAudit }),

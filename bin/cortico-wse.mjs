@@ -17,7 +17,7 @@ function usage() {
     '  cortico-wse lane inspect <laneId> [--data-dir <dir>] [--json]',
     '  cortico-wse lane apply <laneId> --approve-hash <bundleHash> --target <dir> [--data-dir <dir>] [--confirm-protected] [--allow-mode-change] [--json]',
     '  cortico-wse lane discard <laneId> [--data-dir <dir>] [--force] [--json]',
-    '  cortico-wse mcp --root <dir> [--data-dir <dir>] [--bot-dir <dir>] [--profile public|unbound] [--mode workspace-write|read-only] [--execute] [--subagent] [--sandbox-only] [--sandbox-engine auto|podman|docker|bwrap|wsl-bwrap|weak] [--allow-weak-sandbox] [--allow-skills] [--no-skill-approval]',
+    '  cortico-wse mcp --root <dir> [--data-dir <dir>] [--bot-dir <dir>] [--profile public|unbound] [--mode workspace-write|read-only] [--execute] [--subagent] [--sandbox-only] [--sandbox-engine auto|podman|docker|bwrap|wsl-bwrap|weak] [--allow-weak-sandbox] [--allow-skills] [--no-skill-approval] [--max-wait-ms <ms>]',
   ].join('\n');
 }
 
@@ -136,6 +136,12 @@ async function main() {
   const [group, action, laneId] = positionals;
   if (group === 'mcp') {
     const { createMcpStdioServer } = await import('../src/mcp/stdio-server.mjs');
+    let maxWaitMs;
+    if (flags['max-wait-ms'] !== undefined) {
+      const rawWait = String(flags['max-wait-ms']).trim();
+      if (!/^\d+$/.test(rawWait)) throw new Error(`Invalid --max-wait-ms value: ${flags['max-wait-ms']}`);
+      maxWaitMs = Number.parseInt(rawWait, 10);
+    }
     const server = await createMcpStdioServer({
       root: flags.root,
       dataDir: flags['data-dir'],
@@ -149,6 +155,7 @@ async function main() {
       allowWeakSandbox: Boolean(flags.allowWeakSandbox),
       allowSkills: Boolean(flags.allowSkills),
       requireSkillApproval: !flags.noSkillApproval,
+      ...(maxWaitMs !== undefined ? { maxWaitMs } : {}),
     });
     const onSignal = () => { void server.close({ abortFirst: true }); };
     process.once('SIGTERM', onSignal);

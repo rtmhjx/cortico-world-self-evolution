@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
-import { lstatSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
+import { constants, lstatSync } from 'node:fs';
+import { access, readFile, stat } from 'node:fs/promises';
 import { dirname, isAbsolute, join, posix, resolve, win32 } from 'node:path';
 import { promisify } from 'node:util';
 import { findExecutable } from '../runtime/subagent-adapters.mjs';
@@ -239,6 +239,72 @@ function bwrapRootBindings(nodePath) {
   return binds;
 }
 
+async function resolveBwrapOverride(processEnv, { statFn, accessFn, signal } = {}) {
+  const raw = processEnv?.CORTICO_WSE_BWRAP_PATH;
+  if (raw === undefined || raw === '') return { set: false, valid: false, path: null };
+  if (typeof raw !== 'string') {
+    return { set: true, valid: false, reason: 'invalid CORTICO_WSE_BWRAP_PATH override: must be a string' };
+  }
+  if (/[\x00-\x1f\x7f\s]/.test(raw)) {
+    return {
+      set: true,
+      valid: false,
+      reason: `invalid CORTICO_WSE_BWRAP_PATH override (${JSON.stringify(raw)}): must not contain whitespace or control characters`,
+    };
+  }
+  if (!posix.isAbsolute(raw)) {
+    return {
+      set: true,
+      valid: false,
+      reason: `invalid CORTICO_WSE_BWRAP_PATH override (${raw}): must be an absolute path`,
+    };
+  }
+  signal?.throwIfAborted();
+  let st;
+  try {
+    st = await statFn(raw);
+  } catch (error) {
+    const code = error?.code ? `${error.code}: ` : '';
+    return {
+      set: true,
+      valid: false,
+      reason: `invalid CORTICO_WSE_BWRAP_PATH override (${raw}): ${code}${error?.message || 'stat failed'}`,
+    };
+  }
+  if (st.isDirectory()) {
+    return {
+      set: true,
+      valid: false,
+      reason: `invalid CORTICO_WSE_BWRAP_PATH override (${raw}): path is a directory, not an executable file`,
+    };
+  }
+  if (!st.isFile()) {
+    return {
+      set: true,
+      valid: false,
+      reason: `invalid CORTICO_WSE_BWRAP_PATH override (${raw}): path is not a regular file`,
+    };
+  }
+  if (typeof st.mode === 'number' && (st.mode & 0o111) === 0) {
+    return {
+      set: true,
+      valid: false,
+      reason: `invalid CORTICO_WSE_BWRAP_PATH override (${raw}): file is not executable (missing execute permission bits)`,
+    };
+  }
+  try {
+    await accessFn(raw, constants.X_OK);
+  } catch (error) {
+    const code = error?.code ? `${error.code}: ` : '';
+    return {
+      set: true,
+      valid: false,
+      reason: `invalid CORTICO_WSE_BWRAP_PATH override (${raw}): file is not executable (${code}${error?.message || 'permission denied'})`,
+    };
+  }
+  return { set: true, valid: true, path: raw };
+}
+
 export async function detectSandboxEngines(options = {}) {
   const {
     platform = process.platform,
@@ -247,6 +313,8 @@ export async function detectSandboxEngines(options = {}) {
     execProbe = defaultExecProbe,
     findExec,
     readFileFn = defaultReadText,
+    statFn = stat,
+    accessFn = options.statFn ? async () => {} : access,
     groupsFn,
     systemdRun,
     probeTimeoutMs = 5000,
@@ -360,8 +428,8 @@ export async function detectSandboxEngines(options = {}) {
   if (platform === 'linux') {
     const apparmorRaw = await readFileFn('/proc/sys/kernel/apparmor_restrict_unprivileged_userns');
     const apparmorRestricted = apparmorRaw?.trim() === '1';
-    const bwrapPath = await resolveExec('bwrap', processEnv, signal);
-    if (!bwrapPath) {
+    const bwrapOverride = await resolveBwrapOverride(processEnv, { statFn, accessFn, signal });
+    if (bwrapOverride.set && !bwrapOverride.valid) {
       engines.bwrap = {
         engine: 'bwrap',
         tier: 'B-Linux',
@@ -369,46 +437,62 @@ export async function detectSandboxEngines(options = {}) {
         isolation: 'namespace',
         isTrueSandbox: true,
         apparmorRestricted,
-        reason: 'bwrap (bubblewrap) binary not found in PATH',
-        remediation: 'Install bubblewrap (`sudo apt install bubblewrap`) for Tier B-Linux namespace isolation.',
+        reason: bwrapOverride.reason,
+        remediation: 'Set CORTICO_WSE_BWRAP_PATH to an existing executable bwrap binary, or unset it to use PATH `bwrap`.',
       };
     } else {
-      const res = await execProbe(bwrapPath, [...BWRAP_PROBE_ARGS], {
-        env: probeEnv,
-        timeoutMs: probeTimeoutMs,
-        signal,
-      });
-      if (res.code === 0) {
-        const systemdInfo = systemdRun === undefined ? await findSystemdRun() : (systemdRun || {});
-        engines.bwrap = {
-          engine: 'bwrap',
-          tier: 'B-Linux',
-          available: true,
-          executable: bwrapPath,
-          isolation: 'namespace',
-          isTrueSandbox: true,
-          apparmorRestricted: false,
-          networkModes: ['none'],
-          ...(systemdInfo?.systemdRunPath ? { systemdRun: systemdInfo } : {}),
-        };
-      } else {
-        const detail = (res.stderr || res.stdout || 'bwrap smoke probe failed').trim();
-        const usernsBlocked = apparmorRestricted || /RTM_NEWADDR|Operation not permitted|uid map|Permission denied|userns/i.test(detail);
+      const bwrapPath = bwrapOverride.set
+        ? bwrapOverride.path
+        : await resolveExec('bwrap', processEnv, signal);
+      if (!bwrapPath) {
         engines.bwrap = {
           engine: 'bwrap',
           tier: 'B-Linux',
           available: false,
-          executable: bwrapPath,
           isolation: 'namespace',
           isTrueSandbox: true,
-          apparmorRestricted: usernsBlocked,
-          reason: usernsBlocked
-            ? `bwrap blocked by unprivileged userns/AppArmor restriction (apparmor_restrict_unprivileged_userns=${apparmorRaw?.trim() ?? 'unknown'}): ${detail}`
-            : `bwrap smoke probe failed: ${detail}`,
-          remediation: usernsBlocked
-            ? 'Configure a targeted AppArmor profile allowing userns for /usr/bin/bwrap on Ubuntu 23.10+, or install rootless Podman.'
-            : 'Verify `bwrap --ro-bind / / --dev /dev --proc /proc --unshare-all /bin/true` succeeds for this user.',
+          apparmorRestricted,
+          reason: 'bwrap (bubblewrap) binary not found in PATH',
+          remediation: 'Install bubblewrap (`sudo apt install bubblewrap`) for Tier B-Linux namespace isolation.',
         };
+      } else {
+        const res = await execProbe(bwrapPath, [...BWRAP_PROBE_ARGS], {
+          env: probeEnv,
+          timeoutMs: probeTimeoutMs,
+          signal,
+        });
+        if (res.code === 0) {
+          const systemdInfo = systemdRun === undefined ? await findSystemdRun() : (systemdRun || {});
+          engines.bwrap = {
+            engine: 'bwrap',
+            tier: 'B-Linux',
+            available: true,
+            executable: bwrapPath,
+            isolation: 'namespace',
+            isTrueSandbox: true,
+            apparmorRestricted: false,
+            networkModes: ['none'],
+            ...(systemdInfo?.systemdRunPath ? { systemdRun: systemdInfo } : {}),
+          };
+        } else {
+          const detail = (res.stderr || res.stdout || 'bwrap smoke probe failed').trim();
+          const usernsBlocked = apparmorRestricted || /RTM_NEWADDR|Operation not permitted|uid map|Permission denied|userns/i.test(detail);
+          engines.bwrap = {
+            engine: 'bwrap',
+            tier: 'B-Linux',
+            available: false,
+            executable: bwrapPath,
+            isolation: 'namespace',
+            isTrueSandbox: true,
+            apparmorRestricted: usernsBlocked,
+            reason: usernsBlocked
+              ? `bwrap blocked by unprivileged userns/AppArmor restriction (apparmor_restrict_unprivileged_userns=${apparmorRaw?.trim() ?? 'unknown'}): ${detail}`
+              : `bwrap smoke probe failed: ${detail}`,
+            remediation: usernsBlocked
+              ? `Configure a targeted AppArmor profile allowing userns for ${bwrapPath} on Ubuntu 23.10+, or install rootless Podman.`
+              : `Verify \`${bwrapPath} --ro-bind / / --dev /dev --proc /proc --unshare-all /bin/true\` succeeds for this user.`,
+          };
+        }
       }
     }
   } else {
