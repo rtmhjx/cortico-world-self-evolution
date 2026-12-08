@@ -297,6 +297,7 @@ function bwrapRootBindings(nodePath, prlimitPath) {
     if (exePath && isAbsolute(exePath)) {
       const exeDir = dirname(resolve(exePath));
       if (!exeDir.startsWith('/usr/') && exeDir !== '/usr' && !exeDir.startsWith('/bin/') && exeDir !== '/bin') {
+        assertSafeMountPath(exeDir, exePath === prlimitPath ? 'prlimitDir' : 'nodeDir');
         if (!binds.includes(exeDir)) binds.push('--ro-bind-try', exeDir, exeDir);
       }
     }
@@ -348,6 +349,7 @@ export function parseProcSelfLimits(rawText) {
   for (const line of rawText.split(/\r?\n/)) {
     for (const [label, key] of Object.entries(map)) {
       if (!line.startsWith(label)) continue;
+      if (line.length > label.length && !/\s/.test(line[label.length])) continue;
       const parts = line.slice(label.length).trim().split(/\s+/);
       const hardRaw = parts[1];
       if (hardRaw && /^\d+$/.test(hardRaw)) {
@@ -935,6 +937,15 @@ export function buildSandboxSpawnSpec(engineOrName, spec = {}) {
       if (spec.prlimitPath !== null) {
         if (typeof spec.prlimitPath !== 'string' || !posix.isAbsolute(spec.prlimitPath) || /[\x00-\x1f\x7f\s]/.test(spec.prlimitPath)) {
           throw new Error(`WORKSPACE_SANDBOX_UNSAFE_LIMIT: invalid prlimitPath "${spec.prlimitPath}"`);
+        }
+        try {
+          assertSafeMountPath(spec.prlimitPath, 'prlimitPath');
+          const pDir = dirname(resolve(spec.prlimitPath));
+          if (!pDir.startsWith('/usr/') && pDir !== '/usr' && !pDir.startsWith('/bin/') && pDir !== '/bin') {
+            assertSafeMountPath(pDir, 'prlimitDir');
+          }
+        } catch (err) {
+          throw new Error(`WORKSPACE_SANDBOX_UNSAFE_LIMIT: unsafe prlimitPath "${spec.prlimitPath}"`, { cause: err });
         }
         effectivePrlimitPath = spec.prlimitPath;
       }

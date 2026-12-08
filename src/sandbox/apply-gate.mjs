@@ -144,9 +144,53 @@ export function inspectPatchSafety(patchText, { allowModeChange = false, platfor
   const paths = new Set();
   const modeChanges = [];
   const lines = String(patchText ?? '').split(/\r?\n/);
+  let oldRemaining = 0;
+  let newRemaining = 0;
+  let inBinaryPatch = false;
 
   for (const line of lines) {
-    if (line.startsWith('diff --git ')) {
+    if (inBinaryPatch) {
+      if (line.startsWith('diff --git ')) {
+        inBinaryPatch = false;
+      } else {
+        continue;
+      }
+    }
+
+    if (oldRemaining > 0 || newRemaining > 0) {
+      if (line.startsWith('\\ No newline at end of file')) continue;
+      if (line.startsWith(' ')) {
+        oldRemaining--;
+        newRemaining--;
+        if (oldRemaining < 0 || newRemaining < 0) {
+          throw new Error('WORKSPACE_LANE_UNSAFE_PATCH: malformed unified diff hunk line count');
+        }
+        continue;
+      }
+      if (line.startsWith('-')) {
+        oldRemaining--;
+        if (oldRemaining < 0) {
+          throw new Error('WORKSPACE_LANE_UNSAFE_PATCH: malformed unified diff hunk deletion count');
+        }
+        continue;
+      }
+      if (line.startsWith('+')) {
+        newRemaining--;
+        if (newRemaining < 0) {
+          throw new Error('WORKSPACE_LANE_UNSAFE_PATCH: malformed unified diff hunk addition count');
+        }
+        continue;
+      }
+      throw new Error('WORKSPACE_LANE_UNSAFE_PATCH: truncated or malformed unified diff hunk');
+    }
+
+    if (line === 'GIT binary patch') {
+      inBinaryPatch = true;
+    } else if (line.startsWith('@@ ')) {
+      const h = parseHunkHeader(line);
+      oldRemaining = h.oldCount;
+      newRemaining = h.newCount;
+    } else if (line.startsWith('diff --git ')) {
       const rest = line.slice('diff --git '.length);
       const pair = splitDiffGitPaths(rest);
       if (!pair.length) throw new Error('WORKSPACE_LANE_UNSAFE_PATCH: malformed diff --git header');
@@ -162,28 +206,38 @@ export function inspectPatchSafety(patchText, { allowModeChange = false, platfor
       paths.add(unquoteGitPath(line.slice('copy from '.length)));
     } else if (line.startsWith('copy to ')) {
       paths.add(unquoteGitPath(line.slice('copy to '.length)));
-    } else if (/^index\s+[0-9a-f]+\.\.[0-9a-f]+\s+(\d+)/i.test(line)) {
-      const mode = RegExp.$1;
-      if (mode === '120000' || mode === '160000') {
-        throw new Error(`WORKSPACE_LANE_UNSAFE_PATCH: symbolic link / submodule mode ${mode} is forbidden`);
-      }
-      if (!allowModeChange && mode !== '100644') {
-        throw new Error(`WORKSPACE_LANE_UNSAFE_PATCH: executable/non-regular file mode ${mode} is forbidden unless allowModeChange=true`);
-      }
-    } else if (/^(?:new file mode|deleted file mode|old mode|new mode)\s+(\d+)/.test(line)) {
-      const mode = RegExp.$1;
-      if (mode === '120000' || mode === '160000') {
-        throw new Error(`WORKSPACE_LANE_UNSAFE_PATCH: symbolic link / submodule mode ${mode} is forbidden`);
-      }
-      if (!allowModeChange) {
-        if (line.startsWith('new file mode ') && mode !== '100644') {
+    } else {
+      const idxMatch = /^index\s+[0-9a-f]+\.\.[0-9a-f]+\s+(\d+)/i.exec(line);
+      if (idxMatch) {
+        const mode = idxMatch[1];
+        if (mode === '120000' || mode === '160000') {
+          throw new Error(`WORKSPACE_LANE_UNSAFE_PATCH: symbolic link / submodule mode ${mode} is forbidden`);
+        }
+        if (!allowModeChange && mode !== '100644') {
           throw new Error(`WORKSPACE_LANE_UNSAFE_PATCH: executable/non-regular file mode ${mode} is forbidden unless allowModeChange=true`);
         }
-        if (line.startsWith('old mode ') || line.startsWith('new mode ')) {
-          modeChanges.push(line);
+        continue;
+      }
+      const modeMatch = /^(?:new file mode|deleted file mode|old mode|new mode)\s+(\d+)/.exec(line);
+      if (modeMatch) {
+        const mode = modeMatch[1];
+        if (mode === '120000' || mode === '160000') {
+          throw new Error(`WORKSPACE_LANE_UNSAFE_PATCH: symbolic link / submodule mode ${mode} is forbidden`);
+        }
+        if (!allowModeChange) {
+          if (line.startsWith('new file mode ') && mode !== '100644') {
+            throw new Error(`WORKSPACE_LANE_UNSAFE_PATCH: executable/non-regular file mode ${mode} is forbidden unless allowModeChange=true`);
+          }
+          if (line.startsWith('old mode ') || line.startsWith('new mode ')) {
+            modeChanges.push(line);
+          }
         }
       }
     }
+  }
+
+  if (oldRemaining > 0 || newRemaining > 0) {
+    throw new Error('WORKSPACE_LANE_UNSAFE_PATCH: unexpected EOF inside unified diff hunk');
   }
 
   if (modeChanges.length && !allowModeChange) {
@@ -217,17 +271,51 @@ export function parseUnifiedDiff(patchText) {
   let i = 0;
 
   while (i < lines.length) {
-    const line = lines[i];
+    const rawLine = lines[i];
+    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
     if (line.startsWith('diff --git ')) {
       if (current) patches.push(current);
       const [aPath, bPath] = splitDiffGitPaths(line.slice('diff --git '.length));
-      current = { oldPath: aPath, newPath: bPath || aPath, isNew: false, isDelete: false, hunks: [], binary: false };
+      current = {
+        oldPath: aPath,
+        newPath: bPath || aPath,
+        isNew: false,
+        isDelete: false,
+        isRename: false,
+        isCopy: false,
+        hunks: [],
+        binary: false,
+      };
       i++;
       continue;
     }
     if (!current) { i++; continue; }
     if (line === 'GIT binary patch') {
       current.binary = true;
+      i++;
+      continue;
+    }
+    if (line.startsWith('rename from ')) {
+      current.isRename = true;
+      current.oldPath = unquoteGitPath(line.slice('rename from '.length));
+      i++;
+      continue;
+    }
+    if (line.startsWith('rename to ')) {
+      current.isRename = true;
+      current.newPath = unquoteGitPath(line.slice('rename to '.length));
+      i++;
+      continue;
+    }
+    if (line.startsWith('copy from ')) {
+      current.isCopy = true;
+      current.oldPath = unquoteGitPath(line.slice('copy from '.length));
+      i++;
+      continue;
+    }
+    if (line.startsWith('copy to ')) {
+      current.isCopy = true;
+      current.newPath = unquoteGitPath(line.slice('copy to '.length));
       i++;
       continue;
     }
@@ -247,14 +335,27 @@ export function parseUnifiedDiff(patchText) {
     }
     if (line.startsWith('@@ ')) {
       const header = parseHunkHeader(line);
+      let oldRem = header.oldCount;
+      let newRem = header.newCount;
       const hunkLines = [];
       i++;
-      while (i < lines.length && !lines[i].startsWith('diff --git ') && !lines[i].startsWith('@@ ')) {
+      while (i < lines.length && (oldRem > 0 || newRem > 0 || lines[i].startsWith('\\'))) {
         const hl = lines[i];
-        if (hl === '\\ No newline at end of file') {
+        const cleanHl = hl.endsWith('\r') ? hl.slice(0, -1) : hl;
+        if (cleanHl === '\\ No newline at end of file') {
           if (hunkLines.length) hunkLines[hunkLines.length - 1].noNewline = true;
-        } else if (/^[ +-]/.test(hl)) {
-          hunkLines.push({ op: hl[0], text: hl.slice(1), noNewline: false });
+        } else if (hl.startsWith(' ')) {
+          oldRem--;
+          newRem--;
+          hunkLines.push({ op: ' ', text: hl.slice(1), noNewline: false });
+        } else if (hl.startsWith('-')) {
+          oldRem--;
+          hunkLines.push({ op: '-', text: hl.slice(1), noNewline: false });
+        } else if (hl.startsWith('+')) {
+          newRem--;
+          hunkLines.push({ op: '+', text: hl.slice(1), noNewline: false });
+        } else {
+          break;
         }
         i++;
       }
@@ -335,9 +436,9 @@ async function assertTargetNoHardlink(filePath, relPath) {
   return opened.stat;
 }
 
-async function assertNoSymlinkChain(rootDir, relPath) {
+async function assertNoSymlinkChain(rootDir, relPath, platform = process.platform) {
   const realRoot = await realpath(rootDir);
-  const parts = relPath.split(/[\\/]+/).filter(Boolean);
+  const parts = (platform === 'win32' ? relPath.split(/[\\/]+/) : relPath.split('/')).filter(Boolean);
   let cur = realRoot;
   for (const part of parts) {
     cur = join(cur, part);
@@ -354,20 +455,50 @@ async function assertNoSymlinkChain(rootDir, relPath) {
   return resolved;
 }
 
-export async function applyUnifiedDiffSafe(targetDir, patchText) {
+export async function applyUnifiedDiffSafe(targetDir, patchText, { platform = process.platform } = {}) {
   const realTarget = await realpath(targetDir);
   const patches = parseUnifiedDiff(patchText);
+  if (String(patchText ?? '').trim() && patches.length === 0) {
+    throw new Error('WORKSPACE_LANE_UNSAFE_PATCH: non-empty patch contains no valid diff --git headers');
+  }
   const planned = [];
 
   for (const filePatch of patches) {
     if (filePatch.binary) {
       throw new Error(`WORKSPACE_LANE_UNSAFE_PATCH: binary patch requires git repository target (${filePatch.newPath})`);
     }
+    for (const candidateRel of [filePatch.oldPath, filePatch.newPath].filter(Boolean)) {
+      const prob = validatePatchRelPath(candidateRel, platform);
+      if (prob) throw new Error(`WORKSPACE_LANE_UNSAFE_PATCH: ${prob}`);
+    }
+    const isTransfer = Boolean((filePatch.isRename || filePatch.isCopy) && filePatch.oldPath && filePatch.newPath && filePatch.oldPath !== filePatch.newPath);
     const relPath = filePatch.isDelete ? filePatch.oldPath : filePatch.newPath;
-    const destPath = await assertNoSymlinkChain(realTarget, relPath);
+    const destPath = await assertNoSymlinkChain(realTarget, relPath, platform);
+    const srcRelPath = isTransfer ? filePatch.oldPath : relPath;
+    const srcPath = isTransfer ? await assertNoSymlinkChain(realTarget, srcRelPath, platform) : destPath;
 
     let origText = '';
-    if (!filePatch.isNew) {
+    if (isTransfer) {
+      const openedSrc = await openTargetChecked(srcPath, srcRelPath, { fallbackWriteOnly: false });
+      if (!openedSrc) {
+        const missingErr = new Error(`ENOENT: no such file or directory, open '${srcPath}'`);
+        missingErr.code = 'ENOENT';
+        throw missingErr;
+      }
+      try {
+        if (!openedSrc.stat.isFile()) {
+          throw new Error(`WORKSPACE_LANE_UNSAFE_PATCH: source is not a regular file (${srcRelPath})`);
+        }
+        origText = await openedSrc.handle.readFile('utf8');
+      } finally {
+        await openedSrc.handle.close().catch(() => {});
+      }
+      await assertTargetNoHardlink(destPath, relPath);
+      const existingDst = await lstat(destPath).catch(e => (e?.code === 'ENOENT' ? null : Promise.reject(e)));
+      if (existingDst) {
+        throw new Error(`WORKSPACE_EXISTS: destination already exists in target (${relPath})`);
+      }
+    } else if (!filePatch.isNew) {
       const opened = await openTargetChecked(destPath, relPath, { fallbackWriteOnly: false });
       if (!opened) {
         const missingErr = new Error(`ENOENT: no such file or directory, open '${destPath}'`);
@@ -375,13 +506,17 @@ export async function applyUnifiedDiffSafe(targetDir, patchText) {
         throw missingErr;
       }
       try {
+        if (!opened.stat.isFile()) {
+          throw new Error(`WORKSPACE_LANE_UNSAFE_PATCH: target is not a regular file (${relPath})`);
+        }
         origText = await opened.handle.readFile('utf8');
       } finally {
         await opened.handle.close().catch(() => {});
       }
     } else {
       await assertTargetNoHardlink(destPath, relPath);
-      if (existsSync(destPath)) {
+      const existingDst = await lstat(destPath).catch(e => (e?.code === 'ENOENT' ? null : Promise.reject(e)));
+      if (existingDst) {
         throw new Error(`WORKSPACE_EXISTS: new file already exists in target (${relPath})`);
       }
     }
@@ -424,29 +559,50 @@ export async function applyUnifiedDiffSafe(targetDir, patchText) {
     const nextText = filePatch.isDelete
       ? null
       : (outLines.length === 0 ? '' : outLines.join('\n') + (outputTrailingNewline ? '\n' : ''));
-    planned.push({ relPath, destPath, isDelete: filePatch.isDelete, nextText });
+    planned.push({
+      relPath,
+      destPath,
+      isDelete: filePatch.isDelete,
+      isRename: Boolean(isTransfer && filePatch.isRename),
+      srcRelPath: isTransfer ? srcRelPath : null,
+      srcPath: isTransfer ? srcPath : null,
+      nextText,
+    });
   }
 
+  const changed = [];
   for (const op of planned) {
-    const dest = await assertNoSymlinkChain(realTarget, op.relPath);
+    const dest = await assertNoSymlinkChain(realTarget, op.relPath, platform);
     await assertTargetNoHardlink(dest, op.relPath);
     if (op.isDelete) {
       await unlink(op.destPath);
+      changed.push(op.relPath);
     } else {
       await mkdir(dirname(op.destPath), { recursive: true });
       const tmp = join(dirname(op.destPath), `.cortico-apply-${randomUUID()}.tmp`);
       await writeFile(tmp, op.nextText, { encoding: 'utf8', mode: 0o644, flag: 'wx' });
       try {
-        const rechecked = await assertNoSymlinkChain(realTarget, op.relPath);
+        const rechecked = await assertNoSymlinkChain(realTarget, op.relPath, platform);
         await assertTargetNoHardlink(rechecked, op.relPath);
+        if (op.srcPath) {
+          const srcChecked = await assertNoSymlinkChain(realTarget, op.srcRelPath, platform);
+          await assertTargetNoHardlink(srcChecked, op.srcRelPath);
+        }
         await rename(tmp, op.destPath);
       } catch (err) {
         await unlink(tmp).catch(() => {});
         throw err;
       }
+      if (op.isRename && op.srcPath) {
+        const srcChecked = await assertNoSymlinkChain(realTarget, op.srcRelPath, platform);
+        await assertTargetNoHardlink(srcChecked, op.srcRelPath);
+        await unlink(op.srcPath);
+        changed.push(op.srcRelPath);
+      }
+      changed.push(op.relPath);
     }
   }
-  return { method: 'pure-js', filesChanged: planned.map(p => p.relPath) };
+  return { method: 'pure-js', filesChanged: [...new Set(changed)].sort() };
 }
 
 function runGitApplyStdin(gitExe, cwd, args, patchText, gitEnv, timeoutMs = 30_000) {
@@ -539,7 +695,7 @@ export async function verifyAndApplyBundle({
         throw new Error(dec.reason ? `${dec.code}: ${dec.reason}` : dec.code);
       }
     }
-    const resolvedDest = await assertNoSymlinkChain(realTarget, relPath);
+    const resolvedDest = await assertNoSymlinkChain(realTarget, relPath, platform);
     await assertTargetNoHardlink(resolvedDest, relPath);
     if (isGuardedPath(resolvedDest, guardedRoots, guardedExempts)) {
       throw new Error(`WORKSPACE_DEPLOYMENT_PATH: lane apply target hits guarded deployment path (${relPath})`);
@@ -561,6 +717,9 @@ export async function verifyAndApplyBundle({
       isolation: inspected.manifest.isolation,
     };
   }
+  if (allTargets.length === 0) {
+    throw new Error('WORKSPACE_LANE_UNSAFE_PATCH: non-empty patch contains no valid target paths');
+  }
 
   // Re-verify bundle hash and destination hardlinks right before writing to narrow TOCTOU window.
   const preApplyCheck = await inspectLaneBundle({ laneDir, bundleDir });
@@ -568,7 +727,7 @@ export async function verifyAndApplyBundle({
     throw new Error('WORKSPACE_LANE_HASH_MISMATCH: bundle modified before apply');
   }
   for (const relPath of allTargets) {
-    const resolvedDest = await assertNoSymlinkChain(realTarget, relPath);
+    const resolvedDest = await assertNoSymlinkChain(realTarget, relPath, platform);
     await assertTargetNoHardlink(resolvedDest, relPath);
   }
 
@@ -591,7 +750,7 @@ export async function verifyAndApplyBundle({
     await runGitApplyStdin(gitExe, realTarget, ['apply', '--whitespace=nowarn', '-'], inspected.patchText, gitEnv);
     applyResult = { method: 'git-apply', filesChanged: allTargets };
   } else {
-    applyResult = await applyUnifiedDiffSafe(realTarget, inspected.patchText);
+    applyResult = await applyUnifiedDiffSafe(realTarget, inspected.patchText, { platform });
   }
 
   return {

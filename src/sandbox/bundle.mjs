@@ -242,9 +242,9 @@ export async function generateLaneBundle({
     }
     await runGit(gitExe, realWork, ['add', '-A', '--', '.'], isolatedEnv);
     const [pText, sZ, sStat] = await Promise.all([
-      runGit(gitExe, realWork, ['diff', '--cached', '--binary', '--no-ext-diff', '--no-textconv', baseRef], isolatedEnv),
+      runGit(gitExe, realWork, ['diff', '--cached', '--binary', '--no-renames', '--no-ext-diff', '--no-textconv', baseRef], isolatedEnv),
       runGit(gitExe, realWork, ['diff', '--cached', '--name-status', '-z', '--no-renames', baseRef], isolatedEnv),
-      runGit(gitExe, realWork, ['diff', '--cached', '--shortstat', baseRef], isolatedEnv),
+      runGit(gitExe, realWork, ['diff', '--cached', '--shortstat', '--no-renames', baseRef], isolatedEnv),
     ]);
     return { patchText: pText, statusZ: sZ, shortstat: sStat };
   }, gitEnv);

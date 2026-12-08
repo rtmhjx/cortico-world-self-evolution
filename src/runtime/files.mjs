@@ -218,7 +218,7 @@ async function replace(targetPath, text, before, signal, verifyPath, unrestricte
   await verifyDirectoryTarget(dirname(targetPath), true, null);
   await inspectExistingTarget(targetPath, before, verifyPath, unrestricted);
   const temp = join(dirname(targetPath), `.cortico-ws-${randomUUID()}.tmp`);
-  await writeNew(temp, text, signal, Number(before.mode & 0o7777n));
+  await writeNew(temp, text, signal, Number(before.mode & 0o777n));
   try {
     await verifyDirectoryTarget(dirname(targetPath), true, null);
     await inspectExistingTarget(targetPath, before, verifyPath, unrestricted);

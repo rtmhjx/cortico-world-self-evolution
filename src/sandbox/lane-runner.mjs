@@ -241,7 +241,7 @@ export function createLaneRunner({ laneRoot, mode = 'sandbox' } = {}) {
     const fd = await open(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | NOFOLLOW, 0o600);
     try {
       await fd.writeFile(text, 'utf8');
-      if (existing && process.platform !== 'win32') await fd.chmod(Number(existing.mode & 0o7777n)).catch(() => {});
+      if (existing && process.platform !== 'win32') await fd.chmod(Number(existing.mode & 0o777n)).catch(() => {});
       await fd.sync();
       await fd.close();
       await inspectExistingWriteTarget(safeTarget);
@@ -257,7 +257,11 @@ export function createLaneRunner({ laneRoot, mode = 'sandbox' } = {}) {
       const pick = label => {
         const m = new RegExp(`^${label}\\s+(\\S+)\\s+(\\S+)`, 'm').exec(raw);
         if (!m) return null;
-        const parse = v => (v === 'unlimited' ? null : Number(v));
+        const parse = v => {
+          if (v === 'unlimited' || !/^\d+$/.test(v)) return null;
+          const n = Number(v);
+          return Number.isSafeInteger(n) ? n : null;
+        };
         return { soft: parse(m[1]), hard: parse(m[2]) };
       };
       return {

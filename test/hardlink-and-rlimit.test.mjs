@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawn } from 'node:child_process';
-import { linkSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { devNull } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -12,6 +12,7 @@ import {
   buildSandboxSpawnSpec,
   DEFAULT_BWRAP_RLIMITS,
   detectSandboxEngines,
+  inspectPatchSafety,
   LaneManager,
   parseProcSelfLimits,
   resolveSandboxRlimits,
@@ -387,4 +388,155 @@ test('T-rlimit-3: real bwrap sandbox lane starts Node 24 lane-runner cleanly ove
   assert.match(ulimitOutput, /t=60/);
   assert.equal(fsizeError, 'EFBIG');
   assert.equal(laneRes.hostVerified.rlimitApplied, true);
+});
+
+test('T-hardlink-4: ApplyGate blocks new-file hardlink collision, symlink parents, literal-backslash POSIX symlinks, rename/copy hardlinks, and hunk header spoofing', { skip: process.platform === 'win32' }, async t => {
+  const { root } = tempArea(t);
+  const srcDir = join(root, 'src');
+  const plainTarget = join(root, 'plain-target');
+  const gitTarget = join(root, 'git-target');
+  const outsideSecret = join(root, 'outside-secret.txt');
+  const outsideDir = join(root, 'outside-dir');
+  const lanesDir = join(root, 'lanes');
+
+  for (const dir of [srcDir, plainTarget, gitTarget, outsideDir]) mkdirSync(dir, { recursive: true });
+  writeFileSync(outsideSecret, 'SECRET_KEEP\n', 'utf8');
+  writeFileSync(join(srcDir, 'rename-src.txt'), 'line1\nline2\nline3\nline4\nline5\n', 'utf8');
+  writeFileSync(join(srcDir, 'notes.md'), '# H\n-- ../.env\n', 'utf8');
+  writeFileSync(join(gitTarget, 'init.txt'), 'init\n', 'utf8');
+  git(gitTarget, 'init', '-q', '-b', 'main');
+  git(gitTarget, 'add', 'init.txt');
+  git(gitTarget, 'commit', '-qm', 'init');
+
+  // 1. Lane creates a new file (collision test) + edits notes.md deleting `-- ../.env` + renames file
+  const manager = new LaneManager({ lanesDir, allowWeakFallback: true, preferredEngine: 'weak' });
+  const laneNew = await manager.runLane({
+    sourceRoot: srcDir,
+    operations: async client => {
+      await client.write({ path: 'sub/created.txt', text: 'created\n' });
+      await client.edit({
+        path: 'notes.md',
+        edits: [{ oldString: '-- ../.env', newString: '++ ../.env' }],
+      });
+    },
+  });
+  const laneNewDir = manager.laneDir(laneNew.laneId);
+
+  // Hunk containing `--- ../.env` and `+++ ../.env` inside @@ block must pass inspectPatchSafety
+  const patchText = readFileSync(join(laneNewDir, 'bundle', 'patch.diff'), 'utf8');
+  assert.equal(inspectPatchSafety(patchText).safe, true);
+
+  // Truncated hunk trying to hide header after fake hunk must fail
+  assert.throws(
+    () => inspectPatchSafety('diff --git a/a.txt b/a.txt\n@@ -1,2 +1,2 @@\n+x\ndiff --git a/.git/config b/.git/config\n'),
+    /WORKSPACE_LANE_UNSAFE_PATCH/,
+  );
+
+  // New-file collision against existing hardlink target fails on both plain-dir and git-apply paths
+  mkdirSync(join(plainTarget, 'sub'), { recursive: true });
+  writeFileSync(join(plainTarget, 'notes.md'), '# H\n-- ../.env\n', 'utf8');
+  linkSync(outsideSecret, join(plainTarget, 'sub', 'created.txt'));
+  await assert.rejects(
+    verifyAndApplyBundle({ laneDir: laneNewDir, targetDir: plainTarget, approvedBundleHash: laneNew.bundleHash, humanApproved: true }),
+    /WORKSPACE_HARDLINK_DENIED/,
+  );
+
+  mkdirSync(join(gitTarget, 'sub'), { recursive: true });
+  writeFileSync(join(gitTarget, 'notes.md'), '# H\n-- ../.env\n', 'utf8');
+  linkSync(outsideSecret, join(gitTarget, 'sub', 'created.txt'));
+  await assert.rejects(
+    verifyAndApplyBundle({ laneDir: laneNewDir, targetDir: gitTarget, approvedBundleHash: laneNew.bundleHash, humanApproved: true }),
+    /WORKSPACE_HARDLINK_DENIED/,
+  );
+  assert.equal(readFileSync(outsideSecret, 'utf8'), 'SECRET_KEEP\n');
+
+  // Symlink parent directory fails safely
+  const symPlainTarget = join(root, 'sym-plain');
+  mkdirSync(symPlainTarget, { recursive: true });
+  writeFileSync(join(symPlainTarget, 'notes.md'), '# H\n-- ../.env\n', 'utf8');
+  symlinkSync(outsideDir, join(symPlainTarget, 'sub'));
+  await assert.rejects(
+    verifyAndApplyBundle({ laneDir: laneNewDir, targetDir: symPlainTarget, approvedBundleHash: laneNew.bundleHash, humanApproved: true }),
+    /WORKSPACE_LANE_UNSAFE_PATCH.*symbolic link/,
+  );
+
+  // Lane rename emitted with --no-renames applies cleanly to plain non-git directory
+  const renamePlainTarget = join(root, 'rename-plain');
+  mkdirSync(renamePlainTarget, { recursive: true });
+  writeFileSync(join(renamePlainTarget, 'rename-src.txt'), 'line1\nline2\nline3\nline4\nline5\n', 'utf8');
+  const laneRename = await manager.runLane({
+    sourceRoot: srcDir,
+    operations: async client => {
+      await client.write({ path: 'rename-dst.txt', text: 'line1\nline2\nline3\nline4\nline5\n' });
+    },
+    tests: 'node -e "require(\'node:fs\').unlinkSync(\'rename-src.txt\')"',
+  });
+  const renameApplied = await verifyAndApplyBundle({
+    laneDir: manager.laneDir(laneRename.laneId),
+    targetDir: renamePlainTarget,
+    approvedBundleHash: laneRename.bundleHash,
+    humanApproved: true,
+  });
+  assert.equal(renameApplied.applied, true);
+  assert.equal(existsSync(join(renamePlainTarget, 'rename-src.txt')), false);
+  assert.equal(readFileSync(join(renamePlainTarget, 'rename-dst.txt'), 'utf8'), 'line1\nline2\nline3\nline4\nline5\n');
+
+  // Direct applyUnifiedDiffSafe on raw `rename from`/`rename to` and `copy from`/`copy to` diffs enforces hardlinks
+  const rawRenamePatch = [
+    'diff --git a/src.txt b/dst.txt',
+    'similarity index 100%',
+    'rename from src.txt',
+    'rename to dst.txt',
+    '',
+  ].join('\n');
+  const rawTarget = join(root, 'raw-rename-target');
+  mkdirSync(rawTarget, { recursive: true });
+  linkSync(outsideSecret, join(rawTarget, 'src.txt'));
+  await assert.rejects(applyUnifiedDiffSafe(rawTarget, rawRenamePatch), /WORKSPACE_HARDLINK_DENIED/);
+
+  // Direct applyUnifiedDiffSafe checks POSIX literal-backslash symlink without bypassing assertNoSymlinkChain
+  const bsTarget = join(root, 'bs-target');
+  mkdirSync(bsTarget, { recursive: true });
+  writeFileSync(join(bsTarget, 'real.txt'), 'keep\n', 'utf8');
+  symlinkSync(join(bsTarget, 'real.txt'), join(bsTarget, 'foo\\bar.txt'));
+  const bsPatch = [
+    'diff --git a/foo\\bar.txt b/foo\\bar.txt',
+    '--- a/foo\\bar.txt',
+    '+++ b/foo\\bar.txt',
+    '@@ -1 +1 @@',
+    '-keep',
+    '+pwn',
+    '',
+  ].join('\n');
+  await assert.rejects(applyUnifiedDiffSafe(bsTarget, bsPatch), /WORKSPACE_LANE_UNSAFE_PATCH.*symbolic link/);
+  assert.equal(readFileSync(join(bsTarget, 'real.txt'), 'utf8'), 'keep\n');
+});
+
+test('T-rlimit-4: buildSandboxSpawnSpec blocks unsafe prlimitPath/nodePath mounts and parseProcSelfLimits avoids prefix collisions', () => {
+  for (const badPrlimit of ['/etc/prlimit', '/root/bin/prlimit', '/home/devuser/.ssh/prlimit', '/var/run/docker.sock']) {
+    assert.throws(
+      () => buildSandboxSpawnSpec('bwrap', {
+        laneDir: '/tmp/lane/work',
+        platform: 'linux',
+        prlimitPath: badPrlimit,
+      }),
+      /WORKSPACE_SANDBOX_UNSAFE_LIMIT/,
+    );
+  }
+  assert.throws(
+    () => buildSandboxSpawnSpec('bwrap', {
+      laneDir: '/tmp/lane/work',
+      platform: 'linux',
+      prlimitPath: null,
+      nodePath: '/home/devuser/.ssh/node',
+    }),
+    /WORKSPACE_SANDBOX_UNSAFE_MOUNT/,
+  );
+
+  const parsed = parseProcSelfLimits([
+    'Max cpu time2             1                    2                    seconds',
+    'Max cpu time              unlimited            120                  seconds',
+    'Max file size             unlimited            18446744073709551615 bytes',
+  ].join('\n'));
+  assert.deepEqual(parsed, { cpuSeconds: 120 });
 });
