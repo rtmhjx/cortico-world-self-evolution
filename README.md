@@ -190,13 +190,13 @@ node scripts/build-profiles.mjs --verify
 - **权限边界与目录建议**：`subagentAllowedAgents` 仅约束 `workspace_subagent`，启用 `workspace_run` 仍可执行宿主命令；CLI 子进程使用宿主账户权限并受 `envDenylist` 约束。**worktree 只隔离文件范围，不隔离执行与网络**：子代理 CLI 仍在宿主账户下运行。建议将 `jobsDir` 置于源码仓库之外，避免共享工作区混入作业持久化文件。
 - **跨平台进程树回收**：Windows 首次派发时在临时目录通过系统 .NET Framework 自带 `csc.exe` 编译进程管理器并在缓存失效时自动重编；每个任务独占一个 Windows Job Object，CLI 退出或取消时连带回收所有后代进程。Linux 则在 Leader 退出或任务取消时向进程组（及可选的 `systemd` user scope cgroup）发送 `SIGKILL`。
 
-### 轻量沙箱支线（Sandbox Lanes，v2.5.0）
+### 轻量沙箱支线（Sandbox Lanes，v2.5.0+）
 
-为避免 `git worktree` 共享宿主 `.git/hooks` 与 `core.fsmonitor` 带来的宿主反杀风险，并保持 LLM 侧 **0 新增工具**，v2.5.0 在现有 `workspace_subagent` / `workspace_job` 上提供轻量沙箱支线：
+为避免 `git worktree` 共享宿主 `.git/hooks` 与 `core.fsmonitor` 带来的宿主反杀风险，并保持 LLM 侧 **0 新增工具**，自 v2.5.0 起在现有 `workspace_subagent` / `workspace_job` 上提供轻量沙箱支线：
 
 1. **分层引擎探测（`cortico-wse sandbox probe`）**：
    - **Tier A（Podman / Docker）**：优先 rootless Podman；使用 `--rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --pids-limit 128 --memory 1g --tmpfs /tmp:rw,noexec,nosuid,size=128m`，绝不挂载 `docker.sock`；若 Docker 用户处于 `docker` 组则明确告警 `dockerGroupEquivalentToRoot: true`。
-   - **Tier B-Linux（`bwrap`）与 Tier B-Win（`wsl-bwrap`）**：通过真实 `--unshare-all --die-with-parent --clearenv` smoke probe 验证可用性；若 Ubuntu AppArmor（`apparmor_restrict_unprivileged_userns=1`）阻断 userns，诚实报告不可用与修复指引（支持通过宿主带外 `CORTICO_WSE_BWRAP_PATH` 指向获准的 `bwrap` 可执行文件；Windows 原生 AppContainer 留待后续版本，当前使用 WSL2 + bwrap 或 Podman / Docker）。
+   - **Tier B-Linux（`bwrap`）与 Tier B-Win（`wsl-bwrap`）**：通过真实 `--unshare-all --die-with-parent --clearenv` smoke probe 验证可用性，并内置进程 `rlimit` 限额（优先 `prlimit`，无则回退静态 POSIX `ulimit`，覆盖 `RLIMIT_CORE=0` / `CPU` / `FSIZE` / `NOFILE` / `NPROC`，将 `rlimitApplied` / `rlimitMethod` 写入 `evidence.json`）；若 Ubuntu AppArmor（`apparmor_restrict_unprivileged_userns=1`）阻断 userns，诚实报告不可用与修复指引（支持通过宿主带外 `CORTICO_WSE_BWRAP_PATH` 指向获准的 `bwrap` 可执行文件；Windows 原生 AppContainer 留待后续版本，当前使用 WSL2 + bwrap 或 Podman / Docker）。
    - **Tier C（`weak-node-permission`）**：无容器/bwrap 时默认拒绝（`WORKSPACE_SANDBOX_UNAVAILABLE`）；仅在显式开启 `allowWeakSandbox: true`（或测试传入 `allowWeakFallback: true`）时以 `node --permission --allow-fs-read=<lane> --allow-fs-write=<lane>`（禁用 `child_process`、零宿主 API Key）降级运行，且诚实标注 `isolation: "weak"`、`isTrueSandbox: false`。
 2. **宿主留 LLM、沙箱跑零凭据 `lane-runner.mjs`**：通过 `createTrackedSnapshot()` 导出 tracked 文件到 `<dataDir>/lanes/<laneId>/work/`（校验父目录无软链逃逸）并克隆宿主机侧外部只读 `baseline.git`；打包补丁时通过临时干净 `GIT_DIR`（`core.hooksPath=/dev/null`、`core.fsmonitor=false`、`diff.external=false`、`--no-ext-diff --no-textconv`）彻底隔绝沙箱内 `.git/config` 篡改反杀；`lane-runner.mjs` 拒启泄露的各类密钥/Token（`sk-`/`ghp_`/`github_pat_`/`AKIA`/`ASIA`/`xox*`/`Bearer`）并逐段 `lstat` 拦截软链逃逸，通过 NDJSON over stdio 提供受限读写改跑能力。
 3. **证据分层与纯人工 Apply Gate（`bin/cortico-wse.mjs`）**：产物目录 `<dataDir>/lanes/<laneId>/bundle/` 包含 `patch.diff`、`artifacts/`、`evidence.json`（严格区分可信的 `hostVerified` 与不可信的 `sandboxReported`）及确定性 `bundleHash`。**Apply 绝不暴露给 LLM 工具**，仅由人类通过 CLI 或宿主 API 绑定 `bundleHash` 合入：
@@ -209,7 +209,7 @@ node bin/cortico-wse.mjs sandbox probe
 node bin/cortico-wse.mjs lane list --data-dir <dataDir>
 node bin/cortico-wse.mjs lane inspect <laneId> --data-dir <dataDir>
 
-# 人工确认 bundleHash 后安全合入目标目录（静态拦截 .. / .git / symlink / +x 与防 TOCTOU）
+# 人工确认 bundleHash 后安全合入目标目录（静态拦截 .. / .git / symlink / 多硬链接 / +x 与防 TOCTOU）
 node bin/cortico-wse.mjs lane apply <laneId> --approve-hash <bundleHash> --target <targetDir> --data-dir <dataDir>
 
 # 丢弃无需保留的沙箱支线

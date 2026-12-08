@@ -6,7 +6,7 @@
 
 ### Project name / 作品名称
 
-`自我进化 / Self Evolution（cortico-world-self-evolution v2.5.0）`
+`自我进化 / Self Evolution（cortico-world-self-evolution v2.6.0）`
 
 ### Link / 链接
 
@@ -19,9 +19,18 @@
 
 ### What it is and how to use it / 是什么、怎么装、怎么用
 
-**收起多余的零碎扩展，把注意力还给模型。** 让 Cortico / Coopanion 桌宠真正长出手脚、走向 Super Agent 的纯零依赖自我进化底座 World（Node.js 24+，AGPL-3.0-or-later，兼容 Linux 与 Windows）：默认以独立工作区（`workspace-write` + `<dataDir>/workspace`）和部署/Memory 读写护栏安全起步，内置编译期双 Profile 策略内核与敏感日志脱敏，开箱暴露 3 个工作区受限文件工具（`workspace_read` / `workspace_write` / `workspace_edit`）及防呆 `SKILL.md`；在 WebUI 按需手动开启 `allowExecute` 后解锁 `workspace_run` / `workspace_job`（SQLite 锁持久化异步后台作业与 `workspace.job` 完工唤醒），再开启 `allowSubagent` 可在独立 Git worktree 或零凭据分层 OS 沙箱支线（Podman / Docker / bwrap / WSL2 + 纯人工 `bundleHash` Apply Gate）中异步派发任务，同时支持可选本地沉淀技能（`allowSkills` + `requireSkillApproval` 双文件 SHA-256 审批，零新增工具）。
+面向 Cortico / Coopanion（World API 6，Linux & Windows，Node.js 24+，AGPL-3.0-or-later）的零第三方依赖工作区与沙箱底座 World，v2.6.0 同时内置零依赖标准 MCP stdio Server（`cortico-wse mcp`），可直接跨宿主接入 AstrBot v4.30+ 等支持 stdio MCP 的客户端。
 
-在扩展市场搜索 `cortico-world-self-evolution`（「自我进化」）或执行 `pnpm add cortico-world-self-evolution` 安装，在 WebUI「World → 自我进化」或 `config.json` 启用 `worlds.workspace` 即可使用。
+默认以安全模式起步：仅开放独立工作区（`workspace-write`，默认根 `<dataDir>/workspace`）内的 `workspace_read` / `workspace_write` / `workspace_edit` 3 个文件工具，开启部署与 Memory 读写护栏，并在受限模式、沙箱 `lane-runner` 与宿主 `ApplyGate` 三处统一拒绝多硬链接文件（`WORKSPACE_HARDLINK_DENIED`）；公开包在构建期锁定 `MAX_PROFILE = 'public'`，禁止通过工作区配置或环境变量提权。按需在 WebUI 手动开启 `allowExecute` 后解锁 `workspace_run` / `workspace_job`（SQLite 锁持久化后台作业与 `workspace.job` 完工唤醒），开启 `allowSubagent` 后可派发 Git worktree 或零凭据轻量 OS 沙箱支线（Podman / Docker / `bwrap` / `wsl-bwrap`），并支持可选本地沉淀技能（`allowSkills` + `requireSkillApproval` 双文件 SHA-256 审批，零新增工具）。
+
+v2.6.0 重点补齐：
+- **零依赖 MCP stdio Server（`cortico-wse mcp`）与 AstrBot 跨宿主适配**：原生支持 JSON-RPC 2.0（NDJSON / `Content-Length` 帧）、`--subagent --sandbox-only`、`--max-wait-ms` 同步等待钳制（默认 `25000ms` 配合结构化轮询提示适配客户端超时）、绝不向模型暴露 `lane apply`；配套极薄管理员伴生插件 `astrbot_plugin_self_evolution_bridge` 提供 `/wse status|register|lanes|inspect|approve|discard`。
+- **`bwrap` / `wsl-bwrap` 内置 `rlimit` 限额与 AppArmor 适配**：无 `systemd-run` cgroups 时自动经 `prlimit`（或纯 POSIX `ulimit` 回退）施加 `RLIMIT_CORE=0` / `CPU` / `FSIZE` / `NOFILE` / `NPROC` 硬限额并将实测状态写入 `evidence.json`；Linux AppArmor 限制 userns 的宿主可通过带外 `CORTICO_WSE_BWRAP_PATH` 指定获准的 `bwrap` 绝对路径。
+- **诚实平台边界**：Windows 沙箱支线当前通过 `wsl-bwrap` 或 Podman / Docker 提供强隔离，原生 Windows AppContainer 留待后续版本；宿主机无可用强沙箱时默认报错拒启（`WORKSPACE_SANDBOX_UNAVAILABLE`），不会静默降级为弱隔离。
+
+**安装与启用**：
+- Cortico / Coopanion：在扩展市场搜索 `cortico-world-self-evolution`（「自我进化」）或执行 `pnpm add cortico-world-self-evolution`，在 WebUI「World → 自我进化」启用 `worlds.workspace`。
+- AstrBot / 其他 MCP 宿主：通过 `npx -y cortico-world-self-evolution mcp --root <dir> --data-dir <dir> --profile public --mode workspace-write` 直连，或在 AstrBot 挂载伴生插件后由管理员执行 `/wse register`。
 
 ### Where / 想上哪个
 
@@ -31,9 +40,9 @@
 
 <!-- 提交 Issue 时可按需拖入以下脱敏素材（非必填）：
 1. 扩展市场搜索「自我进化 / Self Evolution」卡片及 WebUI 声明式配置页截图
-2. 主对话通过 workspace_run(waitMs: 0) 与 workspace.job 完工唤醒的后台任务实录截图
-3. 开启 workspace_subagent 后在独立 Git worktree 派发编码任务、回读交接摘要并清理的实录截图
-4. Linux 与 Windows 双平台 node --test 全绿截图
+2. `cortico-wse sandbox probe` 与 `bwrap` 沙箱支线 `lane inspect`（含 `rlimit` 与 `bundleHash`）/ `lane apply` 终端实录
+3. AstrBot 接入 `cortico-wse mcp` 与 `/wse status`、`/wse inspect`、`/wse approve` 脱敏实录
+4. Linux `node --test` 159/159 pass（2 项 Windows-only skip）测试输出
 -->
 
 ### Permission / 授权
