@@ -1,0 +1,715 @@
+import { execFile } from 'node:child_process';
+import { lstatSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
+import { dirname, isAbsolute, join, posix, resolve, win32 } from 'node:path';
+import { promisify } from 'node:util';
+import { findExecutable } from '../runtime/subagent-adapters.mjs';
+import { findSystemdRun } from '../runtime/linux-scope.mjs';
+
+const execFileAsync = promisify(execFile);
+
+export const SANDBOX_TIERS = Object.freeze({
+  podman: 'A',
+  docker: 'A',
+  bwrap: 'B-Linux',
+  'wsl-bwrap': 'B-Win',
+  'weak-node-permission': 'C',
+});
+
+const DEFAULT_SANDBOX_IMAGE = 'node:24-alpine';
+const CONTAINER_PATH = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
+const BWRAP_PROBE_ARGS = Object.freeze([
+  '--ro-bind', '/', '/',
+  '--dev', '/dev',
+  '--proc', '/proc',
+  '--unshare-all',
+  '--die-with-parent',
+  '--clearenv',
+  '--setenv', 'PATH', '/usr/bin:/bin',
+  '/bin/true',
+]);
+
+const FORBIDDEN_NODE_FLAGS = new Set([
+  '--permission',
+  '--experimental-permission',
+  '--allow-child-process',
+  '--allow-worker',
+  '--allow-addons',
+  '--allow-wasi',
+  '--allow-fs-read',
+  '--allow-fs-write',
+  '-r',
+  '--require',
+  '--import',
+  '--loader',
+  '--experimental-loader',
+  '--env-file',
+  '--env-file-if-exists',
+]);
+
+async function defaultExecProbe(cmd, args, { env, timeoutMs = 5000, signal } = {}) {
+  try {
+    const { stdout = '', stderr = '' } = await execFileAsync(cmd, args, {
+      env,
+      timeout: timeoutMs,
+      killSignal: 'SIGKILL',
+      maxBuffer: 256 * 1024,
+      windowsHide: true,
+      signal,
+    });
+    return { code: 0, stdout: String(stdout), stderr: String(stderr) };
+  } catch (error) {
+    return {
+      code: Number.isInteger(error?.code) ? error.code : 1,
+      stdout: String(error?.stdout ?? ''),
+      stderr: String(error?.stderr ?? error?.message ?? ''),
+      error,
+    };
+  }
+}
+
+async function defaultReadText(filePath) {
+  try {
+    return await readFile(filePath, 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+async function defaultGroups(execProbe) {
+  const res = await execProbe('id', ['-Gn'], { timeoutMs: 2000 });
+  if (res.code !== 0) return [];
+  return res.stdout.trim().split(/\s+/).filter(Boolean);
+}
+
+function cleanHostProbeEnv(processEnv = process.env) {
+  const out = {};
+  for (const key of ['PATH', 'Path', 'HOME', 'USER', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS', 'DOCKER_HOST', 'SystemRoot', 'WINDIR']) {
+    if (processEnv[key] !== undefined) out[key] = processEnv[key];
+  }
+  return out;
+}
+
+export function buildMinimalSandboxEnv({
+  laneDir = '/lane',
+  homeDir = '/lane/home',
+  pathValue = '/usr/local/bin:/usr/bin:/bin',
+  platform = process.platform,
+  processEnv = process.env,
+  includeLaneRoot = true,
+} = {}) {
+  const env = {
+    PATH: pathValue,
+    HOME: homeDir,
+    LANG: 'C.UTF-8',
+    NODE_NO_WARNINGS: '1',
+  };
+  if (includeLaneRoot && laneDir) env.LANE_ROOT = laneDir;
+  if (platform === 'win32') {
+    const sysRoot = processEnv?.SystemRoot || processEnv?.SYSTEMROOT;
+    if (sysRoot) env.SystemRoot = sysRoot;
+  }
+  return env;
+}
+
+export function toWslPath(inputPath) {
+  if (typeof inputPath !== 'string' || !inputPath) return inputPath;
+  if (inputPath.startsWith('/')) return inputPath;
+  const normalized = win32.normalize(inputPath);
+  const match = /^([A-Za-z]):[\\/](.*)$/.exec(normalized);
+  if (!match) return normalized.replaceAll('\\', '/');
+  const drive = match[1].toLowerCase();
+  const rest = match[2].replaceAll('\\', '/');
+  return rest ? posix.join('/mnt', drive, rest) : posix.join('/mnt', drive);
+}
+
+function assertSafeMountPath(value, label) {
+  if (!value) return;
+  if (typeof value !== 'string' || value.includes('\0') || /docker\.sock/i.test(value)) {
+    throw new Error(`WORKSPACE_SANDBOX_UNSAFE_MOUNT: unsafe ${label} mount "${value}"`);
+  }
+}
+
+export function assertSafeNodeArgs(args = []) {
+  for (const arg of args) {
+    if (typeof arg !== 'string' || arg.includes('\0')) {
+      throw new TypeError('node args must be NUL-free strings');
+    }
+    const flag = arg.split('=')[0];
+    if (FORBIDDEN_NODE_FLAGS.has(flag) || flag.startsWith('--allow-')) {
+      throw new Error(`WORKSPACE_SANDBOX_UNSAFE_FLAG: disallowed node flag "${flag}" in weak-node-permission mode`);
+    }
+  }
+}
+
+function isPodmanRootless(stdout) {
+  if (/rootless\s*:\s*true/i.test(stdout)) return true;
+  if (/rootless\s*:\s*false/i.test(stdout)) return false;
+  return undefined;
+}
+
+function isDockerRootless(stdout) {
+  return /rootless/i.test(stdout) && (/Security Options:[\s\S]*rootless/i.test(stdout) || /Context:\s*rootless/i.test(stdout));
+}
+
+function bwrapRootBindings(nodePath) {
+  const binds = ['--ro-bind', '/usr', '/usr'];
+  for (const dir of ['/bin', '/lib', '/lib64']) {
+    try {
+      const st = lstatSync(dir);
+      if (st.isSymbolicLink()) {
+        binds.push('--symlink', `usr${dir}`, dir);
+      } else {
+        binds.push('--ro-bind', dir, dir);
+      }
+    } catch {
+      // Optional multilib directory (e.g. /lib64) may be absent.
+    }
+  }
+  binds.push('--ro-bind-try', '/etc/ld.so.cache', '/etc/ld.so.cache');
+  binds.push('--ro-bind-try', '/etc/alternatives', '/etc/alternatives');
+  if (nodePath && isAbsolute(nodePath)) {
+    const nodeDir = dirname(resolve(nodePath));
+    if (!nodeDir.startsWith('/usr/') && nodeDir !== '/usr' && !nodeDir.startsWith('/bin/')) {
+      binds.push('--ro-bind-try', nodeDir, nodeDir);
+    }
+  }
+  return binds;
+}
+
+export async function detectSandboxEngines(options = {}) {
+  const {
+    platform = process.platform,
+    processEnv = process.env,
+    nodePath = process.execPath,
+    execProbe = defaultExecProbe,
+    findExec,
+    readFileFn = defaultReadText,
+    groupsFn,
+    systemdRun,
+    probeTimeoutMs = 5000,
+    signal,
+  } = options;
+
+  const probeEnv = cleanHostProbeEnv(processEnv);
+  const resolveExec = findExec ?? (platform === process.platform
+    ? (name, env, sig) => findExecutable(name, env, false, sig)
+    : (options.execProbe ? async name => name : async () => null));
+
+  const engines = {};
+
+  // Tier A: rootless Podman (preferred) -> Docker
+  const podmanPath = await resolveExec('podman', processEnv, signal);
+  if (!podmanPath) {
+    engines.podman = {
+      engine: 'podman',
+      tier: 'A',
+      available: false,
+      isolation: 'container',
+      isTrueSandbox: true,
+      reason: 'podman binary not found in PATH',
+      remediation: 'Install rootless Podman (e.g. `sudo apt install podman`) for Tier A container isolation.',
+    };
+  } else {
+    const res = await execProbe(podmanPath, ['info'], { env: probeEnv, timeoutMs: probeTimeoutMs, signal });
+    if (res.code === 0) {
+      engines.podman = {
+        engine: 'podman',
+        tier: 'A',
+        available: true,
+        executable: podmanPath,
+        rootless: isPodmanRootless(res.stdout) ?? true,
+        isolation: 'container',
+        isTrueSandbox: true,
+        networkModes: ['none'],
+      };
+    } else {
+      const detail = (res.stderr || res.stdout || 'podman info failed').trim();
+      engines.podman = {
+        engine: 'podman',
+        tier: 'A',
+        available: false,
+        executable: podmanPath,
+        isolation: 'container',
+        isTrueSandbox: true,
+        reason: `podman daemon/runtime probe failed: ${detail}`,
+        remediation: 'Ensure rootless Podman user session and subuid/subgid mappings are configured (`podman info`).',
+      };
+    }
+  }
+
+  const dockerName = platform === 'win32' ? 'docker.exe' : 'docker';
+  const dockerPath = await resolveExec(dockerName, processEnv, signal);
+  const groups = platform === 'linux'
+    ? await (groupsFn ? groupsFn() : defaultGroups(execProbe))
+    : [];
+  const inDockerGroup = groups.includes('docker');
+
+  if (!dockerPath) {
+    engines.docker = {
+      engine: 'docker',
+      tier: 'A',
+      available: false,
+      isolation: 'container',
+      isTrueSandbox: true,
+      dockerGroupEquivalentToRoot: inDockerGroup,
+      reason: `${dockerName} binary not found in PATH`,
+      remediation: 'Install rootless Podman or Docker for Tier A container isolation.',
+    };
+  } else {
+    const res = await execProbe(dockerPath, ['info'], { env: probeEnv, timeoutMs: probeTimeoutMs, signal });
+    const rootless = res.code === 0 ? isDockerRootless(res.stdout) : false;
+    const dockerGroupEquivalentToRoot = Boolean(inDockerGroup && !rootless);
+    if (res.code === 0) {
+      engines.docker = {
+        engine: 'docker',
+        tier: 'A',
+        available: true,
+        executable: dockerPath,
+        rootless,
+        dockerGroupEquivalentToRoot,
+        isolation: 'container',
+        isTrueSandbox: true,
+        networkModes: ['none'],
+        ...(dockerGroupEquivalentToRoot && {
+          securityNote: 'User belongs to the docker group (equivalent to host root access); prefer rootless Podman or rootless Docker.',
+        }),
+      };
+    } else {
+      const detail = (res.stderr || res.stdout || 'docker info failed').trim();
+      const sockDenied = /permission denied.*docker\.sock|connect: permission denied/i.test(detail);
+      engines.docker = {
+        engine: 'docker',
+        tier: 'A',
+        available: false,
+        executable: dockerPath,
+        dockerGroupEquivalentToRoot,
+        isolation: 'container',
+        isTrueSandbox: true,
+        reason: `docker daemon unreachable: ${detail}`,
+        remediation: sockDenied
+          ? 'Docker socket permission denied. Prefer rootless Podman or rootless Docker (note: adding user to the `docker` group is equivalent to granting host root).'
+          : 'Start the Docker daemon (or prefer rootless Podman) and verify `docker info` succeeds.',
+      };
+    }
+  }
+
+  // Tier B-Linux: bubblewrap (bwrap) with real smoke probe
+  if (platform === 'linux') {
+    const apparmorRaw = await readFileFn('/proc/sys/kernel/apparmor_restrict_unprivileged_userns');
+    const apparmorRestricted = apparmorRaw?.trim() === '1';
+    const bwrapPath = await resolveExec('bwrap', processEnv, signal);
+    if (!bwrapPath) {
+      engines.bwrap = {
+        engine: 'bwrap',
+        tier: 'B-Linux',
+        available: false,
+        isolation: 'namespace',
+        isTrueSandbox: true,
+        apparmorRestricted,
+        reason: 'bwrap (bubblewrap) binary not found in PATH',
+        remediation: 'Install bubblewrap (`sudo apt install bubblewrap`) for Tier B-Linux namespace isolation.',
+      };
+    } else {
+      const res = await execProbe(bwrapPath, [...BWRAP_PROBE_ARGS], {
+        env: probeEnv,
+        timeoutMs: probeTimeoutMs,
+        signal,
+      });
+      if (res.code === 0) {
+        const systemdInfo = systemdRun === undefined ? await findSystemdRun() : (systemdRun || {});
+        engines.bwrap = {
+          engine: 'bwrap',
+          tier: 'B-Linux',
+          available: true,
+          executable: bwrapPath,
+          isolation: 'namespace',
+          isTrueSandbox: true,
+          apparmorRestricted: false,
+          networkModes: ['none'],
+          ...(systemdInfo?.systemdRunPath ? { systemdRun: systemdInfo } : {}),
+        };
+      } else {
+        const detail = (res.stderr || res.stdout || 'bwrap smoke probe failed').trim();
+        const usernsBlocked = apparmorRestricted || /RTM_NEWADDR|Operation not permitted|uid map|Permission denied|userns/i.test(detail);
+        engines.bwrap = {
+          engine: 'bwrap',
+          tier: 'B-Linux',
+          available: false,
+          executable: bwrapPath,
+          isolation: 'namespace',
+          isTrueSandbox: true,
+          apparmorRestricted: usernsBlocked,
+          reason: usernsBlocked
+            ? `bwrap blocked by unprivileged userns/AppArmor restriction (apparmor_restrict_unprivileged_userns=${apparmorRaw?.trim() ?? 'unknown'}): ${detail}`
+            : `bwrap smoke probe failed: ${detail}`,
+          remediation: usernsBlocked
+            ? 'Configure a targeted AppArmor profile allowing userns for /usr/bin/bwrap on Ubuntu 23.10+, or install rootless Podman.'
+            : 'Verify `bwrap --ro-bind / / --dev /dev --proc /proc --unshare-all /bin/true` succeeds for this user.',
+        };
+      }
+    }
+  } else {
+    engines.bwrap = {
+      engine: 'bwrap',
+      tier: 'B-Linux',
+      available: false,
+      isolation: 'namespace',
+      isTrueSandbox: true,
+      reason: `bwrap is only available on linux hosts (current platform: ${platform})`,
+      remediation: platform === 'win32' ? 'On Windows, use WSL2 + bwrap (`wsl-bwrap`) or rootless Podman/Docker.' : 'Run on Linux.',
+    };
+  }
+
+  // Tier B-Win: WSL2 + bwrap
+  if (platform === 'win32') {
+    const wslPath = await resolveExec('wsl.exe', processEnv, signal);
+    if (!wslPath) {
+      engines['wsl-bwrap'] = {
+        engine: 'wsl-bwrap',
+        tier: 'B-Win',
+        available: false,
+        isolation: 'namespace',
+        isTrueSandbox: true,
+        reason: 'wsl.exe not found on Windows host',
+        remediation: 'Install WSL2 (`wsl --install`) and bubblewrap inside WSL (`sudo apt install bubblewrap`). Native AppContainer is planned for v2.6.',
+      };
+    } else {
+      const res = await execProbe(wslPath, ['--exec', 'bwrap', ...BWRAP_PROBE_ARGS], {
+        env: probeEnv,
+        timeoutMs: probeTimeoutMs,
+        signal,
+      });
+      if (res.code === 0) {
+        engines['wsl-bwrap'] = {
+          engine: 'wsl-bwrap',
+          tier: 'B-Win',
+          available: true,
+          executable: wslPath,
+          isolation: 'namespace',
+          isTrueSandbox: true,
+          networkModes: ['none'],
+          note: 'Native AppContainer isolation is deferred to v2.6; using WSL2 + bwrap.',
+        };
+      } else {
+        const detail = (res.stderr || res.stdout || 'wsl bwrap probe failed').trim();
+        engines['wsl-bwrap'] = {
+          engine: 'wsl-bwrap',
+          tier: 'B-Win',
+          available: false,
+          executable: wslPath,
+          isolation: 'namespace',
+          isTrueSandbox: true,
+          reason: `WSL2 bwrap probe failed: ${detail}`,
+          remediation: 'Ensure a default WSL2 Linux distro is installed and install bubblewrap inside it (`sudo apt install bubblewrap`). Native AppContainer is deferred to v2.6.',
+        };
+      }
+    }
+  } else {
+    engines['wsl-bwrap'] = {
+      engine: 'wsl-bwrap',
+      tier: 'B-Win',
+      available: false,
+      isolation: 'namespace',
+      isTrueSandbox: true,
+      reason: `wsl-bwrap is only applicable on win32 hosts (current platform: ${platform})`,
+      remediation: 'Use podman, docker, or bwrap on Linux.',
+    };
+  }
+
+  // Tier C: honest weak fallback (Node --permission without child_process)
+  engines['weak-node-permission'] = {
+    engine: 'weak-node-permission',
+    tier: 'C',
+    available: true,
+    executable: nodePath,
+    isolation: 'weak',
+    isTrueSandbox: false,
+    childProcessAllowed: false,
+    networkModes: ['host-not-blocked'],
+    reason: 'Weak fallback only: Node.js --permission restricts FS paths and disables child_process, but does not isolate network or protect against malicious native code.',
+    remediation: platform === 'win32'
+      ? 'Install WSL2 + bwrap or Podman/Docker Desktop for true OS sandboxing.'
+      : 'Install rootless Podman or fix bwrap userns/AppArmor permissions for true OS sandboxing.',
+  };
+
+  const priority = ['podman', 'docker', 'bwrap', 'wsl-bwrap', 'weak-node-permission'];
+  const ordered = priority.map(name => engines[name]);
+  const recommended = ordered.find(item => item.available) ?? engines['weak-node-permission'];
+  const strongAvailable = ordered.some(item => item.available && item.isTrueSandbox);
+  const diagnostics = ordered
+    .filter(item => !item.available && (platform === 'win32' ? item.tier !== 'B-Linux' : item.tier !== 'B-Win'))
+    .map(item => `${item.engine} (Tier ${item.tier}): ${item.reason} -> ${item.remediation}`);
+
+  return {
+    platform,
+    engines,
+    ordered,
+    recommended,
+    strongAvailable,
+    diagnostics,
+    nativeAppContainer: {
+      available: false,
+      plannedVersion: 'v2.6',
+      note: 'Native Windows AppContainer + Job Object isolation is deferred to v2.6; use WSL2 + bwrap or Podman/Docker on win32.',
+    },
+  };
+}
+
+export function selectSandboxEngine(probeResult, {
+  preferredEngine = 'auto',
+  allowWeakSandbox = false,
+  allowWeakFallback = false,
+  profile = 'public',
+} = {}) {
+  const allowWeak = allowWeakSandbox === true || allowWeakFallback === true;
+  const diagText = probeResult.diagnostics?.length ? ` Diagnostics: ${probeResult.diagnostics.join(' | ')}` : '';
+  const requested = preferredEngine === 'weak' ? 'weak-node-permission' : (preferredEngine || 'auto');
+
+  if (requested !== 'auto') {
+    const candidate = probeResult.engines?.[requested];
+    if (!candidate) {
+      throw new Error(`WORKSPACE_SANDBOX_UNAVAILABLE: unknown sandbox engine "${preferredEngine}".`);
+    }
+    if (!candidate.available) {
+      throw new Error(`WORKSPACE_SANDBOX_UNAVAILABLE: ${candidate.engine} is unavailable (${candidate.reason}). ${candidate.remediation}`);
+    }
+    if (!candidate.isTrueSandbox && !allowWeak) {
+      throw new Error(
+        `WORKSPACE_SANDBOX_UNAVAILABLE: ${candidate.engine} provides weak isolation only (profile=${profile}); set allowWeakSandbox/allowWeakFallback=true to explicitly opt in.${diagText}`,
+      );
+    }
+    return candidate;
+  }
+
+  const strong = probeResult.ordered.find(item => item.available && item.isTrueSandbox);
+  if (strong) return strong;
+  if (allowWeak) return probeResult.engines['weak-node-permission'];
+
+  throw new Error(
+    `WORKSPACE_SANDBOX_UNAVAILABLE: no OS sandbox engine (podman/docker/bwrap${probeResult.platform === 'win32' ? '/wsl-bwrap' : ''}) is available (profile=${profile}); refusing unsandboxed or weak execution without explicit allowWeakSandbox/allowWeakFallback opt-in.${diagText}`,
+  );
+}
+
+export function buildSandboxSpawnSpec(engineOrName, spec = {}) {
+  const engine = typeof engineOrName === 'string'
+    ? { engine: engineOrName === 'weak' ? 'weak-node-permission' : engineOrName, tier: SANDBOX_TIERS[engineOrName === 'weak' ? 'weak-node-permission' : engineOrName] }
+    : engineOrName;
+  if (!engine?.engine) throw new TypeError('engine is required');
+
+  const {
+    laneDir,
+    homeDir,
+    runnerPath,
+    command,
+    args = [],
+    image = process.env.CORTICO_WSE_SANDBOX_IMAGE || DEFAULT_SANDBOX_IMAGE,
+    memory = '1g',
+    pidsLimit = 128,
+    tmpfsSize = '128m',
+    network = 'none',
+    nodePath = process.execPath,
+    platform = process.platform,
+    useSystemdScope = false,
+    laneLabel,
+    extraRoBinds = [],
+    processEnv = process.env,
+  } = spec;
+
+  if (typeof laneDir !== 'string' || !laneDir) throw new TypeError('laneDir is required');
+  if (network !== 'none') {
+    throw new Error(`WORKSPACE_LANE_NETWORK_DENIED: sandbox network "${network}" is not permitted in v2.5.0 (only "none")`);
+  }
+
+  assertSafeMountPath(laneDir, 'laneDir');
+  assertSafeMountPath(homeDir, 'homeDir');
+  assertSafeMountPath(runnerPath, 'runnerPath');
+  for (const bind of extraRoBinds) assertSafeMountPath(bind, 'extraRoBind');
+
+  const runnerInSandbox = '/opt/cortico/lane-runner.mjs';
+
+  if (engine.engine === 'podman' || engine.engine === 'docker') {
+    const executable = engine.executable || engine.engine;
+    const containerHome = homeDir ? '/lane-home' : '/lane/home';
+    const innerCmd = runnerPath
+      ? ['node', runnerInSandbox, '--root', '/lane']
+      : [command || 'node', ...args];
+    const spawnArgs = [
+      'run', '--rm', '-i',
+      '--network', 'none',
+      '--read-only',
+      '--cap-drop', 'ALL',
+      '--security-opt', 'no-new-privileges',
+      '--pids-limit', String(pidsLimit),
+      '--memory', String(memory),
+      '--tmpfs', `/tmp:rw,noexec,nosuid,size=${tmpfsSize}`,
+      '-v', `${laneDir}:/lane:rw`,
+      ...(homeDir ? ['-v', `${homeDir}:/lane-home:rw`] : []),
+      ...(runnerPath ? ['-v', `${runnerPath}:${runnerInSandbox}:ro`] : []),
+      ...extraRoBinds.flatMap(p => ['-v', `${p}:${p}:ro`]),
+      '-e', `PATH=${CONTAINER_PATH}`,
+      '-e', `HOME=${containerHome}`,
+      '-e', 'LANG=C.UTF-8',
+      '-e', 'NODE_NO_WARNINGS=1',
+      '-e', 'LANE_ROOT=/lane',
+      ...(laneLabel ? ['--label', `cortico.lane=${laneLabel}`, '--name', `cortico-lane-${laneLabel}`] : []),
+      '-w', '/lane',
+      image,
+      ...innerCmd,
+    ];
+    return {
+      engine: engine.engine,
+      tier: 'A',
+      isolation: 'container',
+      isTrueSandbox: true,
+      network: 'none',
+      ...(laneLabel && { containerName: `cortico-lane-${laneLabel}` }),
+      ...(engine.dockerGroupEquivalentToRoot !== undefined && {
+        dockerGroupEquivalentToRoot: engine.dockerGroupEquivalentToRoot,
+      }),
+      command: executable,
+      args: spawnArgs,
+      env: cleanHostProbeEnv(processEnv),
+      cwd: laneDir,
+    };
+  }
+
+  if (engine.engine === 'bwrap') {
+    const bwrapExe = engine.executable || 'bwrap';
+    const bwrapHome = homeDir ? '/lane-home' : '/lane/home';
+    const extraPath = nodePath && isAbsolute(nodePath) ? `${dirname(resolve(nodePath))}:` : '';
+    const innerCmd = runnerPath
+      ? [nodePath, runnerInSandbox, '--root', '/lane']
+      : [command || nodePath, ...args];
+    const bwrapArgs = [
+      '--unshare-all',
+      '--die-with-parent',
+      '--clearenv',
+      '--setenv', 'PATH', `${extraPath}/usr/local/bin:/usr/bin:/bin`,
+      '--setenv', 'HOME', bwrapHome,
+      '--setenv', 'LANG', 'C.UTF-8',
+      '--setenv', 'NODE_NO_WARNINGS', '1',
+      '--setenv', 'LANE_ROOT', '/lane',
+      ...bwrapRootBindings(nodePath),
+      '--dev', '/dev',
+      '--proc', '/proc',
+      '--tmpfs', '/tmp',
+      ...(runnerPath ? ['--ro-bind', runnerPath, runnerInSandbox] : []),
+      ...extraRoBinds.flatMap(p => ['--ro-bind', p, p]),
+      '--bind', laneDir, '/lane',
+      ...(homeDir ? ['--bind', homeDir, '/lane-home'] : []),
+      '--chdir', '/lane',
+      '--',
+      ...innerCmd,
+    ];
+    const scopePath = useSystemdScope ? engine.systemdRun?.systemdRunPath : '';
+    const finalCmd = scopePath || bwrapExe;
+    const finalArgs = scopePath
+      ? [
+          '--user', '--scope', '--quiet',
+          ...(laneLabel ? [`--unit=cortico-lane-${laneLabel}`] : []),
+          '-p', 'MemoryMax=1G',
+          '-p', 'TasksMax=128',
+          '--', bwrapExe, ...bwrapArgs,
+        ]
+      : bwrapArgs;
+    return {
+      engine: 'bwrap',
+      tier: 'B-Linux',
+      isolation: 'namespace',
+      isTrueSandbox: true,
+      network: 'none',
+      command: finalCmd,
+      args: finalArgs,
+      env: cleanHostProbeEnv(processEnv),
+      cwd: laneDir,
+    };
+  }
+
+  if (engine.engine === 'wsl-bwrap') {
+    const wslExe = engine.executable || 'wsl.exe';
+    const wslLane = toWslPath(laneDir);
+    const wslHome = homeDir ? toWslPath(homeDir) : '';
+    const wslRunner = runnerPath ? toWslPath(runnerPath) : '';
+    const innerCmd = runnerPath
+      ? ['node', runnerInSandbox, '--root', '/lane']
+      : [command || 'node', ...args];
+    const wslBwrapArgs = [
+      '--exec', 'bwrap',
+      '--unshare-all',
+      '--die-with-parent',
+      '--clearenv',
+      '--setenv', 'PATH', '/usr/local/bin:/usr/bin:/bin',
+      '--setenv', 'HOME', wslHome ? '/lane-home' : '/lane/home',
+      '--setenv', 'LANG', 'C.UTF-8',
+      '--setenv', 'NODE_NO_WARNINGS', '1',
+      '--setenv', 'LANE_ROOT', '/lane',
+      '--ro-bind', '/usr', '/usr',
+      '--ro-bind-try', '/bin', '/bin',
+      '--ro-bind-try', '/lib', '/lib',
+      '--ro-bind-try', '/lib64', '/lib64',
+      '--ro-bind-try', '/etc/ld.so.cache', '/etc/ld.so.cache',
+      '--dev', '/dev',
+      '--proc', '/proc',
+      '--tmpfs', '/tmp',
+      ...(wslRunner ? ['--ro-bind', wslRunner, runnerInSandbox] : []),
+      ...extraRoBinds.flatMap(p => ['--ro-bind', toWslPath(p), toWslPath(p)]),
+      '--bind', wslLane, '/lane',
+      ...(wslHome ? ['--bind', wslHome, '/lane-home'] : []),
+      '--chdir', '/lane',
+      '--',
+      ...innerCmd,
+    ];
+    return {
+      engine: 'wsl-bwrap',
+      tier: 'B-Win',
+      isolation: 'namespace',
+      isTrueSandbox: true,
+      network: 'none',
+      command: wslExe,
+      args: wslBwrapArgs,
+      env: cleanHostProbeEnv(processEnv),
+      cwd: laneDir,
+    };
+  }
+
+  if (engine.engine === 'weak-node-permission') {
+    const exe = engine.executable || nodePath;
+    if (!runnerPath && command && command !== nodePath && !/(?:^|[\\/])node(?:\.exe)?$/i.test(command)) {
+      throw new Error(
+        `WORKSPACE_SANDBOX_RUN_RESTRICTED: weak-node-permission only permits Node.js scripts without child_process (got "${command}").`,
+      );
+    }
+    if (!runnerPath) assertSafeNodeArgs(args);
+
+    const fsRead = [laneDir, ...(homeDir ? [homeDir] : []), ...extraRoBinds];
+    const fsWrite = [laneDir, ...(homeDir ? [homeDir] : [])];
+    const spawnArgs = [
+      '--permission',
+      ...fsRead.map(p => `--allow-fs-read=${p}`),
+      ...fsWrite.map(p => `--allow-fs-write=${p}`),
+      ...(runnerPath ? [runnerPath, '--root', laneDir, '--mode', 'weak'] : args),
+    ];
+    const cleanEnv = buildMinimalSandboxEnv({
+      laneDir,
+      homeDir: homeDir || join(laneDir, 'home'),
+      pathValue: dirname(resolve(exe)),
+      platform,
+      processEnv,
+    });
+    return {
+      engine: 'weak-node-permission',
+      tier: 'C',
+      isolation: 'weak',
+      isTrueSandbox: false,
+      childProcessAllowed: false,
+      network: 'host-not-blocked',
+      command: exe,
+      args: spawnArgs,
+      env: cleanEnv,
+      cwd: laneDir,
+    };
+  }
+
+  throw new Error(`WORKSPACE_SANDBOX_UNAVAILABLE: unsupported engine "${engine.engine}"`);
+}
