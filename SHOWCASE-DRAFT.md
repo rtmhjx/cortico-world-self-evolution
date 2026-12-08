@@ -6,7 +6,7 @@
 
 ### Project name / 作品名称
 
-`自我进化 / Self Evolution（cortico-world-self-evolution v2.2.0）`
+`自我进化 / Self Evolution（cortico-world-self-evolution v2.5.0）`
 
 ### Link / 链接
 
@@ -19,7 +19,7 @@
 
 ### What it is and how to use it / 是什么、怎么装、怎么用
 
-**收起多余的零碎扩展，把注意力还给模型。** 让 Cortico / Coopanion 桌宠真正长出手脚、走向 Super Agent 的纯零依赖自我进化底座 World（AGPL-3.0-or-later，兼容 Linux 与 Windows）：默认以自身工作区（`workspace-write`）安全起步，开箱暴露 3 个工作区受限文件工具（`workspace_read` / `workspace_write` / `workspace_edit`），支持带 `version` 校验的原子批改与内置防呆 `SKILL.md`；在 WebUI 按需手动切换 `danger-full-access` 并开启 `allowExecute` 后解锁完整工作区与 `workspace_run` / `workspace_job`（SQLite 锁持久化异步后台作业与 `workspace.job` 完工唤醒），再开启 `allowSubagent` 还可通过 `workspace_subagent` 在独立 Git worktree 中异步调度本机编码 CLI（Codex / Claude Code / OpenCode / Gemini CLI / 自定义命令），完工由 `workspace.subagent` 唤醒主会话验收交接并安全清理 worktree。
+**收起多余的零碎扩展，把注意力还给模型。** 让 Cortico / Coopanion 桌宠真正长出手脚、走向 Super Agent 的纯零依赖自我进化底座 World（Node.js 24+，AGPL-3.0-or-later，兼容 Linux 与 Windows）：默认以独立工作区（`workspace-write` + `<dataDir>/workspace`）和部署/Memory 读写护栏安全起步，内置编译期双 Profile 策略内核与敏感日志脱敏，开箱暴露 3 个工作区受限文件工具（`workspace_read` / `workspace_write` / `workspace_edit`）及防呆 `SKILL.md`；在 WebUI 按需手动开启 `allowExecute` 后解锁 `workspace_run` / `workspace_job`（SQLite 锁持久化异步后台作业与 `workspace.job` 完工唤醒），再开启 `allowSubagent` 可在独立 Git worktree 或零凭据分层 OS 沙箱支线（Podman / Docker / bwrap / WSL2 + 纯人工 `bundleHash` Apply Gate）中异步派发任务，同时支持可选本地沉淀技能（`allowSkills` + `requireSkillApproval` 双文件 SHA-256 审批，零新增工具）。
 
 在扩展市场搜索 `cortico-world-self-evolution`（「自我进化」）或执行 `pnpm add cortico-world-self-evolution` 安装，在 WebUI「World → 自我进化」或 `config.json` 启用 `worlds.workspace` 即可使用。
 

@@ -2,7 +2,7 @@
 
 All notable changes to `cortico-world-self-evolution` are documented in this file.
 
-## [2.5.0] - 2026-12-08
+## [2.5.0] - 2026-12-09
 
 ### Added
 - **Tiered sandbox engine probing & command builder (`src/sandbox/engines.mjs`)**: Zero-dependency `detectSandboxEngines()` and `buildSandboxSpawnSpec()` across Tier A (rootless Podman preferred, then Docker with `--rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --pids-limit 128 --memory 1g --tmpfs /tmp:rw,noexec,nosuid,size=128m`, never mounting `docker.sock`, flagging `dockerGroupEquivalentToRoot`), Tier B-Linux (`bwrap` with real smoke probe and Ubuntu AppArmor `apparmor_restrict_unprivileged_userns` diagnostics + optional `systemd-run --user --scope`), Tier B-Win (`wsl.exe --exec bwrap`, documenting native AppContainer as v2.6), and Tier C (`weak-node-permission` running `node --permission` without `child_process`, honestly labeled `isolation: 'weak'`, `isTrueSandbox: false`, refused by default unless `allowWeakSandbox` / `allowWeakFallback` is opted in).
@@ -13,6 +13,10 @@ All notable changes to `cortico-world-self-evolution` are documented in this fil
 ### Changed
 - **LLM surface kept at 0 new tools (`src/tool-specs.mjs`, `src/runtime/subagents.mjs`, `src/runtime/index.mjs`)**: Extended `workspace_subagent` (`sandbox`, `sandboxNetwork: 'none'`, `tests`) and `workspace_job` (`laneId`, `status` / `discard`) while keeping strictly 5/6 tool names, `cortico.api = 6`, and never exposing `apply` to LLM tools.
 - **Config, WebUI & package metadata (`src/config.mjs`, `src/web-ui.mjs`, `package.json`)**: Added `sandboxEngine`, `allowWeakSandbox`, and `laneTtlMs` to `defaults()` and the bilingual `world:workspace:sandbox` WebUI group; registered `"bin": { "cortico-wse": "./bin/cortico-wse.mjs" }`.
+
+### Security
+- **Red-team hardening for sandbox lanes (`src/sandbox/`)**: Isolated `generateLaneBundle()` onto a host-owned read-only `baseline.git` and temporary clean `GIT_DIR` (`core.hooksPath=/dev/null`, `core.fsmonitor=false`, `diff.external=false`, `--no-ext-diff --no-textconv`) to eliminate sandbox `.git/config` `filter.clean` host RCE; tightened `engines.mjs` mount/image/tmpfs/memory/pids/Node-flag validation; expanded `lane-runner.mjs` credential rejection (`github_pat_`, `xox[baprs]-`, `ASIA`, `AWS_*`) and segment-wise `lstat` symlink blocking; hardened `apply-gate.mjs` diff header parsing (quoted paths with tab-separated timestamps, multi-space `diff --git` splitting, `120000` symlink index detection), parent-directory symlink checks in `snapshot.mjs`/`bundle.mjs`, and concurrent `creatingLanes` orphan-cleanup protection.
+- **Skills, policy, redaction & path hardening**: `requireSkillApproval` now SHA-256 pins both `SKILL.md` and declared `entry` scripts; `unbound` startup self-check covers `danger-full-access`; `redact.mjs` / `command-jobs.mjs` / `job-store.mjs` strip unquoted inline `#` comments in `.env` and redact persisted `result.output` / `outputTail`; `paths.mjs` rejects Win32 extended device prefixes (`\\?\`, `//./`, `//?/`) and space-before-extension reserved names (`CON .txt`); narrowed `packageDir` read exemption strictly to built-in `skills/workspace/SKILL.md`; expanded `SECURITY.md` with untrusted social-text threat model and `Validation before promotion` guidance.
 
 ## [2.4.0] - 2026-12-08
 

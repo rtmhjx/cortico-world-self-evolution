@@ -26,12 +26,12 @@
 
 1. **`workspace-write`（默认安全起步模式）**：默认启用。`root` 留空时默认使用 `<dataDir>/workspace`（无 `dataDir` 时才回退 `botDir`），并在启动时自动创建；显式配置的 `root` 必须已存在。所有文件工具（`workspace_read`、`workspace_write`、`workspace_edit`）及 `workspace_run` / `workspace_subagent` 的 `cwd` 参数，在解析软链接及 open 后二次校验后的真实路径均严格限制在 `root` 内；**且默认关闭 `allowExecute` 与 `allowSubagent`**。注意：**`workspace_run` 与编码子代理子进程没有 OS 沙箱隔离**，仍拥有宿主 OS 账户的完整权限；因此若要在 `workspace-write` 模式下手动开启 `allowExecute: true`，必须同时显式配置 `"unconfinedExecute": true` 确认知晓该边界，否则 `preflight` 会直接拒绝启动。
 2. **`danger-full-access`（手动开启的完整工作区模式）**：需用户在 WebUI 或配置中**手动切换**。等同于运行宿主的**操作系统账户全部权限**，文件工具可读写该账户有权访问的任意路径；再按需开启 `allowExecute: true` 后，`workspace_run` 以该账户完整权限执行任意本机进程与网络访问，无 World 层审批弹窗。`permissions` 数组在此模式下同样生效，可用于收敛暴露的工具子集（如仅 `["read"]` 只读）。即使在此模式下，内建部署护栏与 `public` Profile 约束仍然生效（见下文）。
-3. **部署与 Memory 护栏（`allowDeploymentAccess`，默认 `false`）**：文件工具与命令 `cwd` 默认**不可读写** Memory、`.env`、`config.json`、`providers`、会话数据目录与扩展代码目录（`<botDir>/memory`、`<botDir>/workspace`、`<botDir>/.env`、`<botDir>/config.json`、`<botDir>/providers`、`dataDir`、`packageDir`），命中时返回 `WORKSPACE_DEPLOYMENT_PATH`。当前 `root`、`packageDir` 与 `<jobsDir>/worktrees` 在包含它们的受护根内保持可达；更深的受护根（例如 `memory`）仍然优先。该护栏在启动时定格，修改开关后需重启 World；`TINA_ALLOW_PROTECTED_WRITES` 不能解除它。仅在确需让模型管理部署文件时手动设 `allowDeploymentAccess: true`。
+3. **部署与 Memory 护栏（`allowDeploymentAccess`，默认 `false`）**：文件工具与命令 `cwd` 默认**不可读写** Memory、`.env`、`config.json`、`providers`、会话数据目录与扩展代码目录（`<botDir>/memory`、`<botDir>/workspace`、`<botDir>/.env`、`<botDir>/config.json`、`<botDir>/providers`、`dataDir`、`packageDir`），命中时返回 `WORKSPACE_DEPLOYMENT_PATH`。当前 `root`、`packageDir` 内置手册 `skills/workspace/SKILL.md` 与 `<jobsDir>/worktrees` 在包含它们的受护根内保持可达（`packageDir` 其余文件默认受读写保护）；更深的受护根（例如 `memory`）仍然优先。该护栏在启动时定格，修改开关后需重启 World；`TINA_ALLOW_PROTECTED_WRITES` 不能解除它。仅在确需让模型管理部署文件时手动设 `allowDeploymentAccess: true`。
 4. **编译期双 Profile 策略内核（`src/policy/`）**：
    - 公开包在构建期锁定 `MAX_PROFILE = 'public'`：任何配置或环境变量都**绝不能**升级到 `unbound`；且在 `public` 下，若 `root` 覆盖 `botDir` 会强制禁用 `execute`（每次 `workspace_run` / `workspace_job` / `workspace_subagent` 均实时重检策略）。
-   - 自用包（`cortico-world-self-evolution-unbound`，`private: true`）通过 `node scripts/build-profiles.mjs` 构建，仅认宿主带外信号 `CORTICO_WSE_PROFILE=unbound` 或位于任何可写 `root` 之外的 `CORTICO_WSE_PROFILE_FILE` / `~/.config/cortico-wse/profile.json`；若检测到 `config.json` 或 `packageDir` 落在可写 `root` 内且未被护栏隔离，拒绝以 `unbound` 启动并抛出 `WORKSPACE_UNBOUND_UNSAFE_ROOT`。
+   - 自用包（`cortico-world-self-evolution-unbound`，`private: true`）通过 `node scripts/build-profiles.mjs` 构建，仅认宿主带外信号 `CORTICO_WSE_PROFILE=unbound` 或位于任何可写 `root` 之外的 `CORTICO_WSE_PROFILE_FILE` / `~/.config/cortico-wse/profile.json`；若检测到 `config.json` 或 `packageDir` 可写（落在 `root` 内或处于 `danger-full-access` 下）且未被护栏隔离，拒绝以 `unbound` 启动并抛出 `WORKSPACE_UNBOUND_UNSAFE_ROOT`。
 5. **`protectedPaths` 只是文件工具护栏**：`protectedPaths`（会在启动时 `realpath` 规范化，防止通过软链接绕过）仅拦截 `workspace_write` 与 `workspace_edit` 对受保护目录的写入；**通过 `workspace_run` 或子代理执行的子进程不受 `protectedPaths` 约束**。`packageDir` 在独立于 `botDir` 与 `root` 时会自动加入该列表。
-6. **子进程环境变量继承与脱敏**：子进程默认继承宿主进程环境变量（可能包含各类 API Key / Token），如需剥离敏感变量请配置 `envDenylist`。`preview` 与事件正文在落盘和推送前会按正则（`sk-`/`AKIA`/`ghp_`/`AIza`/JWT/PEM/Bearer）及宿主 `.env` 敏感值精确脱敏，作业输出仍以 `0o600` 落盘保留。
+6. **子进程环境变量继承与脱敏**：子进程默认继承宿主进程环境变量（可能包含各类 API Key / Token），如需剥离敏感变量请配置 `envDenylist`。`preview`、事件正文及落盘的 `result.output` / `outputTail` 在持久化与推送前会按正则（`Bearer`/`sk-`/`ghp_`/`github_pat_`/`AKIA`/`ASIA`/`AIza`/`xox*`/JWT/PEM）及宿主 `.env` 敏感值（自动剥离未加引号的行内 `#` 注释）精确脱敏，作业记录文件以 `0o600` 权限落盘保留。
 7. **存储与文件系统注意事项**：
    - **切勿将 `jobsDir` 放在 NFS / SMB 等网络文件系统上**：后台作业租约依赖 `node:sqlite` 的排他锁，网络盘上的文件锁不可靠。
    - **粗粒度时间戳文件系统**：在 SMB 或部分 NFS 上，若外部程序在毫秒/秒级时间窗内对文件做**同尺寸原地改写**，基于 `dev:ino:size:mtimeNs:ctimeNs` 的 `version` 可能无法检出变化。
@@ -111,7 +111,7 @@ pnpm add cortico-world-self-evolution
 | `allowSkills` | `boolean`（默认 `false`） | 位于 WebUI「本地沉淀技能」组；默认关闭（零磁盘触碰、零提示词追加），开启需具备 `read` 与 `write` 权限（纯自然语言技能无需开启 `allowExecute`） |
 | `skillsDir` | `string`（默认 `""`） | 本地技能目录绝对路径；留空默认 `<root>/skills`；`workspace-write` 模式下必须位于 `root` 内 |
 | `skillsIndexMax` | `integer`（默认 `12`） | 注入环境提示词的技能索引条目上限（`1` ~ `32`，索引列表严格不超过 `1024` 字节） |
-| `requireSkillApproval` | `boolean`（默认 `false`） | 公开部署推荐开启：开启后仅 `approved-skills.json` 中 `SKILL.md` sha256 一致的技能才进入提示词索引，未审批（`pending_review`）或内容被改（`tampered`）的技能将被拦截 |
+| `requireSkillApproval` | `boolean`（默认 `false`） | 公开部署推荐开启：开启后仅 `approved-skills.json` 中 `SKILL.md` 与声明的 `entry` 脚本 SHA-256 均一致的技能才进入提示词索引，未审批（`pending_review`）或内容被改（`tampered`）的技能将被拦截 |
 | `subagentAllowedAgents` | `string` 或 `string[]`（默认包含全部 5 个适配器） | WebUI 填逗号分隔的名称，配置文件也接受字符串数组；`detect` 与 `spawn` 仅使用名单中的适配器，留空禁止全部 |
 | `subagentMaxConcurrent` | `integer`（默认 `3`） | 每个作业目录可同时运行 1–16 个子代理，满额时拒绝新任务 |
 | `subagentDefaultTimeoutMs` | `integer`（默认 `1800000`） | 从后台准备到 CLI 退出的超时，单次可传 `timeoutMs`，范围 100–2147483647 毫秒 |
@@ -198,7 +198,7 @@ node scripts/build-profiles.mjs --verify
    - **Tier A（Podman / Docker）**：优先 rootless Podman；使用 `--rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --pids-limit 128 --memory 1g --tmpfs /tmp:rw,noexec,nosuid,size=128m`，绝不挂载 `docker.sock`；若 Docker 用户处于 `docker` 组则明确告警 `dockerGroupEquivalentToRoot: true`。
    - **Tier B-Linux（`bwrap`）与 Tier B-Win（`wsl-bwrap`）**：通过真实 `--unshare-all --die-with-parent --clearenv` smoke probe 验证可用性；若 Ubuntu AppArmor（`apparmor_restrict_unprivileged_userns=1`）阻断 userns，诚实报告不可用与修复指引（Windows 原生 AppContainer 留待 v2.6）。
    - **Tier C（`weak-node-permission`）**：无容器/bwrap 时默认拒绝（`WORKSPACE_SANDBOX_UNAVAILABLE`）；仅在显式开启 `allowWeakSandbox: true`（或测试传入 `allowWeakFallback: true`）时以 `node --permission --allow-fs-read=<lane> --allow-fs-write=<lane>`（禁用 `child_process`、零宿主 API Key）降级运行，且诚实标注 `isolation: "weak"`、`isTrueSandbox: false`。
-2. **宿主留 LLM、沙箱跑零凭据 `lane-runner.mjs`**：通过 `createTrackedSnapshot()` 导出 tracked 文件到 `<dataDir>/lanes/<laneId>/work/` 并独立 `git init`（`core.hooksPath=/dev/null`）；`lane-runner.mjs` 剔除一切敏感环境变量并通过 NDJSON over stdio 提供受限读写改跑能力。
+2. **宿主留 LLM、沙箱跑零凭据 `lane-runner.mjs`**：通过 `createTrackedSnapshot()` 导出 tracked 文件到 `<dataDir>/lanes/<laneId>/work/`（校验父目录无软链逃逸）并克隆宿主机侧外部只读 `baseline.git`；打包补丁时通过临时干净 `GIT_DIR`（`core.hooksPath=/dev/null`、`core.fsmonitor=false`、`diff.external=false`、`--no-ext-diff --no-textconv`）彻底隔绝沙箱内 `.git/config` 篡改反杀；`lane-runner.mjs` 拒启泄露的各类密钥/Token（`sk-`/`ghp_`/`github_pat_`/`AKIA`/`ASIA`/`xox*`/`Bearer`）并逐段 `lstat` 拦截软链逃逸，通过 NDJSON over stdio 提供受限读写改跑能力。
 3. **证据分层与纯人工 Apply Gate（`bin/cortico-wse.mjs`）**：产物目录 `<dataDir>/lanes/<laneId>/bundle/` 包含 `patch.diff`、`artifacts/`、`evidence.json`（严格区分可信的 `hostVerified` 与不可信的 `sandboxReported`）及确定性 `bundleHash`。**Apply 绝不暴露给 LLM 工具**，仅由人类通过 CLI 或宿主 API 绑定 `bundleHash` 合入：
 
 ```sh
@@ -235,7 +235,7 @@ node bin/cortico-wse.mjs lane discard <laneId> --data-dir <dataDir>
 1. **落草稿（`_draft/<name>/`）**：在得到用户认可后，参照 `_template/` 编写 `SKILL.md`、`run.mjs` 与 `fixtures/sample.json`。`_draft/` 不进提示词索引，也不计入 `skill-usage.json`。
 2. **诚实自测**：依次实跑 `--check`、`--selftest`、`--dry-run`，并用正常输入（`0`）、坏输入（`2`）与缺文件（`3`）覆盖边界分支。
 3. **二次复用**：用新的合成或真实数据再跑一次 `--input`，确认契约与裁量边界稳定。
-4. **转正存档与人工审批（`requireSkillApproval`）**：移至 `<skillsDir>/<name>/` 顶层，重跑 `--selftest` 后在 `<skillsDir>` 执行 `git add && git commit`（首次提交需在本地仓库配置 `git config user.name` 与 `user.email`；宿主未安装 Git 时会静默跳过版本管理）。公开部署推荐同时开启 `requireSkillApproval: true`：仅在 `approved-skills.json` 中记录了与 `SKILL.md` 一致 sha256 的已审批技能才会被注入 `workspace.skills` 索引；未审批（`pending_review`）或内容被修改（`tampered`）的技能会被拦截，阻断模型通过写技能持久化注入提示词。
+4. **转正存档与人工审批（`requireSkillApproval`）**：移至 `<skillsDir>/<name>/` 顶层，重跑 `--selftest` 后在 `<skillsDir>` 执行 `git add && git commit`（首次提交需在本地仓库配置 `git config user.name` 与 `user.email`；宿主未安装 Git 时会静默跳过版本管理）。公开部署推荐同时开启 `requireSkillApproval: true`：仅在 `approved-skills.json` 中记录了与 `SKILL.md` 及声明的 `entry` 脚本 SHA-256 均一致的已审批技能才会被注入 `workspace.skills` 索引；未审批（`pending_review`）或任一文件被修改（`tampered`）的技能会被拦截，阻断模型通过写技能持久化注入提示词（转正前校验准则详见 [SECURITY.md](SECURITY.md#validation-before-promotion)）。
 5. **出错才修与回滚**：平时不主动重构稳定技能；真报错时携带失败证据回 `_draft/` 修补并重跑自测；若提交引入回归，直接 `git revert` 一键恢复。
 
 ### 3. 实战演化范例：把记忆库高频巡检沉淀为两个通用技能
