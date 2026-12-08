@@ -7,12 +7,14 @@ export const ID = 'workspace';
 const toggles = { read: 'allowRead', write: 'allowWrite', execute: 'allowExecute' };
 export const PERMS = Object.keys(toggles);
 export const AGENTS = ['codex', 'claude', 'opencode', 'gemini', 'custom'];
+export const SANDBOX_ENGINES = ['auto', 'podman', 'docker', 'bwrap', 'wsl-bwrap', 'weak'];
 
 export const LIMITS = Object.freeze({
   waitMs: Object.freeze({ min: 0, max: 3_600_000, defaultMax: 600_000, defaultSyncCap: 60_000 }),
   timeoutMs: Object.freeze({ min: 100, max: 2 ** 31 - 1, defaultCommand: 1_800_000, defaultSubagent: 1_800_000 }),
   idleAlertMs: Object.freeze({ min: 100, max: 2 ** 31 - 1, default: 600_000 }),
   subagentConcurrent: Object.freeze({ min: 1, max: 16, default: 3 }),
+  laneTtlMs: Object.freeze({ min: 10_000, max: 7 * 86400_000, default: 3_600_000 }),
   listPageSize: 48,
   maxRetainedJobs: 48,
   maxJobAgeMs: 7 * 86400_000,
@@ -134,6 +136,26 @@ export function subagentSettings({
   };
 }
 
+export function sandboxSettings({
+  sandboxEngine = 'auto',
+  allowWeakSandbox = false,
+  laneTtlMs = LIMITS.laneTtlMs.default,
+} = {}) {
+  if (typeof sandboxEngine !== 'string' || !SANDBOX_ENGINES.includes(sandboxEngine)) {
+    throw new Error(`sandboxEngine must be one of ${SANDBOX_ENGINES.join(', ')}`);
+  }
+  if (typeof allowWeakSandbox !== 'boolean') {
+    throw new Error('allowWeakSandbox must be a boolean');
+  }
+  assertIntRange(
+    laneTtlMs,
+    LIMITS.laneTtlMs,
+    `laneTtlMs must be an integer from ${LIMITS.laneTtlMs.min} to ${LIMITS.laneTtlMs.max}`,
+    Error,
+  );
+  return { sandboxEngine, allowWeakSandbox, laneTtlMs };
+}
+
 export function defaults() {
   return {
     enabled: false, mode: 'workspace-write', root: '', jobsDir: '', maxWaitMs: DEFAULT_WAIT_LIMIT,
@@ -142,6 +164,7 @@ export function defaults() {
     protectedPaths: [], unconfinedExecute: false, loginShell: true, envDenylist: [],
     allowDeploymentAccess: false,
     ...subagentSettings(),
+    ...sandboxSettings(),
     ...skillsSettings(),
   };
 }
@@ -242,6 +265,8 @@ export function settings(ctx) {
   }
 
   const subagents = subagentSettings(cfg);
+  const sandbox = sandboxSettings(cfg);
+  const lanesDir = dataDir ? join(dataDir, 'lanes') : (jobsDir ? join(jobsDir, 'lanes') : '');
   const processEnv = ctx?.processEnv ?? process.env;
   const profileInfo = resolveProfile({
     maxProfile: MAX_PROFILE,
@@ -280,6 +305,7 @@ export function settings(ctx) {
   return {
     mode, unrestricted, permissions, maxWaitMs, defaultTimeoutMs, idleAlertMs,
     protectedPaths: guardedProtectedPaths, loginShell, isolateScope, envDenylist, ...subagents,
+    ...sandbox, lanesDir,
     ...skills, skillsDir, skillApprovalFile,
     unconfinedExecute: cfg.unconfinedExecute,
     root, rootIsDefault, jobsDir, botDir, dataDir, packageDir,

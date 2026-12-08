@@ -1,0 +1,189 @@
+#!/usr/bin/env node
+import { join, resolve } from 'node:path';
+import {
+  detectSandboxEngines,
+  inspectLaneBundle,
+  LaneManager,
+  verifyAndApplyBundle,
+} from '../src/sandbox/index.mjs';
+
+function usage() {
+  return [
+    'cortico-wse - Human-only Sandbox Lane inspection, probe, and Apply Gate CLI',
+    '',
+    'Usage:',
+    '  cortico-wse sandbox probe [--json]',
+    '  cortico-wse lane list [--data-dir <dir>] [--json]',
+    '  cortico-wse lane inspect <laneId> [--data-dir <dir>] [--json]',
+    '  cortico-wse lane apply <laneId> --approve-hash <bundleHash> --target <dir> [--data-dir <dir>] [--confirm-protected] [--allow-mode-change] [--json]',
+    '  cortico-wse lane discard <laneId> [--data-dir <dir>] [--force] [--json]',
+  ].join('\n');
+}
+
+function parseArgs(argv) {
+  const positionals = [];
+  const flags = {};
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '-h' || arg === '--help') { flags.help = true; continue; }
+    if (arg === '--json') { flags.json = true; continue; }
+    if (arg === '--confirm-protected') { flags.confirmProtected = true; continue; }
+    if (arg === '--allow-mode-change') { flags.allowModeChange = true; continue; }
+    if (arg === '--force') { flags.force = true; continue; }
+    if (arg.startsWith('--')) {
+      const eq = arg.indexOf('=');
+      if (eq !== -1) {
+        flags[arg.slice(2, eq)] = arg.slice(eq + 1);
+      } else {
+        const key = arg.slice(2);
+        const next = argv[i + 1];
+        if (next === undefined || next.startsWith('--')) throw new Error(`Missing value for --${key}`);
+        flags[key] = next;
+        i++;
+      }
+      continue;
+    }
+    positionals.push(arg);
+  }
+  return { positionals, flags };
+}
+
+function resolveLanesDir(flags) {
+  if (flags['lanes-dir']) return resolve(flags['lanes-dir']);
+  const dataDir = flags['data-dir'] || process.env.CORTICO_DATA_DIR || join(process.cwd(), '.cortico-wse');
+  return join(resolve(dataDir), 'lanes');
+}
+
+function printOutput(value, asJson, formatter) {
+  if (asJson) {
+    process.stdout.write(JSON.stringify(value, null, 2) + '\n');
+  } else {
+    process.stdout.write(formatter(value) + '\n');
+  }
+}
+
+function formatProbe(res) {
+  const lines = [
+    `Platform: ${res.platform}`,
+    `Strong OS Sandbox Available: ${res.strongAvailable ? 'YES' : 'NO'}`,
+    `Recommended: ${res.recommended.engine} (Tier ${res.recommended.tier}, isolation=${res.recommended.isolation}, isTrueSandbox=${res.recommended.isTrueSandbox})`,
+    '',
+    'Engines:',
+  ];
+  for (const item of res.ordered) {
+    lines.push(`  - ${item.engine} [Tier ${item.tier}]: ${item.available ? 'AVAILABLE' : 'UNAVAILABLE'} | isolation=${item.isolation} | trueSandbox=${item.isTrueSandbox}`);
+    if (item.dockerGroupEquivalentToRoot) {
+      lines.push('    warning: dockerGroupEquivalentToRoot=true (docker group equals host root)');
+    }
+    if (item.reason) lines.push(`    reason: ${item.reason}`);
+    if (item.remediation) lines.push(`    remediation: ${item.remediation}`);
+  }
+  if (res.nativeAppContainer) {
+    lines.push('', `Note: ${res.nativeAppContainer.note}`);
+  }
+  return lines.join('\n');
+}
+
+function formatLaneList(lanes) {
+  if (!lanes.length) return 'No lanes found.';
+  return lanes
+    .map(l => `${l.laneId}  state=${l.state}  engine=${l.engine}(${l.tier}/${l.isolation})  files=${l.changedFileCount}  hash=${l.bundleHash || '-'}`)
+    .join('\n');
+}
+
+function formatLaneInspect(status) {
+  const lines = [
+    `Lane: ${status.laneId}`,
+    `State: ${status.state}`,
+    `Engine: ${status.engine} (Tier ${status.tier}, isolation=${status.isolation}, isTrueSandbox=${status.isTrueSandbox}, network=${status.network})`,
+    `Source Root: ${status.sourceRoot}`,
+    `Bundle Hash: ${status.bundleHash || '(none)'} (valid=${status.bundleValid ?? false})`,
+  ];
+  if (status.hostVerified) {
+    lines.push('', 'Host-Verified Evidence (trusted=true):');
+    lines.push(`  exitCode=${status.hostVerified.exitCode} timedOut=${status.hostVerified.timedOut} durationMs=${status.hostVerified.durationMs}`);
+    if (status.hostVerified.stdoutTail) lines.push(`  stdoutTail: ${status.hostVerified.stdoutTail.trim()}`);
+    if (status.hostVerified.stderrTail) lines.push(`  stderrTail: ${status.hostVerified.stderrTail.trim()}`);
+  }
+  if (status.sandboxReported) {
+    lines.push('', `Sandbox-Reported Summary (trusted=${status.sandboxReported.trusted}):`);
+    lines.push(`  reports=${status.sandboxReported.reports?.length ?? 0}`);
+  }
+  if (status.files) {
+    lines.push('', `Changed Files (${status.files.length}):`);
+    for (const f of status.files) lines.push(`  ${f.status}  ${f.path}  sha256=${f.sha256 || 'null'}`);
+  }
+  if (status.applyCommand) {
+    lines.push('', `Apply Command:\n  ${status.applyCommand}`);
+  }
+  return lines.join('\n');
+}
+
+async function main() {
+  const { positionals, flags } = parseArgs(process.argv.slice(2));
+  if (flags.help || positionals.length === 0) {
+    process.stdout.write(usage() + '\n');
+    return;
+  }
+
+  const [group, action, laneId] = positionals;
+  if (group === 'sandbox' && action === 'probe') {
+    const probe = await detectSandboxEngines();
+    printOutput(probe, flags.json, formatProbe);
+    return;
+  }
+
+  if (group === 'lane') {
+    const lanesDir = resolveLanesDir(flags);
+    const manager = new LaneManager({ lanesDir });
+    if (action === 'list') {
+      const lanes = await manager.listLanes();
+      printOutput(lanes, flags.json, formatLaneList);
+      return;
+    }
+    if (action === 'inspect') {
+      if (!laneId) throw new Error('laneId is required');
+      const status = await manager.getLaneStatus(laneId);
+      printOutput(status, flags.json, formatLaneInspect);
+      return;
+    }
+    if (action === 'apply') {
+      if (!laneId) throw new Error('laneId is required');
+      const approvedBundleHash = flags['approve-hash'];
+      const targetDir = flags.target;
+      if (!approvedBundleHash) throw new Error('WORKSPACE_LANE_APPROVAL_REQUIRED: --approve-hash <bundleHash> is required');
+      if (!targetDir) throw new Error('--target <dir> is required');
+      const dataDir = flags['data-dir'] ? resolve(flags['data-dir']) : undefined;
+      const resolvedTarget = resolve(targetDir);
+      const defaultWorkspace = dataDir ? join(dataDir, 'workspace') : undefined;
+      const guardedExemptPaths = defaultWorkspace && resolvedTarget === defaultWorkspace ? [resolvedTarget] : [];
+      const laneDir = manager.laneDir(laneId);
+      await inspectLaneBundle({ laneDir });
+      const result = await verifyAndApplyBundle({
+        laneDir,
+        targetDir: resolvedTarget,
+        approvedBundleHash,
+        humanApproved: true,
+        confirmProtectedPaths: Boolean(flags.confirmProtected),
+        allowModeChange: Boolean(flags.allowModeChange),
+        guardedPaths: dataDir ? [dataDir] : [],
+        guardedExemptPaths,
+      });
+      printOutput(result, flags.json, r => `Applied lane ${r.laneId} (${r.method}, bundleHash=${r.bundleHash}, files=${r.filesChanged.length})`);
+      return;
+    }
+    if (action === 'discard') {
+      if (!laneId) throw new Error('laneId is required');
+      const result = await manager.discardLane(laneId, { force: Boolean(flags.force) });
+      printOutput(result, flags.json, r => `Discarded lane ${r.laneId}`);
+      return;
+    }
+  }
+
+  throw new Error(`Unknown command: ${positionals.join(' ')}\n\n${usage()}`);
+}
+
+main().catch(err => {
+  process.stderr.write(`${err?.message || String(err)}\n`);
+  process.exit(1);
+});

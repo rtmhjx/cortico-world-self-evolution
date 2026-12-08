@@ -10,9 +10,10 @@ import { executeCommand } from './process.mjs';
 import { jobPreview } from './redact.mjs';
 import { resolveWorkspaceShell, scriptArguments } from './shell.mjs';
 import { createSkillsIndex, recordSkillUsageFromRun, resolveSkillApprovalFile, resolveSkillUsageFile } from './skills.mjs';
+import { LaneManager } from '../sandbox/lanes.mjs';
 import { subagentTool } from './subagents.mjs';
 
-function commandTools(jobs, cwdFor, { maxWaitMs, defaultTimeoutMs, processEnv, envDenylist, isolateScope, loginShell, executeGate, onRun, secretValues = [] }) {
+function commandTools(jobs, cwdFor, { maxWaitMs, defaultTimeoutMs, processEnv, envDenylist, isolateScope, loginShell, executeGate, onRun, secretValues = [], laneManager = null }) {
   const shell = resolveWorkspaceShell(processEnv);
   const gate = () => { if (executeGate?.() === false) throw new Error('WORKSPACE_PERMISSION_DENIED'); };
   return {
@@ -45,8 +46,50 @@ function commandTools(jobs, cwdFor, { maxWaitMs, defaultTimeoutMs, processEnv, e
       }
       return jobs ? jobs.run({ command: executable, preview }, waitMs, signal, execute) : execute(signal);
     },
-    workspace_job(args) {
+    async workspace_job(args = {}) {
       gate();
+      const action = args.action;
+      const rawLaneId = typeof args.laneId === 'string' ? args.laneId.trim() : '';
+      const rawId = typeof args.id === 'string' ? args.id.trim() : '';
+      const prefixedId = rawId.startsWith('lane:') ? rawId.slice(5) : '';
+      const explicitLaneId = rawLaneId || prefixedId;
+
+      if (action === 'list' && (rawLaneId === '*' || rawLaneId === 'all' || rawId === 'lane:*')) {
+        if (!laneManager) throw new Error('WORKSPACE_LANE_UNAVAILABLE');
+        return { lanes: await laneManager.listLanes() };
+      }
+
+      const idToCheck = explicitLaneId || rawId;
+      const matchesExistingLane = Boolean(
+        !explicitLaneId && idToCheck && laneManager && action !== 'list' && await laneManager.hasLane(idToCheck)
+        && (action === 'status' || action === 'discard' || !jobs?.store?.records?.has(idToCheck) || jobs?.store?.records?.get(idToCheck)?.subagent?.sandbox),
+      );
+
+      if (explicitLaneId || matchesExistingLane) {
+        if (!laneManager) throw new Error('WORKSPACE_LANE_UNAVAILABLE');
+        const laneId = idToCheck;
+        if (action === 'list') return { lanes: await laneManager.listLanes() };
+        if (action === 'status' || action === 'read') return laneManager.getLaneStatus(laneId);
+        if (action === 'cancel') {
+          if (jobs?.store?.records?.get(laneId)?.subagent?.sandbox) {
+            try { jobs.operate({ action: 'cancel', id: laneId }, 'subagent'); } catch { /* ignore if already terminal */ }
+          }
+          return laneManager.cancelLane(laneId);
+        }
+        if (action === 'discard') {
+          if (jobs?.store?.records?.get(laneId)?.state === 'running') {
+            throw new Error(`WORKSPACE_LANE_BUSY: lane ${laneId} is currently running; cancel it first`);
+          }
+          return laneManager.discardLane(laneId);
+        }
+        throw new Error('WORKSPACE_LANE_INVALID_ACTION');
+      }
+
+      if (action === 'status' || action === 'discard') {
+        if (!idToCheck) throw new TypeError(`laneId or id is required for ${action}`);
+        throw new Error(`WORKSPACE_LANE_NOT_FOUND: ${idToCheck}`);
+      }
+
       if (!jobs) throw new Error('WORKSPACE_JOBS_UNAVAILABLE');
       return jobs.operate(args, 'job');
     },
@@ -109,11 +152,29 @@ export async function openWorkspace(options) {
       maxWaitMs, idleAlertMs, secretValues,
     })
     : null;
+  const lanesDir = options.lanesDir || (options.dataDir ? join(options.dataDir, 'lanes') : (jobsDir ? join(jobsDir, 'lanes') : ''));
+  const laneManager = lanesDir
+    ? new LaneManager({
+      lanesDir,
+      defaultTtlMs: options.laneTtlMs ?? LIMITS.laneTtlMs.default,
+      preferredEngine: options.sandboxEngine ?? 'auto',
+      allowWeakSandbox: options.allowWeakSandbox === true,
+      allowWeakFallback: options.allowWeakFallback === true,
+      ...(options.detectSandboxEngines && { detectEnginesFn: options.detectSandboxEngines }),
+      processEnv: options.processEnv ?? process.env,
+      platform: options.platform ?? process.platform,
+      secretValues,
+      onAudit: options.onLaneAudit,
+    })
+    : null;
+  if (laneManager) {
+    await laneManager.cleanupOrphanLanes().catch(err => onJobError?.(err));
+  }
   const executeGate = () => isCurrent() && policy.check('execute', '', { unrestricted }).allowed && options.executeGate?.() !== false;
   const tools = {
     ...fileTools(paths.target, paths.verifyResolved),
-    ...commandTools(jobs, cwdFor, { ...options, maxWaitMs, defaultTimeoutMs, executeGate, onRun, secretValues }),
-    workspace_subagent: subagentTool(jobs, cwdFor, { ...options, ...subagents, permissions,
+    ...commandTools(jobs, cwdFor, { ...options, maxWaitMs, defaultTimeoutMs, executeGate, onRun, secretValues, laneManager }),
+    workspace_subagent: subagentTool(jobs, cwdFor, { ...options, ...subagents, permissions, policy, laneManager,
       subagentGate: () => executeGate() && subagentEnabled(options) && options.subagentGate?.() !== false }),
   };
   const shutdown = new AbortController();
@@ -134,10 +195,13 @@ export async function openWorkspace(options) {
   function dispose() {
     if (!closing) {
       shutdown.abort();
+      const cancelLanes = laneManager
+        ? Promise.allSettled([...laneManager.activeRuns.keys()].map(id => laneManager.cancelLane(id)))
+        : Promise.resolve();
       const drain = Promise.allSettled(pending);
-      closing = (jobs?.close(drain) ?? drain).then(() => {});
+      closing = Promise.allSettled([cancelLanes, jobs?.close(drain) ?? drain]).then(() => {});
     }
     return closing;
   }
-  return { handlers, jobs, skillsIndex, policy, dispose };
+  return { handlers, jobs, laneManager, skillsIndex, policy, dispose };
 }

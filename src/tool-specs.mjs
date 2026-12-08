@@ -39,16 +39,20 @@ export function getWorkspaceSpecs(cfg = {}) {
       timeoutMs: { type: 'integer', minimum: LIMITS.timeoutMs.min, maximum: LIMITS.timeoutMs.max } }),
   }, {
     name: 'workspace_job', tags: ['act'],
-    description: 'List, read live or final output, or cancel background jobs started by workspace_run.',
-    parameters: obj({ action: { type: 'string', enum: ['list', 'read', 'cancel'] }, id: str }, ['action']),
+    description: 'List, read live or final output, cancel background jobs, or status/cancel/discard sandbox lanes (laneId).',
+    parameters: obj({
+      action: { type: 'string', enum: ['list', 'read', 'status', 'cancel', 'discard'] },
+      id: str,
+      laneId: str,
+    }, ['action']),
   });
   if (subagentEnabled(cfg)) specs.push({
     name: 'workspace_subagent', tags: ['act'],
-    description: 'Delegate coding tasks to local CLIs (detect, spawn, list, read, cancel, cleanup). ' +
-      'Spawn takes agent + prompt (defaults to an isolated Git worktree from HEAD); end the turn and wait for workspace.subagent, ' +
-      'then read (id=subagentId) and cleanup after committing or moving changes.',
+    description: 'Delegate coding tasks to local CLIs or sandbox lanes (detect, spawn, list, read, cancel, cleanup). ' +
+      'Spawn takes prompt (+ agent or sandbox:true); wait for workspace.subagent, then read (id=subagentId) and cleanup.',
     parameters: obj({ action: { type: 'string', enum: ['detect', 'spawn', 'list', 'read', 'cancel', 'cleanup'] },
       agent: { type: 'string', enum: AGENTS }, prompt: str, cwd: str, isolateWorktree: { type: 'boolean' },
+      sandbox: { type: 'boolean' }, sandboxNetwork: { type: 'string', enum: ['none'] }, tests: str,
       timeoutMs: { type: 'integer', minimum: LIMITS.timeoutMs.min, maximum: LIMITS.timeoutMs.max }, id: str,
       offset: { type: 'integer', minimum: 0, description: 'list only. Continue at nextOffset.' } }, ['action']),
   });

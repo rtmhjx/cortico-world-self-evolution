@@ -37,12 +37,12 @@ const TOOL_SUMMARIES = {
     en: 'Run a host command or script; backgrounds on waitMs/timeout and wakes on completion.',
   },
   workspace_job: {
-    zh: '列出、读取实时输出尾部或取消后台命令作业。',
-    en: 'List, read live output, or cancel background command jobs.',
+    zh: '列出、读取实时输出尾部、取消后台作业，或查看/取消/丢弃沙箱支线。',
+    en: 'List, read live output, cancel background jobs, or check/cancel/discard sandbox lanes.',
   },
   workspace_subagent: {
-    zh: '显式开启后，异步派发编码任务、验收交接并安全清理 worktree。',
-    en: 'When enabled, delegate coding tasks, review handoffs and clean up finished worktrees.',
+    zh: '显式开启后，异步派发编码任务或沙箱支线（sandbox:true），验收交接并安全清理。',
+    en: 'When enabled, delegate coding tasks or sandbox lanes (sandbox:true), review handoffs and clean up.',
   },
 };
 
@@ -50,8 +50,8 @@ const ENV_TOOL_LINES = {
   workspace_read: '- `workspace_read`：读本机文件或目录；改已有文件前先读以拿 `version`。',
   workspace_write: '- `workspace_write`：新建文件，或持已读 `version` 整份原子替换（勿用 Shell 重定向写代码）。',
   workspace_edit: '- `workspace_edit`：持已读 `version` 做单处或多处原子精确替换（勿用 `sed`）。',
-  workspace_job: '- `workspace_job`：收到 `workspace.job` 或查进度时列出、读输出或取消后台作业。',
-  workspace_subagent: '- `workspace_subagent`：先 `detect`，再 `spawn` 派编码任务，拿到 ID 即结束本轮等 `workspace.subagent` 唤醒；醒后 `read` 验收，提交或迁出改动后 `cleanup`，勿轮询。',
+  workspace_job: '- `workspace_job`：收到 `workspace.job` 或查进度时列出、读输出、取消后台作业，或对 `laneId` 执行 `status`/`cancel`/`discard`。',
+  workspace_subagent: '- `workspace_subagent`：先 `detect`，再 `spawn` 派编码任务或加 `sandbox: true` 跑隔离沙箱支线（仅返回 `bundleHash` 与人工 `cortico-wse lane apply` 指引，绝不自动合入宿主），拿 ID 即结束本轮等 `workspace.subagent` 唤醒；醒后 `read` 验收，不再需要时 `cleanup`，勿轮询。',
 };
 
 function envToolLine(name, shellName) {
@@ -78,6 +78,12 @@ async function deliverCompletion(host, job, { retry = false } = {}, toolEnabled,
     text: redactSecrets((job.subagent ? `Coding agent ${job.subagent.agent} (${job.id}) ${job.state}${codeSuffix}.` :
       `Workspace job ${job.id} ${job.state}${codeSuffix}${previewSuffix}.`) + hint, secretValues),
     meta: { jobId: job.id, state: job.state, ...(job.subagent && { subagentId: job.id, agent: job.subagent.agent }),
+      ...(job.subagent?.sandbox && {
+        laneId: job.subagent.laneId ?? job.id,
+        tier: job.subagent.tier,
+        isolation: job.subagent.isolation,
+        ...(job.subagent.bundleHash && { bundleHash: job.subagent.bundleHash }),
+      }),
       ...(Number.isInteger(job.code) ? { code: job.code } : {}) },
   }, { trigger: 'flush' });
   if (!Number.isSafeInteger(event?.cursor)) throw new Error('Workspace job event has no host receipt');
@@ -264,6 +270,9 @@ function create(ctx) {
           const runtime = await openWorkspace({
             ...runCfg, createRoot: runCfg.rootIsDefault, isCurrent: () => owner === lease, subagentGate, executeGate,
             secretValues,
+            ...(ctx?.detectSandboxEngines && { detectSandboxEngines: ctx.detectSandboxEngines }),
+            ...(ctx?.allowWeakFallback !== undefined && { allowWeakFallback: ctx.allowWeakFallback }),
+            ...(ctx?.onLaneAudit && { onLaneAudit: ctx.onLaneAudit }),
             onJobComplete: (job, attempt) => owner === lease ?
               deliverCompletion(host, job, attempt, () => owner === lease &&
                 (job.subagent ? runCfg.allowSubagent && subagentGate() : executeGate()), secretValues) : false,
@@ -313,9 +322,16 @@ export default {
     }, {
       type: 'workspace.subagent', trigger: 'flush',
       description: {
-        zh: '编码子代理任务已结束（或静默无输出提醒仍在运行），携带作业 ID、适配器、状态与可用的退出码。',
-        en: 'A coding agent ended (or sent a silent still-running check-in). Includes the job ID, adapter, state and available exit code.',
+        zh: '编码子代理或沙箱支线任务已结束（或静默无输出提醒仍在运行），携带作业 ID、适配器、状态与可用的退出码/支线元数据。',
+        en: 'A coding agent or sandbox lane ended (or sent a silent still-running check-in). Includes the job ID, adapter, state and available exit code/lane metadata.',
       },
     }],
   },
 };
+
+export {
+  detectSandboxEngines,
+  inspectLaneBundle,
+  LaneManager,
+  verifyAndApplyBundle,
+} from './sandbox/index.mjs';

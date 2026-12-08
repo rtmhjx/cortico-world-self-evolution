@@ -1,5 +1,5 @@
 import { fileURLToPath } from 'node:url';
-import { AGENTS, ID, LIMITS, skillsEnabled } from './config.mjs';
+import { AGENTS, ID, LIMITS, SANDBOX_ENGINES, skillsEnabled } from './config.mjs';
 
 const envPromptPath = fileURLToPath(new URL('../ENV_PROMPT.md', import.meta.url));
 const owner = `world:${ID}`;
@@ -56,6 +56,26 @@ function workspaceConfigGroups(zh) {
       'worlds.workspace.subagentCustomCommand': field('string', zh ? '自定义命令与参数' : 'Custom executable and arguments',
         zh ? '输入 JSON 数组文本（如 ["node","/path/to/agent.mjs"]），首项为程序，其余为独立参数；任务默认通过 stdin 传入，原生程序也可用单独一项 "{prompt}" 接收；留空停用 custom。' :
           'Enter a JSON array of executable and arguments (e.g. ["node","/path/to/agent.mjs"]). Tasks arrive on stdin, or as a standalone "{prompt}" argument for native executables; leave blank to disable custom.'),
+    }),
+    group(`${owner}:sandbox`, zh ? '沙箱支线（Sandbox Lanes）' : 'Sandbox Lanes',
+      zh
+        ? '配置 workspace_subagent { sandbox: true } 的隔离引擎、弱隔离降级确认与支线 TTL；补丁合入（Apply）仅限人类 CLI/WebUI 按 bundleHash 审批，绝不暴露给 LLM。'
+        : 'Configure isolation engine, explicit weak-fallback opt-in, and TTL for workspace_subagent { sandbox: true }; bundle apply stays human-only (CLI/WebUI bound to bundleHash).', {
+      'worlds.workspace.sandboxEngine': field('string', zh ? '沙箱引擎偏好' : 'Sandbox Engine Preference',
+        zh
+          ? 'auto 按 Tier A（Podman/Docker）→ Tier B（Linux bwrap / Windows WSL2+bwrap）自动探测；无强沙箱时默认拒绝。'
+          : 'auto probes Tier A (Podman/Docker) then Tier B (bwrap / WSL2+bwrap); refuses weak execution unless opted in below.',
+        { enum: SANDBOX_ENGINES }),
+      'worlds.workspace.allowWeakSandbox': field('boolean', zh ? '允许弱隔离降级（weak-node-permission）' : 'Allow Weak Sandbox Fallback (weak-node-permission)',
+        zh
+          ? '默认关闭。当宿主机无 Podman/Docker/bwrap 时，仅允许 Node --permission 文件范围限制（无网络隔离、非真沙箱，标记 isolation: "weak"）。'
+          : 'Off by default. Permits Node --permission fallback without child_process when OS containers/bwrap are unavailable (not a true sandbox; labeled isolation: "weak").',
+        { 'x-warning': true }),
+      'worlds.workspace.laneTtlMs': field('integer', zh ? '支线过期回收 TTL（毫秒）' : 'Sandbox Lane TTL (ms)',
+        zh
+          ? `支线快照与产物保留时长（${LIMITS.laneTtlMs.min}–${LIMITS.laneTtlMs.max} 毫秒，默认 ${LIMITS.laneTtlMs.default} / 1 小时），到期或孤儿进程启动时自动回收。`
+          : `Retention TTL before automatic teardown (${LIMITS.laneTtlMs.min}–${LIMITS.laneTtlMs.max} ms, default ${LIMITS.laneTtlMs.default} / 1 hour).`,
+        { minimum: LIMITS.laneTtlMs.min, maximum: LIMITS.laneTtlMs.max }),
     }),
     group(`${owner}:skills`, zh ? '本地沉淀技能' : 'Local Skills',
       zh
@@ -133,6 +153,7 @@ export function workspaceWebUi(language, snapshot, lampState, shellName) {
       { label: zh ? '模式' : 'Mode', value: cfg.mode, tone: cfg.unrestricted ? 'on' : 'plain' },
       { label: zh ? '工具' : 'Tools', value: `${specs.length}/6`, tone: specs.length > 0 ? 'on' : 'off' },
       { label: zh ? '子代理' : 'Coding agents', value: hasSubagent ? (zh ? '开启' : 'On') : (zh ? '关闭' : 'Off'), tone: hasSubagent ? 'on' : 'off' },
+      { label: zh ? '沙箱引擎' : 'Sandbox', value: cfg.sandboxEngine ?? 'auto', tone: cfg.allowWeakSandbox ? 'plain' : 'on' },
       { label: zh ? '沉淀技能' : 'Skills', value: hasSkills ? (zh ? '开启' : 'On') : (zh ? '关闭' : 'Off'), tone: hasSkills ? 'on' : 'off' },
       { label: 'Shell', value: shellName, tone: 'plain' },
     ],
