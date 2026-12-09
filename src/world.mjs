@@ -4,7 +4,7 @@ import { defaults, ID, permits, settings, skillsEnabled, subagentEnabled } from 
 import { isInside } from './runtime/paths.mjs';
 import { collectEnvSecretValues, redactSecrets } from './runtime/redact.mjs';
 import { resolveWorkspaceShell } from './runtime/shell.mjs';
-import { createSkillsIndex, ensureSkillsWorkspace, formatSkillsPrompt, resolveSkillApprovalFile, resolveSkillUsageFile } from './runtime/skills.mjs';
+import { createSkillsIndexMemoizer, ensureSkillsWorkspace, formatSkillsPrompt, resolveSkillApprovalFile, resolveSkillUsageFile } from './runtime/skills.mjs';
 import { getWorkspaceSpecs } from './tool-specs.mjs';
 import { workspaceWebUi } from './web-ui.mjs';
 
@@ -122,6 +122,7 @@ function create(ctx) {
   let active;
   let lifecycle = Promise.resolve();
   const shellName = basename(resolveWorkspaceShell());
+  const memoizeSkillsIndex = createSkillsIndexMemoizer();
 
   // Re-read the live config and policy on every call: tightening mode,
   // unconfinedExecute, or profile boundaries after start must take effect
@@ -194,7 +195,7 @@ function create(ctx) {
       let skillsPrompt = '';
       if (skillsEnabled(cfg) && cfg.skillsDir) {
         const idx = active?.runtime?.skillsIndex
-          ?? createSkillsIndex({
+          ?? memoizeSkillsIndex({
             skillsDir: cfg.skillsDir,
             maxItems: cfg.skillsIndexMax,
             usageFile: resolveSkillUsageFile(cfg.skillsDir, cfg.jobsDir),
@@ -259,7 +260,8 @@ function create(ctx) {
           if (runCfg.deprecated.length) host?.log?.warn('workspace.config', { deprecated: runCfg.deprecated });
           if (skillsEnabled(runCfg) && runCfg.skillsDir) {
             try {
-              ensureSkillsWorkspace(runCfg.skillsDir);
+              const gitError = ensureSkillsWorkspace(runCfg.skillsDir, { allowExecute: runCfg.permissions.has('execute') });
+              if (gitError) host?.log?.warn('workspace.skills', { gitInitError: gitError });
             } catch (err) {
               host?.log?.warn('workspace.skills', { error: String(err) });
             }

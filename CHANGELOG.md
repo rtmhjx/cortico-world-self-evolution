@@ -2,6 +2,11 @@
 
 All notable changes to `cortico-world-self-evolution` are documented in this file.
 
+## [2.6.1] - 2026-12-09
+
+### Security
+- **`allowSkills` real-core hardening (`src/runtime/paths.mjs`, `src/config.mjs`, `src/runtime/skills.mjs`, `src/world.mjs`)**: `realpathNearestSync()` now fails closed (rethrows) on non-`ENOENT`/`ENOTDIR` errors like `EACCES`/`EPERM`/`ELOOP` instead of returning the raw path; `skillsDir` in restricted mode is additionally validated against `guardedPaths`/`guardedExemptPaths`; `ensureSkillsWorkspace()` verifies every seeded child path stays inside the real skills root (blocking a pre-seeded `_template` symlink write-through) and only runs `git init` when `allowExecute` is enabled, using a clean env with all `GIT_*` variables stripped and checking the exit code; `SKILL.md`/`skill-usage.json` reads and directory scans are capped (`skillFileBytesMax`/`skillUsageBytesMax` = 256 KiB, `skillsScanMax` = 1000) with `skill-usage.json` keys validated as single-segment safe names; `formatSkillsPrompt()` sanitizes injected `dirName`/`requires`/`skillsDir`/`guidePath` control characters, newlines and backticks and prepends a data-boundary note; and the not-yet-started `envPromptVars()` path memoizes the skills index per `(skillsDir, skillsIndexMax, requireSkillApproval)`.
+
 ## [2.6.0] - 2026-12-09
 
 ### Added

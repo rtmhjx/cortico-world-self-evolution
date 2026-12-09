@@ -1,6 +1,6 @@
 {
   "name": "cortico-world-self-evolution",
-  "version": "2.6.0",
+  "version": "2.6.1",
   "type": "module",
   "description": "Super Agent? — Zero-dependency Cortico / Coopanion World and standalone MCP stdio server for Linux and Windows starting safely in workspace-write mode with deployment/Memory guardrails, hardlink rejection, compile-time profile policy kernel, atomic file edits, shell commands, durable background jobs, coding agents with Git worktree or OS sandbox lanes (Podman/Docker/bwrap/WSL2 + rlimit + human-only Apply Gate), and local Git-versioned skills (allowSkills).",
   "author": "rtmhjx (https://github.com/rtmhjx)",

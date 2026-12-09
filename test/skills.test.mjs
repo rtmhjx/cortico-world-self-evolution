@@ -109,9 +109,10 @@ test('T-skills-3: allowSkills=true seeds workspace without overwriting and _temp
   t.after(() => instance.stop());
 
   assert.equal(readFileSync(join(skillsDir, 'SKILLS-GUIDE.md'), 'utf8'), '# custom-guide\n');
-  for (const rel of ['_draft', '_template/SKILL.md', '_template/run.mjs', '_template/fixtures/sample.json', '.gitignore', '.git']) {
+  for (const rel of ['_draft', '_template/SKILL.md', '_template/run.mjs', '_template/fixtures/sample.json', '.gitignore']) {
     assert.equal(existsSync(join(skillsDir, rel)), true, `Missing seeded ${rel}`);
   }
+  assert.equal(existsSync(join(skillsDir, '.git')), false, 'git init must not run without allowExecute');
   const parsedTpl = parseSkillFrontmatter(readFileSync(join(skillsDir, '_template', 'SKILL.md'), 'utf8'));
   assert.equal(parsedTpl?.name, 'example-skill');
 

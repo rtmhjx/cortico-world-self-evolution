@@ -45,7 +45,7 @@ export function realpathNearestSync(target, seen = new Set()) {
         }
       } catch { /* Fall through to parent walk. */ }
     } else if (err?.code !== 'ENOTDIR') {
-      return abs;
+      throw err;
     }
     const parent = dirname(abs);
     return parent === abs ? abs : join(realpathNearestSync(parent, seen), basename(abs));

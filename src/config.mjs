@@ -1,7 +1,7 @@
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { createPolicy } from './policy/index.mjs';
 import { MAX_PROFILE, resolveProfile } from './policy/profile.mjs';
-import { isInside, realpathNearestSync } from './runtime/paths.mjs';
+import { isGuardedPath, isInside, realpathNearestSync } from './runtime/paths.mjs';
 
 export const ID = 'workspace';
 const toggles = { read: 'allowRead', write: 'allowWrite', execute: 'allowExecute' };
@@ -32,6 +32,9 @@ export const LIMITS = Object.freeze({
   skillsIndexMax: Object.freeze({ min: 1, max: 32, default: 12 }),
   skillsIndexBytes: 1024,
   skillsStaleMs: 30 * 86400_000,
+  skillFileBytesMax: 256 * 1024,
+  skillUsageBytesMax: 256 * 1024,
+  skillsScanMax: 1000,
 });
 
 export const DEFAULT_WAIT_LIMIT = LIMITS.waitMs.defaultMax;
@@ -253,8 +256,14 @@ export function settings(ctx) {
   const skills = skillsSettings(cfg);
   const skillsDir = skills.skillsDir || (root ? join(root, 'skills') : '');
   if (!unrestricted && skills.allowSkills && skillsDir) {
-    if (!root || !isInside(realpathNearestSync(root), realpathNearestSync(skillsDir))) {
+    const realSkillsDir = realpathNearestSync(skillsDir);
+    if (!root || !isInside(realpathNearestSync(root), realSkillsDir)) {
       throw new Error('skillsDir must be inside root in workspace-write mode');
+    }
+    const guardRoots = guardedPaths.filter(Boolean).map(p => realpathNearestSync(p));
+    const guardExempts = guardedExemptPaths.filter(Boolean).map(p => realpathNearestSync(p));
+    if (isGuardedPath(realSkillsDir, guardRoots, guardExempts)) {
+      throw new Error('skillsDir falls inside a guarded deployment/Memory path; choose a different skillsDir or set allowDeploymentAccess');
     }
   }
   const skillApprovalFile = skills.allowSkills && skillsDir
