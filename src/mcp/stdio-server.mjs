@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -60,6 +60,10 @@ function mcpDescriptionFor(spec, sandboxOnly, maxWaitMs) {
   return desc;
 }
 
+function looksLikeDeploymentRoot(absRoot) {
+  return ['config.json', 'memory', 'providers'].some(name => existsSync(join(absRoot, name)));
+}
+
 function buildMcpContext(options) {
   const mode = options.mode ?? 'workspace-write';
   if (mode !== 'workspace-write' && mode !== 'read-only') {
@@ -70,7 +74,9 @@ function buildMcpContext(options) {
   }
   const absRoot = resolve(options.root);
   const absDataDir = options.dataDir ? resolve(options.dataDir) : defaultDataDirForRoot(absRoot);
-  const absBotDir = options.botDir ? resolve(options.botDir) : '';
+  const allowDeploymentAccess = Boolean(options.allowDeploymentAccess);
+  const inferredBotDir = !options.botDir && !allowDeploymentAccess && looksLikeDeploymentRoot(absRoot) ? absRoot : '';
+  const absBotDir = options.botDir ? resolve(options.botDir) : inferredBotDir;
   const sandboxOnly = Boolean(options.sandboxOnly);
   const wantSubagent = Boolean(options.subagent || sandboxOnly);
   const wantExecute = Boolean(options.execute);
@@ -101,7 +107,7 @@ function buildMcpContext(options) {
     allowExecute: needInternalExecute,
     unconfinedExecute: needInternalExecute,
     allowSubagent: wantSubagent,
-    allowDeploymentAccess: false,
+    allowDeploymentAccess,
     allowSkills: Boolean(options.allowSkills && !readOnly),
     requireSkillApproval: options.requireSkillApproval ?? true,
     sandboxEngine: options.sandboxEngine ?? 'auto',
@@ -121,7 +127,7 @@ function buildMcpContext(options) {
       requestedMode: mode,
       exposeRun: wantExecute,
       sandboxOnly,
-      allowDeploymentAccess: false,
+      allowDeploymentAccess,
       maxWaitMs,
       absRoot,
       absDataDir,
@@ -238,12 +244,13 @@ export async function createMcpStdioServer(options = {}) {
       const parsed = JSON.parse(safeRaw);
       if (!isPlainObject(parsed)) return safeRaw;
       let modified = false;
+      const applyGateLabel = mcpPolicy.exposeRun ? 'cli-tty-gated-with-host-execute' : 'cli-tty-gated';
       const securitySummary = {
         profile: resolvedCfg.profile,
         maxProfile: MAX_PROFILE,
         mode: mcpPolicy.requestedMode,
         sandboxOnly: mcpPolicy.sandboxOnly,
-        applyGate: 'human-cli-only',
+        applyGate: applyGateLabel,
       };
       if ((toolName === 'workspace_run' || toolName === 'workspace_subagent') && parsed.state === 'running') {
         const isSub = toolName === 'workspace_subagent';
@@ -258,7 +265,7 @@ export async function createMcpStdioServer(options = {}) {
         parsed.securitySummary = securitySummary;
         modified = true;
       } else if ((toolName === 'workspace_subagent' || toolName === 'workspace_job') && (parsed.laneId || parsed.bundleHash)) {
-        parsed.applyGate = 'human-cli-only';
+        parsed.applyGate = applyGateLabel;
         modified = true;
       }
       if (modified) return redactSecrets(JSON.stringify(parsed), secretValues);

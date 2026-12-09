@@ -2,6 +2,11 @@
 
 All notable changes to `cortico-world-self-evolution` are documented in this file.
 
+## [2.6.2] - 2026-12-09
+
+### Security
+- **Audit v2.6.1 hardening (`N-01`..`N-18`, `SEC-2`)**: Enforces interactive TTY confirmation for `cortico-wse lane apply` (`--non-interactive-test-approve` for tests) and passes `botDir`, `protectedPaths`, `policy`, and deployment guardrails (`N-01`, `N-02`); auto-infers `botDir` guardrails on MCP when `--root` matches a deployment layout and adds `--allow-deployment-access` (`N-03`); adds `pullPolicy` validation, `wsl-bwrap` command/arg path conversion and `node` probe, symlink rejection on `extraRoBinds`, and removes stale `v2.6` labels (`N-04`, `N-05`, `N-07`); adds Linux `/proc` PID identity verification (`startTime` + `cmdHash`), `RunnerClient` `stdin` error handling and closed-stream rejection, cross-restart `cancelLane`/`discardLane` verified PID termination, and Windows `taskkill /T /F` + container cleanup (`N-06`, `N-09`, `N-10`, `N-11`); tightens `checkSkillPromote` to require `status === 'approved'` and adds file size/non-symlink caps on profile/bundle/approval reads (`N-12`, `N-13`); adds default `public` `envDenylist` patterns, blocks `TINA_ALLOW_PROTECTED_WRITES=1` bypass in `public` profile, exposes `protectedPaths` in WebUI, adds `maxPinned`/`maxPinnedAgeMs` eviction in `JobStore`, logs a startup warning for `danger-full-access`, adds `SIGINT`/`SIGTERM` cleanup for Windows supervisor temp dirs, and replaces the `.env` test placeholder in `scripts/build-profiles.mjs` (`N-14`..`N-18`, `SEC-2`).
+
 ## [2.6.1] - 2026-12-09
 
 ### Security

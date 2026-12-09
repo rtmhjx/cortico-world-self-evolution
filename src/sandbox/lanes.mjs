@@ -1,10 +1,13 @@
 import { execFile, spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { appendFile, lstat, mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { LIMITS } from '../config.mjs';
+import { windowsSystemPath } from '../runtime/env.mjs';
 import { redactSecrets } from '../runtime/redact.mjs';
 import {
   assertSafeNodeArgs,
@@ -35,6 +38,50 @@ function defaultIsPidAlive(pid) {
   } catch (err) {
     return err?.code === 'EPERM';
   }
+}
+
+export function readProcessIdentity(pid, platform = process.platform) {
+  if (!Number.isInteger(pid) || pid <= 1) return null;
+  if (platform !== 'linux') return null;
+  try {
+    const statRaw = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const rparen = statRaw.lastIndexOf(')');
+    if (rparen === -1) return null;
+    const fields = statRaw.slice(rparen + 2).trim().split(/\s+/);
+    const startTime = fields[19] || '';
+    if (!startTime) return null;
+    let cmdHash = '';
+    try {
+      const cmd = readFileSync(`/proc/${pid}/cmdline`);
+      cmdHash = createHash('sha256').update(cmd).digest('hex').slice(0, 16);
+    } catch { /* cmdline optional */ }
+    return { startTime, cmdHash };
+  } catch {
+    return null;
+  }
+}
+
+export function matchesProcessIdentity(pid, expected, { readIdentity = readProcessIdentity } = {}) {
+  if (!expected || typeof expected !== 'object' || !expected.startTime) return false;
+  const current = readIdentity(pid);
+  if (!current || current.startTime !== expected.startTime) return false;
+  if (expected.cmdHash && current.cmdHash && current.cmdHash !== expected.cmdHash) return false;
+  return true;
+}
+
+function killProcessTreeSyncOrAsync(pid, { platform = process.platform, processEnv = process.env, fallbackChild } = {}) {
+  if (!Number.isInteger(pid) || pid <= 1) return;
+  if (platform === 'win32') {
+    try {
+      const taskkill = windowsSystemPath(processEnv, 'System32', 'taskkill.exe');
+      const killer = spawn(taskkill, ['/pid', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+      killer.once('error', () => { try { fallbackChild ? fallbackChild.kill('SIGKILL') : process.kill(pid, 'SIGKILL'); } catch { /* ignore */ } });
+    } catch {
+      try { fallbackChild ? fallbackChild.kill('SIGKILL') : process.kill(pid, 'SIGKILL'); } catch { /* ignore */ }
+    }
+    return;
+  }
+  try { process.kill(-pid, 'SIGKILL'); } catch { try { fallbackChild ? fallbackChild.kill('SIGKILL') : process.kill(pid, 'SIGKILL'); } catch { /* already gone */ } }
 }
 
 async function writeJsonAtomic(filePath, data) {
@@ -128,7 +175,10 @@ function spawnSpecProcess(spec, { stdin, timeoutMs, signal } = {}) {
 
     const killChild = () => {
       if (!child.pid) return;
-      try { process.kill(-child.pid, 'SIGKILL'); } catch { child.kill('SIGKILL'); }
+      killProcessTreeSyncOrAsync(child.pid, { fallbackChild: child });
+      if (spec.containerName && (spec.engine === 'podman' || spec.engine === 'docker')) {
+        execFileAsync(spec.command, ['rm', '-f', spec.containerName], { timeout: 5000, windowsHide: true }).catch(() => {});
+      }
     };
 
     const onAbort = () => killChild();
@@ -191,6 +241,7 @@ export class RunnerClient {
 
   constructor(child) {
     this.#child = child;
+    child.stdin?.on('error', () => { this.#closed = true; });
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', chunk => this.#onData(chunk));
     child.stderr.setEncoding('utf8');
@@ -233,7 +284,9 @@ export class RunnerClient {
   }
 
   request(method, params = {}, { timeoutMs = 30_000 } = {}) {
-    if (this.#closed) return Promise.reject(new Error('WORKSPACE_SANDBOX_RUNNER_CLOSED'));
+    if (this.#closed || !this.#child.stdin || this.#child.stdin.destroyed || this.#child.stdin.writableEnded) {
+      return Promise.reject(new Error('WORKSPACE_SANDBOX_RUNNER_CLOSED'));
+    }
     const id = this.#nextId++;
     return new Promise((resolveReq, rejectReq) => {
       const timer = setTimeout(() => {
@@ -241,7 +294,19 @@ export class RunnerClient {
         rejectReq(new Error(`WORKSPACE_SANDBOX_RPC_TIMEOUT: ${method} timed out after ${timeoutMs}ms`));
       }, timeoutMs);
       this.#pending.set(id, { resolve: resolveReq, reject: rejectReq, timer });
-      this.#child.stdin.write(JSON.stringify({ id, method, params }) + '\n');
+      try {
+        this.#child.stdin.write(JSON.stringify({ id, method, params }) + '\n', err => {
+          if (err && this.#pending.has(id)) {
+            this.#pending.delete(id);
+            clearTimeout(timer);
+            rejectReq(err);
+          }
+        });
+      } catch (err) {
+        this.#pending.delete(id);
+        clearTimeout(timer);
+        rejectReq(err);
+      }
     });
   }
 
@@ -259,7 +324,7 @@ export class RunnerClient {
 
   kill() {
     if (!this.#child.pid) return;
-    try { process.kill(-this.#child.pid, 'SIGKILL'); } catch { this.#child.kill('SIGKILL'); }
+    killProcessTreeSyncOrAsync(this.#child.pid, { fallbackChild: this.#child });
   }
 }
 
@@ -468,10 +533,12 @@ export class LaneManager {
     const onAbort = () => client.kill();
     signal?.addEventListener('abort', onAbort, { once: true });
 
+    const pidIdentity = readProcessIdentity(child.pid, this.platform);
     const runningMeta = {
       ...meta,
       state: 'running',
       pid: child.pid,
+      ...(pidIdentity && { pidIdentity }),
       ...(spawnSpec.rlimitApplied && {
         rlimitApplied: true,
         rlimitMethod: spawnSpec.rlimitMethod,
@@ -790,7 +857,26 @@ export class LaneManager {
     await execFileAsync(exe, ['rm', '-f', containerName], { timeout: 5000, windowsHide: true }).catch(() => {});
   }
 
-  async cancelLane(laneId) {
+  async #terminateVerifiedMetaPid(meta, { isPidAlive = defaultIsPidAlive, readIdentity = readProcessIdentity, killProcess } = {}) {
+    if (!meta?.pid || !isPidAlive(meta.pid)) return false;
+    if (meta.pidIdentity) {
+      if (!matchesProcessIdentity(meta.pid, meta.pidIdentity, { readIdentity })) return false;
+    } else if (!killProcess) {
+      // Refuse to blindly SIGKILL an unverified PID when no process identity fingerprint exists (PID reuse protection).
+      return false;
+    }
+    if (killProcess) {
+      await killProcess(meta.pid);
+    } else {
+      killProcessTreeSyncOrAsync(meta.pid, { platform: this.platform, processEnv: this.processEnv });
+    }
+    for (let i = 0; i < 10 && isPidAlive(meta.pid); i++) {
+      await sleep(30);
+    }
+    return true;
+  }
+
+  async cancelLane(laneId, { isPidAlive = defaultIsPidAlive, readIdentity = readProcessIdentity, killProcess } = {}) {
     assertValidLaneId(laneId);
     const active = this.activeRuns.get(laneId);
     if (active) {
@@ -798,20 +884,27 @@ export class LaneManager {
       active.client.kill();
     }
     const meta = await this.readMeta(laneId);
+    let killedExternal = false;
+    if (!active && meta?.pid) {
+      killedExternal = await this.#terminateVerifiedMetaPid(meta, { isPidAlive, readIdentity, killProcess });
+    }
     await this.#removeContainerIfTierA(meta);
     if (meta.state === 'running' || meta.state === 'preparing' || meta.state === 'created') {
-      await this.saveMeta(laneId, { ...meta, state: 'cancelled', pid: null, endedAt: Date.now() });
+      await this.saveMeta(laneId, { ...meta, state: 'cancelled', pid: null, pidIdentity: null, endedAt: Date.now() });
     }
-    return { laneId, state: 'cancelled', cancellationRequested: Boolean(active) };
+    return { laneId, state: 'cancelled', cancellationRequested: Boolean(active || killedExternal) };
   }
 
-  async discardLane(laneId, { force = false } = {}) {
+  async discardLane(laneId, { force = false, isPidAlive = defaultIsPidAlive, readIdentity = readProcessIdentity, killProcess } = {}) {
     assertValidLaneId(laneId);
     if (this.activeRuns.has(laneId)) {
       if (!force) throw new Error(`WORKSPACE_LANE_BUSY: lane ${laneId} is currently running; cancel it first`);
-      await this.cancelLane(laneId);
+      await this.cancelLane(laneId, { isPidAlive, readIdentity, killProcess });
     }
     const meta = await this.readMeta(laneId).catch(() => null);
+    if (meta?.pid && isPidAlive(meta.pid)) {
+      await this.#terminateVerifiedMetaPid(meta, { isPidAlive, readIdentity, killProcess });
+    }
     if (meta) await this.#removeContainerIfTierA(meta);
     const dir = this.laneDir(laneId);
     await rm(dir, { recursive: true, force: true });
@@ -865,8 +958,7 @@ export class LaneManager {
 
       try {
         if (meta?.pid && isPidAlive(meta.pid)) {
-          if (killProcess) await killProcess(meta.pid);
-          else { try { process.kill(meta.pid, 'SIGKILL'); } catch { /* already gone */ } }
+          await this.#terminateVerifiedMetaPid(meta, { isPidAlive, killProcess });
         }
         if (meta) await this.#removeContainerIfTierA(meta, removeContainer);
         await rm(dir, { recursive: true, force: true });

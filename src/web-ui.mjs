@@ -36,6 +36,11 @@ function workspaceConfigGroups(zh) {
         zh
           ? '默认关闭：文件工具与默认命令 cwd 无法读写 Memory、.env、config.json、providers、会话数据与扩展代码。仅在确需时手动开启；护栏在启动时定格，修改后重启 World 生效。'
           : 'Off by default: file tools and the default command cwd cannot read or write Memory, .env, config.json, providers, session data, or extension code. Manually enable only when needed; the guard is fixed at startup, so restart the World to apply.', { 'x-warning': true }),
+      'worlds.workspace.protectedPaths': field('array', zh ? '受保护路径（禁止写入）' : 'Protected Paths (Write-Blocked)',
+        zh
+          ? '宿主绝对路径列表：workspace_write / workspace_edit 与沙箱 Apply Gate 均禁止写入这些路径；在 public 模式下无法通过 TINA_ALLOW_PROTECTED_WRITES 绕过。'
+          : 'Host absolute paths blocked from workspace_write, workspace_edit, and sandbox Apply Gate writes; cannot be bypassed via TINA_ALLOW_PROTECTED_WRITES in public profile.',
+        { items: { type: 'string' } }),
     }),
     group(`${owner}:subagents`, zh ? '异步编码子代理' : 'Background Coding Agents',
       zh ? '默认关闭；手动开启后可将编码任务异步交给本机 CLI 处理，保存后重启 World 生效。' :

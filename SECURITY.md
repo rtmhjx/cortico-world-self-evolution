@@ -3,7 +3,7 @@
 `cortico-world-self-evolution` is a Cortico/Coopanion **World** extension (World API 6) that
 gives an agent file, command, coding-agent, sandbox-lane, and opt-in local-skill tools inside a host process.
 This document describes the trust boundaries it enforces, what it does not enforce, and what
-operators remain responsible for. It reflects version 2.6.0.
+operators remain responsible for. It reflects version 2.6.2.
 
 ## Trust model
 
@@ -59,7 +59,8 @@ All boundary checks route through `src/policy/` (`createPolicy` / `policy.check(
 | `laneTtlMs` | `3600000` | Retention TTL (ms) before automatic orphan/expired lane teardown. |
 | `allowSkills` | `false` | Local skills seeding and prompt index stay disabled until enabled. |
 | `requireSkillApproval` | `false` | When enabled (recommended for public deployments), only sha256-approved skills in `approved-skills.json` enter the prompt index. |
-| `protectedPaths` | `[]` | Write-only guard for operator-chosen paths. |
+| `protectedPaths` | `[]` | Write-only guard for operator-chosen paths (cannot be bypassed via `TINA_ALLOW_PROTECTED_WRITES=1` in `public` profile). |
+| `envDenylist` | wildcard defaults in `public` | Environment variable name patterns stripped from child/subagent environments (`*_API_KEY`, `*_SECRET`, `*_TOKEN`, `CORTICO_KEY_*`, etc.). |
 
 ### Deployment/Memory guard
 

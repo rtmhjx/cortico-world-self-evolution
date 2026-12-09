@@ -1,6 +1,7 @@
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { createPolicy } from './policy/index.mjs';
 import { MAX_PROFILE, resolveProfile } from './policy/profile.mjs';
+import { PUBLIC_DEFAULT_ENV_DENYLIST } from './runtime/env.mjs';
 import { isGuardedPath, isInside, realpathNearestSync } from './runtime/paths.mjs';
 
 export const ID = 'workspace';
@@ -18,6 +19,8 @@ export const LIMITS = Object.freeze({
   listPageSize: 48,
   maxRetainedJobs: 48,
   maxJobAgeMs: 7 * 86400_000,
+  maxPinnedJobs: 16,
+  maxPinnedAgeMs: 14 * 86400_000,
   outputHeadBytes: 4000,
   outputTailBytes: 12000,
   subagentTailBytes: 4000,
@@ -187,7 +190,7 @@ const samePathName = (a, b) => Boolean(a) && Boolean(b) && relative(resolve(a), 
 // worktrees stay reachable inside the guarded root that contains them; a deeper
 // guarded root (for example <botDir>/memory) still wins over an exemption on
 // its parent.
-function deploymentGuardPaths({ botDir, dataDir, packageDir, root, jobsDir }) {
+export function deploymentGuardPaths({ botDir, dataDir, packageDir, root, jobsDir }) {
   const guardedPaths = [];
   if (botDir) {
     guardedPaths.push(
@@ -314,9 +317,13 @@ export function settings(ctx) {
     platform: ctx?.platform,
   });
 
+  const effectiveEnvDenylist = ctx?.cfg?.envDenylist === undefined && policy.profile === 'public'
+    ? [...PUBLIC_DEFAULT_ENV_DENYLIST]
+    : envDenylist;
+
   return {
     mode, unrestricted, permissions, maxWaitMs, defaultTimeoutMs, idleAlertMs,
-    protectedPaths: guardedProtectedPaths, loginShell, isolateScope, envDenylist, ...subagents,
+    protectedPaths: guardedProtectedPaths, loginShell, isolateScope, envDenylist: effectiveEnvDenylist, ...subagents,
     ...sandbox, lanesDir,
     ...skills, skillsDir, skillApprovalFile,
     unconfinedExecute: cfg.unconfinedExecute,

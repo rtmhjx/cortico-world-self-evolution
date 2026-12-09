@@ -19,14 +19,17 @@ export class JobStore {
       onError = () => {},
       maxRetained = LIMITS.maxRetainedJobs,
       maxAgeMs = LIMITS.maxJobAgeMs,
+      maxPinned = LIMITS.maxPinnedJobs,
+      maxPinnedAgeMs = LIMITS.maxPinnedAgeMs,
       isPinned = () => false,
+      onEvictPinned,
       secretValues = [],
     },
   ) {
     if (typeof directory !== 'string' || !directory) throw new TypeError('INVALID_JOBS_DIRECTORY');
     if (!Number.isSafeInteger(maxRetained) || maxRetained < 1) throw new TypeError('INVALID_MAX_RETAINED');
     if (!Number.isFinite(maxAgeMs) || maxAgeMs <= 0) throw new TypeError('INVALID_MAX_AGE_MS');
-    Object.assign(this, { directory, maxRetained, maxAgeMs, isPinned, secretValues });
+    Object.assign(this, { directory, maxRetained, maxAgeMs, maxPinned, maxPinnedAgeMs, isPinned, onEvictPinned, secretValues });
     mkdirSync(directory, { recursive: true, mode: 0o700 });
     this.owner = new DatabaseSync(join(directory, '.workspace-jobs-lock.sqlite'));
     try {
@@ -117,6 +120,15 @@ export class JobStore {
       .sort((a, b) => (b.endedAt ?? b.startedAt) - (a.endedAt ?? a.startedAt));
     for (const [index, entry] of finished.entries()) {
       if (index >= this.maxRetained || now - (entry.endedAt ?? entry.startedAt) > this.maxAgeMs) this.forget(entry);
+    }
+    const pinned = [...this.records.values()]
+      .filter(entry => entry.state !== 'running' && this.isPinned(entry))
+      .sort((a, b) => (b.endedAt ?? b.startedAt) - (a.endedAt ?? a.startedAt));
+    for (const [index, entry] of pinned.entries()) {
+      if (index >= this.maxPinned || now - (entry.endedAt ?? entry.startedAt) > this.maxPinnedAgeMs) {
+        try { this.onEvictPinned?.(entry); } catch { /* best-effort cleanup hook */ }
+        this.forget(entry);
+      }
     }
   }
 

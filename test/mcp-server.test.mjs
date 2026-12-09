@@ -339,9 +339,7 @@ describe('MCP stdio server (zero-dependency JSON-RPC 2.0)', () => {
       const started = JSON.parse(runRes.result.content[0].text);
       assert.equal(started.state, 'running');
       assert.match(started.mcpAsyncHint, /workspace_job/);
-      assert.equal(started.securitySummary.applyGate, 'human-cli-only');
-
-      // Poll workspace_job until completed
+      assert.equal(started.securitySummary.applyGate, 'cli-tty-gated-with-host-execute');
       let finalJob = null;
       for (let i = 0; i < 30; i++) {
         await new Promise(r => setTimeout(r, 80));
@@ -451,9 +449,7 @@ describe('MCP stdio server (zero-dependency JSON-RPC 2.0)', () => {
       assert.deepEqual(started.mcpWaitClamped, { requestedMs: 5000, effectiveMs: 200 });
       assert.equal(started.pollTool, 'workspace_job');
       assert.deepEqual(started.pollArgs, { action: 'read', id: started.id });
-      assert.equal(started.securitySummary.applyGate, 'human-cli-only');
-
-      // Poll until done
+      assert.equal(started.securitySummary.applyGate, 'cli-tty-gated-with-host-execute');
       let doneJob = null;
       for (let i = 0; i < 30; i++) {
         await new Promise(r => setTimeout(r, 80));

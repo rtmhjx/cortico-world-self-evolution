@@ -258,6 +258,13 @@ function create(ctx) {
           if (owner !== lease) return;
           const runCfg = settings(ctx);
           if (runCfg.deprecated.length) host?.log?.warn('workspace.config', { deprecated: runCfg.deprecated });
+          if (runCfg.unrestricted) {
+            host?.log?.warn('workspace.security', {
+              mode: 'danger-full-access',
+              profile: runCfg.profile,
+              warning: 'danger-full-access disables workspace root containment and allows host-wide file access; verify this is intentional.',
+            });
+          }
           if (skillsEnabled(runCfg) && runCfg.skillsDir) {
             try {
               const gitError = ensureSkillsWorkspace(runCfg.skillsDir, { allowExecute: runCfg.permissions.has('execute') });

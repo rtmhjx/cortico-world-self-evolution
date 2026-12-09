@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { constants, lstatSync, readFileSync } from 'node:fs';
+import { constants, lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { access, readFile, stat } from 'node:fs/promises';
 import { dirname, isAbsolute, join, posix, resolve, win32 } from 'node:path';
 import { promisify } from 'node:util';
@@ -248,6 +248,20 @@ function assertSafeMountPath(value, label, { isExtraRoBind = false } = {}) {
   }
   if (SENSITIVE_MOUNT_PREFIXES.some(prefix => norm === prefix || norm.startsWith(`${prefix}/`))) {
     throw new Error(`WORKSPACE_SANDBOX_UNSAFE_MOUNT: unsafe system ${label} mount "${value}"`);
+  }
+  if (isExtraRoBind) {
+    let st;
+    try { st = lstatSync(value); } catch { st = null; }
+    if (st) {
+      if (st.isSymbolicLink()) {
+        throw new Error(`WORKSPACE_SANDBOX_UNSAFE_MOUNT: symlink extraRoBind is not allowed "${value}"`);
+      }
+      let real;
+      try { real = realpathSync(value); } catch { real = null; }
+      if (real && real !== value) {
+        assertSafeMountPath(real, `${label}(resolved)`, { isExtraRoBind: false });
+      }
+    }
   }
 }
 
@@ -707,10 +721,11 @@ export async function detectSandboxEngines(options = {}) {
         isolation: 'namespace',
         isTrueSandbox: true,
         reason: 'wsl.exe not found on Windows host',
-        remediation: 'Install WSL2 (`wsl --install`) and bubblewrap inside WSL (`sudo apt install bubblewrap`). Native AppContainer is planned for v2.6.',
+        remediation: 'Install WSL2 (`wsl --install`) and bubblewrap inside WSL (`sudo apt install bubblewrap`). Native AppContainer is planned for a future release.',
       };
     } else {
-      const res = await execProbe(wslPath, ['--exec', 'bwrap', ...BWRAP_PROBE_ARGS], {
+      const wslProbeArgs = ['--exec', 'bwrap', '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc', '--unshare-all', '/bin/sh', '-c', 'command -v node >/dev/null 2>&1'];
+      const res = await execProbe(wslPath, wslProbeArgs, {
         env: probeEnv,
         timeoutMs: probeTimeoutMs,
         signal,
@@ -724,10 +739,10 @@ export async function detectSandboxEngines(options = {}) {
           isolation: 'namespace',
           isTrueSandbox: true,
           networkModes: ['none'],
-          note: 'Native AppContainer isolation is deferred to v2.6; using WSL2 + bwrap.',
+          note: 'Native AppContainer isolation is deferred to a future release; using WSL2 + bwrap.',
         };
       } else {
-        const detail = (res.stderr || res.stdout || 'wsl bwrap probe failed').trim();
+        const detail = (res.stderr || res.stdout || 'wsl bwrap + node probe failed').trim();
         engines['wsl-bwrap'] = {
           engine: 'wsl-bwrap',
           tier: 'B-Win',
@@ -735,8 +750,8 @@ export async function detectSandboxEngines(options = {}) {
           executable: wslPath,
           isolation: 'namespace',
           isTrueSandbox: true,
-          reason: `WSL2 bwrap probe failed: ${detail}`,
-          remediation: 'Ensure a default WSL2 Linux distro is installed and install bubblewrap inside it (`sudo apt install bubblewrap`). Native AppContainer is deferred to v2.6.',
+          reason: `WSL2 bwrap/node probe failed: ${detail}`,
+          remediation: 'Ensure a default WSL2 Linux distro is installed with both bubblewrap and Node.js (`sudo apt install bubblewrap nodejs`). Native AppContainer is deferred to a future release.',
         };
       }
     }
@@ -785,8 +800,8 @@ export async function detectSandboxEngines(options = {}) {
     diagnostics,
     nativeAppContainer: {
       available: false,
-      plannedVersion: 'v2.6',
-      note: 'Native Windows AppContainer + Job Object isolation is deferred to v2.6; use WSL2 + bwrap or Podman/Docker on win32.',
+      plannedVersion: 'future',
+      note: 'Native Windows AppContainer + Job Object isolation is deferred to a future release; use WSL2 + bwrap or Podman/Docker on win32.',
     },
   };
 }
@@ -839,6 +854,7 @@ export function buildSandboxSpawnSpec(engineOrName, spec = {}) {
     command,
     args = [],
     image = process.env.CORTICO_WSE_SANDBOX_IMAGE || DEFAULT_SANDBOX_IMAGE,
+    pullPolicy = process.env.CORTICO_WSE_SANDBOX_PULL_POLICY || '',
     memory = '1g',
     pidsLimit = 128,
     tmpfsSize = '128m',
@@ -857,6 +873,9 @@ export function buildSandboxSpawnSpec(engineOrName, spec = {}) {
   }
   if (typeof image !== 'string' || !image || image.startsWith('-') || !/^[A-Za-z0-9][A-Za-z0-9._:/@-]*$/.test(image)) {
     throw new Error(`WORKSPACE_SANDBOX_UNSAFE_MOUNT: invalid sandbox image "${image}"`);
+  }
+  if (pullPolicy && !['never', 'missing'].includes(pullPolicy)) {
+    throw new Error(`WORKSPACE_SANDBOX_UNSAFE_MOUNT: invalid pullPolicy "${pullPolicy}" (expected never or missing)`);
   }
   if (typeof tmpfsSize !== 'string' || !/^[1-9]\d*[kmgKMG]?$/.test(tmpfsSize)) {
     throw new Error(`WORKSPACE_SANDBOX_UNSAFE_MOUNT: invalid tmpfsSize "${tmpfsSize}"`);
@@ -887,6 +906,7 @@ export function buildSandboxSpawnSpec(engineOrName, spec = {}) {
       : [command || 'node', ...args];
     const spawnArgs = [
       'run', '--rm', '-i',
+      ...(pullPolicy ? [`--pull=${pullPolicy}`] : []),
       '--network', 'none',
       '--read-only',
       '--cap-drop', 'ALL',
@@ -1013,9 +1033,11 @@ export function buildSandboxSpawnSpec(engineOrName, spec = {}) {
     const wslLane = toWslPath(laneDir);
     const wslHome = homeDir ? toWslPath(homeDir) : '';
     const wslRunner = runnerPath ? toWslPath(runnerPath) : '';
+    const convertWslArg = arg => (/^[A-Za-z]:[\\/]/.test(String(arg ?? '')) ? toWslPath(arg) : arg);
+    const wslCommand = !command || /(?:^|[\\/])node(?:\.exe)?$/i.test(command) ? 'node' : convertWslArg(command);
     const innerCmd = runnerPath
       ? ['node', runnerInSandbox, '--root', '/lane']
-      : [command || 'node', ...args];
+      : [wslCommand, ...args.map(convertWslArg)];
     const rlimitWrap = wrapCommandWithRlimit(innerCmd, {
       prlimitPath: null,
       rlimits: requestedRlimits,

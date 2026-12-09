@@ -57,7 +57,8 @@ export function createPolicy(options = {}) {
   const realRoot = root ? realpathNearestSync(root) : '';
   const realBotDir = botDir ? realpathNearestSync(botDir) : '';
   const realSkillsDir = skillsDir ? realpathNearestSync(skillsDir) : '';
-  const envPaths = processEnv.TINA_ALLOW_PROTECTED_WRITES === '1'
+  const allowProtectedEnvBypass = profile !== 'public' && processEnv.TINA_ALLOW_PROTECTED_WRITES === '1';
+  const envPaths = allowProtectedEnvBypass
     ? []
     : (processEnv.TINA_PROTECTED_WRITE_PATHS ?? '').split(delimiter).map(p => p.trim()).filter(Boolean);
   const protectedRoots = [...protectedPaths, ...envPaths].filter(Boolean).map(p => realpathNearestSync(resolve(p)));
@@ -128,7 +129,7 @@ export function createPolicy(options = {}) {
           reason: 'skill SKILL.md sha256 does not match approved-skills.json',
         };
       }
-      if (status !== 'approved' && (!ctx.sha256 || !ctx.approvedSha256)) {
+      if (status !== 'approved') {
         return {
           allowed: false,
           code: 'WORKSPACE_SKILL_NOT_APPROVED',

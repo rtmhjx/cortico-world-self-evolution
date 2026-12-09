@@ -130,11 +130,12 @@ export function checkPathBoundary({
 }
 
 export async function workspacePaths({
-  root, unrestricted, protectedPaths = [], guardedPaths = [], guardedExemptPaths = [], processEnv = process.env,
+  root, unrestricted, protectedPaths = [], guardedPaths = [], guardedExemptPaths = [], processEnv = process.env, profile = 'public',
 }) {
   root = await realpath(root);
   if (!(await stat(root)).isDirectory()) throw new Error('WORKSPACE_NOT_DIRECTORY');
-  const envPaths = processEnv.TINA_ALLOW_PROTECTED_WRITES === '1' ? []
+  const allowProtectedEnvBypass = profile !== 'public' && processEnv.TINA_ALLOW_PROTECTED_WRITES === '1';
+  const envPaths = allowProtectedEnvBypass ? []
     : (processEnv.TINA_PROTECTED_WRITE_PATHS ?? '').split(delimiter).map(p => p.trim()).filter(Boolean);
   const protectedRoots = await Promise.all([...protectedPaths, ...envPaths].map(p => canonical(resolve(p))));
   const guardedRoots = await Promise.all(guardedPaths.filter(Boolean).map(p => canonical(resolve(p))));

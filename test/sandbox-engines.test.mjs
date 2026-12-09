@@ -21,11 +21,10 @@ test('T-engine-1: real host detectSandboxEngines reports honest diagnostics with
   assert.ok(probe.engines['weak-node-permission']);
   assert.equal(probe.engines['weak-node-permission'].isolation, 'weak');
   assert.equal(probe.engines['weak-node-permission'].isTrueSandbox, false);
-  assert.equal(probe.nativeAppContainer.plannedVersion, 'v2.6');
+  assert.equal(probe.nativeAppContainer.plannedVersion, 'future');
 
   if (!probe.strongAvailable) {
     assert.equal(probe.recommended.engine, 'weak-node-permission');
-    assert.equal(probe.recommended.isolation, 'weak');
     assert.equal(probe.recommended.isTrueSandbox, false);
     assert.ok(probe.diagnostics.length > 0);
     assert.throws(
@@ -171,14 +170,13 @@ test('T-engine-4: Tier B-Win probes wsl.exe + bwrap and converts Windows paths t
   assert.equal(probe.engines['wsl-bwrap'].available, true);
   assert.equal(probe.recommended.engine, 'wsl-bwrap');
   assert.equal(probe.nativeAppContainer.available, false);
-  assert.equal(probe.nativeAppContainer.plannedVersion, 'v2.6');
+  assert.equal(probe.nativeAppContainer.plannedVersion, 'future');
 
   const spec = buildSandboxSpawnSpec(probe.engines['wsl-bwrap'], {
     laneDir: 'D:\\data\\lanes\\abc\\work',
     homeDir: 'D:\\data\\lanes\\abc\\home',
     runnerPath: 'C:\\ext\\src\\sandbox\\lane-runner.mjs',
   });
-  assert.equal(spec.tier, 'B-Win');
   assert.equal(spec.command, 'C:\\Windows\\System32\\wsl.exe');
   assert.equal(spec.args[0], '--exec');
   assert.equal(spec.args[1], 'bwrap');

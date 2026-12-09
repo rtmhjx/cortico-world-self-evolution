@@ -97,7 +97,7 @@ function verifyArtifact({ profile, dir, pkg }) {
     mkdirSync(join(botDir, 'memory'), { recursive: true });
     mkdirSync(dataDir, { recursive: true });
     mkdirSync(pkgOutside, { recursive: true });
-    writeFileSync(join(botDir, '.env'), 'SECRET=verify-secret-1234\n', 'utf8');
+    writeFileSync(join(botDir, '.env'), 'DEMO_ENV_KEY=<test-placeholder-value>\n', 'utf8');
     writeFileSync(join(botDir, 'config.json'), '{}\n', 'utf8');
 
     const probeScript = `

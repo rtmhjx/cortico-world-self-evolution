@@ -2,6 +2,32 @@ import { win32 } from 'node:path';
 
 const GIT_OVERRIDE_RE = /^GIT_(DIR|WORK_TREE|INDEX_FILE|COMMON_DIR|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|NAMESPACE)$/i;
 
+export const PUBLIC_DEFAULT_ENV_DENYLIST = Object.freeze([
+  'CORTICO_KEY_*',
+  '*_API_KEY',
+  '*_SECRET',
+  '*_TOKEN',
+  'GITHUB_TOKEN',
+  'NPM_TOKEN',
+  'AWS_SECRET_ACCESS_KEY',
+  'AWS_SESSION_TOKEN',
+]);
+
+function compileDenylist(envDenylist, win) {
+  const exact = new Set();
+  const patterns = [];
+  for (const raw of envDenylist ?? []) {
+    if (typeof raw !== 'string' || !raw) continue;
+    if (raw.includes('*')) {
+      const escaped = raw.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replaceAll('*', '.*');
+      patterns.push(new RegExp(`^${escaped}$`, win ? 'i' : ''));
+    } else {
+      exact.add(win ? raw.toUpperCase() : raw);
+    }
+  }
+  return (key, norm) => exact.has(norm) || patterns.some(re => re.test(key));
+}
+
 /**
  * Look up an environment variable, honoring Windows case-insensitive semantics
  * where later keys in a plain object override earlier ones.
@@ -44,7 +70,7 @@ export function normalizeSpawnEnv(
   const source = processEnv ?? process.env;
   const win = platform === 'win32';
   const normalize = key => (win ? key.toUpperCase() : key);
-  const blocked = new Set((envDenylist ?? []).map(normalize));
+  const isBlocked = compileDenylist(envDenylist, win);
   const entries = new Map();
 
   const apply = (obj, honorFilters) => {
@@ -55,7 +81,7 @@ export function normalizeSpawnEnv(
         entries.delete(norm);
         continue;
       }
-      if (honorFilters && (blocked.has(norm) || (stripGit && GIT_OVERRIDE_RE.test(key)))) continue;
+      if (honorFilters && (isBlocked(key, norm) || (stripGit && GIT_OVERRIDE_RE.test(key)))) continue;
       entries.set(norm, [key, value]);
     }
   };

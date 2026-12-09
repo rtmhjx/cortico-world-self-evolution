@@ -1,5 +1,9 @@
 #!/usr/bin/env node
-import { join, resolve } from 'node:path';
+import { createInterface } from 'node:readline/promises';
+import { existsSync } from 'node:fs';
+import { delimiter, dirname, join, resolve } from 'node:path';
+import { deploymentGuardPaths } from '../src/config.mjs';
+import { createPolicy } from '../src/policy/index.mjs';
 import {
   detectSandboxEngines,
   inspectLaneBundle,
@@ -15,9 +19,9 @@ function usage() {
     '  cortico-wse sandbox probe [--json]',
     '  cortico-wse lane list [--data-dir <dir>] [--json]',
     '  cortico-wse lane inspect <laneId> [--data-dir <dir>] [--json]',
-    '  cortico-wse lane apply <laneId> --approve-hash <bundleHash> --target <dir> [--data-dir <dir>] [--confirm-protected] [--allow-mode-change] [--json]',
+    '  cortico-wse lane apply <laneId> --approve-hash <bundleHash> --target <dir> [--data-dir <dir>] [--bot-dir <dir>] [--protected-paths <p1:p2>] [--confirm-protected] [--allow-mode-change] [--json]',
     '  cortico-wse lane discard <laneId> [--data-dir <dir>] [--force] [--json]',
-    '  cortico-wse mcp --root <dir> [--data-dir <dir>] [--bot-dir <dir>] [--profile public|unbound] [--mode workspace-write|read-only] [--execute] [--subagent] [--sandbox-only] [--sandbox-engine auto|podman|docker|bwrap|wsl-bwrap|weak] [--allow-weak-sandbox] [--allow-skills] [--no-skill-approval] [--max-wait-ms <ms>]',
+    '  cortico-wse mcp --root <dir> [--data-dir <dir>] [--bot-dir <dir>] [--allow-deployment-access] [--profile public|unbound] [--mode workspace-write|read-only] [--execute] [--subagent] [--sandbox-only] [--sandbox-engine auto|podman|docker|bwrap|wsl-bwrap|weak] [--allow-weak-sandbox] [--allow-skills] [--no-skill-approval] [--max-wait-ms <ms>]',
   ].join('\n');
 }
 
@@ -37,6 +41,8 @@ function parseArgs(argv) {
     if (arg === '--allow-weak-sandbox') { flags.allowWeakSandbox = true; continue; }
     if (arg === '--allow-skills') { flags.allowSkills = true; continue; }
     if (arg === '--no-skill-approval') { flags.noSkillApproval = true; continue; }
+    if (arg === '--allow-deployment-access') { flags.allowDeploymentAccess = true; continue; }
+    if (arg === '--non-interactive-test-approve') { flags.nonInteractiveTestApprove = true; continue; }
     if (arg.startsWith('--')) {
       const eq = arg.indexOf('=');
       if (eq !== -1) {
@@ -146,6 +152,7 @@ async function main() {
       root: flags.root,
       dataDir: flags['data-dir'],
       botDir: flags['bot-dir'],
+      allowDeploymentAccess: Boolean(flags.allowDeploymentAccess),
       profile: flags.profile,
       mode: flags.mode,
       execute: Boolean(flags.execute),
@@ -192,10 +199,56 @@ async function main() {
       const targetDir = flags.target;
       if (!approvedBundleHash) throw new Error('WORKSPACE_LANE_APPROVAL_REQUIRED: --approve-hash <bundleHash> is required');
       if (!targetDir) throw new Error('--target <dir> is required');
+
+      // N-01: Require interactive TTY human confirmation by default so an agent
+      // with host execute cannot silently self-approve a sandbox bundle in a script.
+      if (!flags.nonInteractiveTestApprove) {
+        if (!process.stdin.isTTY || !process.stderr.isTTY) {
+          throw new Error(
+            'WORKSPACE_LANE_INTERACTIVE_APPROVAL_REQUIRED: `cortico-wse lane apply` requires an interactive TTY for human confirmation (non-TTY scripted apply is refused).',
+          );
+        }
+        const rl = createInterface({ input: process.stdin, output: process.stderr });
+        try {
+          const shortHash = approvedBundleHash.trim().slice(0, 12);
+          const answer = (await rl.question(
+            `Confirm applying lane ${laneId} (hash ${shortHash}...) to ${resolve(targetDir)}? Type "${shortHash}" to proceed: `,
+          )).trim();
+          if (answer !== shortHash && answer !== approvedBundleHash.trim()) {
+            throw new Error('WORKSPACE_LANE_APPROVAL_REQUIRED: interactive human confirmation did not match bundleHash');
+          }
+        } finally {
+          rl.close();
+        }
+      }
+
       const dataDir = flags['data-dir'] ? resolve(flags['data-dir']) : undefined;
       const resolvedTarget = resolve(targetDir);
-      const defaultWorkspace = dataDir ? join(dataDir, 'workspace') : undefined;
-      const guardedExemptPaths = defaultWorkspace && resolvedTarget === defaultWorkspace ? [resolvedTarget] : [];
+      let botDir = flags['bot-dir'] ? resolve(flags['bot-dir']) : '';
+      if (!botDir) {
+        const looksLikeDeployment = dir =>
+          Boolean(dir) && ['config.json', 'memory', 'providers', '.env'].some(f => existsSync(join(dir, f)));
+        if (looksLikeDeployment(resolvedTarget)) botDir = resolvedTarget;
+        else if (dataDir && looksLikeDeployment(dirname(dataDir))) botDir = dirname(dataDir);
+      }
+      const protectedPaths = typeof flags['protected-paths'] === 'string'
+        ? flags['protected-paths'].split(delimiter).map(p => p.trim()).filter(Boolean).map(p => resolve(p))
+        : [];
+      const { guardedPaths, guardedExemptPaths } = deploymentGuardPaths({
+        botDir,
+        dataDir,
+        packageDir: '',
+        root: resolvedTarget,
+        jobsDir: dataDir ? join(dataDir, 'workspace-jobs') : '',
+      });
+      const policy = createPolicy({
+        root: resolvedTarget,
+        botDir,
+        permissions: ['read', 'write'],
+        protectedPaths,
+        guardedPaths,
+        guardedExemptPaths,
+      });
       const laneDir = manager.laneDir(laneId);
       await inspectLaneBundle({ laneDir });
       const result = await verifyAndApplyBundle({
@@ -203,9 +256,11 @@ async function main() {
         targetDir: resolvedTarget,
         approvedBundleHash,
         humanApproved: true,
+        policy,
         confirmProtectedPaths: Boolean(flags.confirmProtected),
         allowModeChange: Boolean(flags.allowModeChange),
-        guardedPaths: dataDir ? [dataDir] : [],
+        protectedPaths,
+        guardedPaths,
         guardedExemptPaths,
       });
       printOutput(result, flags.json, r => `Applied lane ${r.laneId} (${r.method}, bundleHash=${r.bundleHash}, files=${r.filesChanged.length})`);

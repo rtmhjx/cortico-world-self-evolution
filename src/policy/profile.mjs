@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { lstatSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
 import { isGuardedPath, isInside, realpathNearestSync } from '../runtime/paths.mjs';
@@ -6,6 +6,7 @@ import { isGuardedPath, isInside, realpathNearestSync } from '../runtime/paths.m
 // Compile-time ceiling: `scripts/build-profiles.mjs` flips this to 'unbound'
 // only when building the private `-unbound` distribution.
 export const MAX_PROFILE = 'public';
+export const MAX_PROFILE_FILE_BYTES = 64 * 1024;
 
 export const PROFILES = Object.freeze(['public', 'unbound']);
 const PROFILE_RANK = Object.freeze({ public: 0, unbound: 1 });
@@ -43,6 +44,19 @@ export function defaultProfileFilePath({
 }
 
 function readOutOfBandFile(filePath) {
+  let st;
+  try {
+    st = lstatSync(filePath);
+  } catch (error) {
+    if (error?.code === 'ENOENT') return null;
+    throw new Error(`WORKSPACE_INVALID_PROFILE: cannot stat profile file ${filePath}: ${error.message}`, { cause: error });
+  }
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new Error(`WORKSPACE_INVALID_PROFILE: profile file ${filePath} must be a regular non-symlink file`);
+  }
+  if (st.size > MAX_PROFILE_FILE_BYTES) {
+    throw new Error(`WORKSPACE_INVALID_PROFILE: profile file ${filePath} exceeds ${MAX_PROFILE_FILE_BYTES} bytes`);
+  }
   let raw;
   try {
     raw = readFileSync(filePath, 'utf8');

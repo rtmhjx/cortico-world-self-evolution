@@ -12,14 +12,26 @@ const launcherDirs = new Set();
 let exitCleanupRegistered = false;
 let launcher;
 
+function cleanupLauncherDirs() {
+  for (const dir of launcherDirs) {
+    try { rmSync(dir, { recursive: true, force: true }); } catch { /* Windows may still be releasing the image on host exit. */ }
+  }
+  launcherDirs.clear();
+}
+
 function registerExitCleanup() {
   if (exitCleanupRegistered) return;
   exitCleanupRegistered = true;
-  process.once('exit', () => {
-    for (const dir of launcherDirs) {
-      try { rmSync(dir, { recursive: true, force: true }); } catch { /* Windows may still be releasing the image on host exit. */ }
-    }
-  });
+  process.once('exit', cleanupLauncherDirs);
+  for (const sig of ['SIGINT', 'SIGTERM']) {
+    const onSignal = () => {
+      cleanupLauncherDirs();
+      if (process.listenerCount(sig) === 0) {
+        try { process.kill(process.pid, sig); } catch { process.exit(128); }
+      }
+    };
+    process.once(sig, onSignal);
+  }
 }
 
 async function isLiveFile(file) {

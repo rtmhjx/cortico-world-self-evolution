@@ -60,6 +60,8 @@ export function readApprovedSkills(approvalFile) {
   if (!approvalFile) return {};
   let parsed;
   try {
+    const st = safeLstat(approvalFile);
+    if (!st || st.isSymbolicLink() || !st.isFile() || st.size > BigInt(LIMITS.skillUsageBytesMax)) return {};
     parsed = JSON.parse(readFileSync(approvalFile, 'utf8'));
   } catch {
     return {};

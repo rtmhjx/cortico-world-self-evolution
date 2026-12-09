@@ -425,6 +425,7 @@ test('T-lane-5: World integrates workspace_subagent { sandbox: true } + workspac
     '--approve-hash', handoff.bundleHash,
     '--target', wsDir,
     '--data-dir', dataDir,
+    '--non-interactive-test-approve',
   ], { encoding: 'utf8' });
   assert.equal(await readFile(join(wsDir, 'tracked.txt'), 'utf8'), 'edited\n');
 

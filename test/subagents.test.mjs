@@ -57,7 +57,7 @@ test('the two switches gate discovery, cached handlers, low-level dispatch, prom
   const area = tempArea(t);
   const ctx = { botDir: area.root, dataDir: area.root, cfg: world.defaults() };
   const instance = world.create(ctx);
-  const host = { log: { warn: assert.fail } };
+  const host = { log: { warn(topic) { if (topic !== 'workspace.security') assert.fail(`Unexpected warn: ${topic}`); } } };
   const find = () => instance.tools().find(spec => spec.name === tool);
   const off = () => {
     assert.equal(find(), undefined);

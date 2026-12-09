@@ -380,11 +380,19 @@ export async function inspectLaneBundle({ laneDir, bundleDir } = {}) {
     throw new Error('WORKSPACE_LANE_HASH_MISMATCH: bundle directory is invalid or a symlink');
   }
 
+  const BUNDLE_FILE_CAPS = {
+    'manifest.json': 1 * 1024 * 1024,
+    'evidence.json': 2 * 1024 * 1024,
+    'patch.diff': 16 * 1024 * 1024,
+  };
   for (const name of ['manifest.json', 'patch.diff', 'evidence.json']) {
     const p = join(targetBundleDir, name);
     const st = await lstat(p).catch(() => null);
     if (!st || st.isSymbolicLink() || !st.isFile()) {
       throw new Error(`WORKSPACE_LANE_HASH_MISMATCH: bundle file ${name} missing or symlinked`);
+    }
+    if (st.size > BUNDLE_FILE_CAPS[name]) {
+      throw new Error(`WORKSPACE_LANE_BUNDLE_TOO_LARGE: bundle file ${name} exceeds ${BUNDLE_FILE_CAPS[name]} bytes`);
     }
   }
 
