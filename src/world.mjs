@@ -300,7 +300,7 @@ function create(ctx) {
 
 export default {
   id: ID,
-  label: '自我进化',
+  label: '超级智能体？',
   defaults,
   create,
   preflight(ctx) { settings(ctx); },

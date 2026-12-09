@@ -147,7 +147,7 @@ export function workspaceWebUi(language, snapshot, lampState, shellName) {
     error: error?.message,
   }[lampState];
   return {
-    label: zh ? '自我进化' : 'Self Evolution',
+    label: zh ? '超级智能体？' : 'Super Agent?',
     lamps: [{ label: zh ? '工作区' : 'Workspace', state: lampState, hint }],
     badges: [
       { label: zh ? '模式' : 'Mode', value: cfg.mode, tone: cfg.unrestricted ? 'on' : 'plain' },
@@ -160,10 +160,10 @@ export function workspaceWebUi(language, snapshot, lampState, shellName) {
     config: workspaceConfigGroups(zh),
     promptDocs: [{
       key: 'worlds.workspace.envPrompt',
-      title: zh ? '自我进化 · 环境提示词' : 'Self Evolution · Environment Prompt',
+      title: zh ? '超级智能体？ · 环境提示词' : 'Super Agent? · Environment Prompt',
       description: zh
-        ? '注入系统提示词，向模型说明「自我进化」底座已启用的工作区工具、访问边界与内置 SKILL.md 路径。'
-        : 'Injected into the system prompt to describe enabled workspace tools, access boundaries, and the built-in SKILL.md path.',
+        ? '注入系统提示词，向模型说明「超级智能体？」（Super Agent?）底座已启用的工作区工具、访问边界与内置 SKILL.md 路径。'
+        : 'Injected into the system prompt to describe enabled Super Agent? workspace tools, access boundaries, and the built-in SKILL.md path.',
       path: envPromptPath,
       role: 'envPrompt',
       vars: [

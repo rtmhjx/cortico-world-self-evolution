@@ -2,7 +2,7 @@
   "name": "cortico-world-self-evolution",
   "version": "2.6.0",
   "type": "module",
-  "description": "Cortico / Coopanion World for Linux and Windows starting safely in workspace-write mode with deployment/Memory guardrails, compile-time profile policy kernel, atomic file edits, shell commands, durable background jobs, coding agents with Git worktree or OS sandbox lanes (Podman/Docker/bwrap/WSL2 + human-only Apply Gate), and local Git-versioned skills (allowSkills).",
+  "description": "Super Agent? — Zero-dependency Cortico / Coopanion World and standalone MCP stdio server for Linux and Windows starting safely in workspace-write mode with deployment/Memory guardrails, hardlink rejection, compile-time profile policy kernel, atomic file edits, shell commands, durable background jobs, coding agents with Git worktree or OS sandbox lanes (Podman/Docker/bwrap/WSL2 + rlimit + human-only Apply Gate), and local Git-versioned skills (allowSkills).",
   "author": "rtmhjx (https://github.com/rtmhjx)",
   "main": "./src/world.mjs",
   "exports": "./src/world.mjs",
@@ -42,7 +42,7 @@
   "cortico": {
     "kind": "world",
     "api": 6,
-    "displayName": "自我进化",
+    "displayName": "超级智能体？",
     "icon": "assets/icon.svg",
     "describe": "describe.json",
     "tags": [
@@ -51,12 +51,12 @@
     ],
     "locales": {
       "zh": {
-        "displayName": "自我进化",
-        "description": "为 Cortico / Coopanion 提供默认仅限独立工作区（workspace-write）与部署/Memory 读写护栏安全起步的宿主文件读写与版本校验原子批改；内置编译期双 Profile 策略内核与分层沙箱支线（Podman/Docker、bwrap、WSL2 与弱隔离诚实降级，纯人工 bundleHash Apply Gate），支持在 WebUI 手动开启完整工作区、命令执行、后台作业完工唤醒、异步编码子代理，以及可选本地沉淀技能与人工审批（allowSkills）。"
+        "displayName": "超级智能体？",
+        "description": "「超级智能体？」（Super Agent?）为 Cortico / Coopanion 与独立 MCP 客户端提供默认仅限独立工作区（workspace-write）与部署/Memory 读写护栏安全起步的宿主文件读写、版本校验原子批改与零依赖 MCP stdio Server；内置编译期双 Profile 策略内核、多硬链接拦截（WORKSPACE_HARDLINK_DENIED）与分层 OS 沙箱支线（Podman/Docker、bwrap/WSL2 内置 rlimit 与纯人工 SHA-256 Apply Gate），支持在 WebUI 手动开启完整工作区、命令执行、后台作业完工唤醒、异步编码子代理，以及可选本地沉淀技能与人工审批（allowSkills）。"
       },
       "en": {
-        "displayName": "Self Evolution",
-        "description": "Starts safely in workspace-write mode with deployment/Memory guardrails, a compile-time profile policy kernel, and atomic file edits for Cortico / Coopanion. Manually opt into full-host workspace access, shell execution with durable background jobs, coding agents with Git worktrees or zero-credential OS sandbox lanes (Podman/Docker/bwrap/WSL2 + human-only Apply Gate), and opt-in local Git-versioned skills (allowSkills)."
+        "displayName": "Super Agent?",
+        "description": "Super Agent? starts safely in workspace-write mode with deployment/Memory guardrails, hardlink rejection, a compile-time profile policy kernel, atomic file edits, and a zero-dependency MCP stdio server for Cortico / Coopanion and standalone MCP hosts. Manually opt into full-host workspace access, shell execution with durable background jobs, coding agents with Git worktrees or zero-credential OS sandbox lanes (Podman/Docker/bwrap/WSL2 + rlimit + human-only SHA-256 Apply Gate), and opt-in local Git-versioned skills (allowSkills)."
       }
     }
   },

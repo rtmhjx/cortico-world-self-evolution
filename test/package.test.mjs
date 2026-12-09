@@ -26,7 +26,9 @@ test('T-pkg: package.json aligns with Cortina spec, has zero third-party deps, a
   assert.equal(existsSync(join(repoRoot, pkg.bin['cortico-wse'])), true);
   assert.equal(pkg.cortico.kind, 'world');
   assert.equal(pkg.cortico.api, 6);
-  assert.equal(pkg.cortico.displayName, '自我进化');
+  assert.equal(pkg.cortico.displayName, '超级智能体？');
+  assert.equal(pkg.cortico.locales.zh.displayName, '超级智能体？');
+  assert.equal(pkg.cortico.locales.en.displayName, 'Super Agent?');
   assert.equal(pkg.cortico.icon, 'assets/icon.svg');
   assert.equal(pkg.cortico.describe, 'describe.json');
   assert.deepEqual(pkg.cortico.tags, ['apps', 'unsafe']);

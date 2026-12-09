@@ -195,8 +195,11 @@ test('T-world-7: declarative webUi() exposes lamps, badges, config groups matchi
 
   const zhUi = instance.webUi('zh');
   const enUi = instance.webUi('en');
-  assert.equal(zhUi.label, '自我进化');
-  assert.equal(enUi.label, 'Self Evolution');
+  assert.equal(world.label, '超级智能体？');
+  assert.equal(zhUi.label, '超级智能体？');
+  assert.equal(enUi.label, 'Super Agent?');
+  assert.equal(zhUi.promptDocs[0].title, '超级智能体？ · 环境提示词');
+  assert.equal(enUi.promptDocs[0].title, 'Super Agent? · Environment Prompt');
   assert.equal(zhUi.lamps[0].state, 'offline');
   assert.equal(enUi.lamps[0].state, 'offline');
   assert.deepEqual(
