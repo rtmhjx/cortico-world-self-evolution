@@ -15,7 +15,7 @@ description: Self Evolution (wse) 按需冷手册：行哈希锚与范围读、w
   - 替换单行/区间：`{ at: "120:a3-134:9f", new: "..." }`（支持在 ±50 行内按唯一哈希自动重定位）
   - 行后插入：`{ at: "88:1c+", new: "..." }`
   - 删除行：`{ at: "120:a3-134:9f", new: "" }`
-  - 文本兜底：`{ old: "...", new: "..." }`（容忍行尾空白与整体缩进偏移）
+  - 文本兜底/窗口校验：`{ old: "...", new: "..." }`（容忍行尾空白与整体缩进偏移；可与 `N:hh` / `N:hh-M:hh` 范围 `at` 联用做锚点窗口校验）
 
 ## 2. 后台作业与 `until` 速查
 - **单次等待**：`workspace_job { action: "wait", id: "<id>", wait: 120, until: "READY port=\\d+" }`
@@ -23,6 +23,7 @@ description: Self Evolution (wse) 按需冷手册：行哈希锚与范围读、w
   - `until` 匹配新输出行即刻返回；限制长度 ≤ 256 字符、单行扫描 ≤ 4096 字符、拒绝嵌套量词以防 ReDoS。
 - **其余动作**：`tail`（默认 80 行）、`cancel`（强杀进程树与 systemd scope）、`list`。
 - **多步巡检（`workspace_run.steps`）**：前步失败后后续步骤恒定继续，每步独立回报 `exit` 并按预算水填输出。
+- **生命周期边界**：Windows / macOS 上的后台与常驻 job 会随主实例退出而结束（仅 Linux 用户级 systemd 且 `useScope: true` 可跨宿主重载保活）；独立守护进程请交给 `systemd` 或 Windows 计划任务（`schtasks`）。
 
 ## 3. 前像日志与 `wse` 回滚 CLI
 每次 `workspace_write` / `workspace_edit` 覆盖前自动把原文件内容存入 `<stateDir>/preimage/`（关键配置/服务文件会在回执打印 `id`）：
@@ -30,7 +31,7 @@ description: Self Evolution (wse) 按需冷手册：行哈希锚与范围读、w
 wse changed [--limit 20]          # 列出最近文件变更与 preimage id
 wse diff <path-or-id>             # 对比 preimage 与当前磁盘文件（unified diff）
 wse undo <path-or-id>             # 原子恢复到变更前状态（同时记录可逆 undo 日志）
-# 可传 --state-dir <dir> 或设置 WSE_STATE_DIR
+# 优先级：--state-dir <dir> > --config <path> > $WSE_STATE_DIR > ./preimage > ./.wse-state > ./wse-state > $CORTICO_COMPANION_DATA / $CORTICO_HOME > 向上查找 config.json
 ```
 
 ## 4. `WORKSPACE_*` 错误码 → 下一步
@@ -47,3 +48,8 @@ wse undo <path-or-id>             # 原子恢复到变更前状态（同时记�
 | `WORKSPACE_BINARY_FILE` | 含 NUL 字节的二进制文件 | 改用 `workspace_run`（如 `hexdump`/`xxd`/`python3`）检查 |
 | `WORKSPACE_JOB_NOT_FOUND` / `WORKSPACE_JOB_INVALID_UNTIL` | 作业 ID 不存在或 `until` 正则不合法/ReDoS | 用 `workspace_job { action: "list" }` 核对 ID，或简化正则 |
 | `WORKSPACE_CWD_NOT_FOUND` | `cwd` 目录不存在 | 修正 `cwd` 后重跑 |
+
+## 5. 完整版配齐入口
+
+- 当用户要求配齐完整版自我进化（蜂群 / 多流 / 热加载 / 自我记忆与反思）时，读 [`skills/full-stack-setup/SKILL.md`](../full-stack-setup/SKILL.md)。
+- **默认原则 · 重工程先找现成**：缺能力时先去 Cortico 扩展市场（`Pal-AI-Lab/cortico-extensions` 的 `catalog.json`）或 npm 搜现成 World，优先评估用 `cortico-world-hot-change` 热挂载或拆解复用，别急着从零手搓（细则见 full-stack-setup 指南 0.5 节）。

@@ -226,3 +226,56 @@ test('strict configs require completed validation at and beyond 2 MiB, ordinary 
   assert.match(await workspaceWrite({ path: 'ordinary.json', text: original }, ctx), /skipped .*too-large/);
   assert.match(await workspaceEdit({ path: 'ordinary.json', old: '1', new: '2' }, ctx), /skipped .*too-large/);
 });
+
+test('workspaceEdit handles at+old window scoping, blank field tolerance, and actionable invalid-at diagnostics', async t => {
+  const ctx = await makeCtx(t);
+  await workspaceWrite({
+    path: 'multi.mjs',
+    text: 'const first = "dup";\nfunction run() {\n  const x = 1;\n}\nconst second = "dup";\n',
+  }, ctx);
+
+  const h2 = lineHash('function run() {');
+  const h4 = lineHash('}');
+  const h5 = lineHash('const second = "dup";');
+
+  // Top-level shorthand with valid at range + old
+  const scoped = await workspaceEdit({
+    path: 'multi.mjs',
+    at: `2:${h2}-4:${h4}`,
+    old: 'const x = 1;',
+    new: 'const x = 42;',
+  }, ctx);
+  assert.match(scoped, /^EDIT multi\.mjs \(1 replacement, 5 lines\)/);
+  assert.match(scoped, /\|  const x = 42;/);
+
+  // Scoped at+old disambiguates second "dup"
+  const secondDup = await workspaceEdit({
+    path: 'multi.mjs',
+    edits: [{ at: `5:${h5}`, old: '"dup"', new: '"two"' }],
+  }, ctx);
+  assert.match(secondDup, /^EDIT multi\.mjs/);
+  assert.equal(
+    await readFile(join(ctx.rootDir, 'multi.mjs'), 'utf8'),
+    'const first = "dup";\nfunction run() {\n  const x = 42;\n}\nconst second = "two";\n',
+  );
+
+  // Blank at is ignored so old succeeds; blank old is ignored so at succeeds
+  await workspaceEdit({ path: 'multi.mjs', edits: [{ at: '', old: '"two"', new: '"2"' }] }, ctx);
+  await workspaceEdit({ path: 'multi.mjs', edits: [{ at: `1:${lineHash('const first = "dup";')}`, old: '  ', new: 'const first = "1";' }] }, ctx);
+  assert.equal(
+    await readFile(join(ctx.rootDir, 'multi.mjs'), 'utf8'),
+    'const first = "1";\nfunction run() {\n  const x = 42;\n}\nconst second = "2";\n',
+  );
+
+  // Non-blank invalid placeholder at + old reports WORKSPACE_EDIT_INVALID_ANCHOR with omit `at` hint
+  await assert.rejects(
+    workspaceEdit({ path: 'multi.mjs', edits: [{ at: 'unused', old: '"2"', new: '"3"' }] }, ctx),
+    err => /WORKSPACE_EDIT_INVALID_ANCHOR/.test(err.message) && /omit `at`/.test(err.message),
+  );
+
+  // Valid at range + unmatched old reports WORKSPACE_EDIT_NOT_FOUND with fresh N:hh| anchors
+  await assert.rejects(
+    workspaceEdit({ path: 'multi.mjs', edits: [{ at: `2:${h2}-4:${h4}`, old: 'missing_inside', new: 'y' }] }, ctx),
+    err => /WORKSPACE_EDIT_NOT_FOUND/.test(err.message) && err.message.includes(`2:${h2}|function run() {`),
+  );
+});

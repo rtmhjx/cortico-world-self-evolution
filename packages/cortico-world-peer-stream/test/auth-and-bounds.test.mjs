@@ -74,7 +74,7 @@ describe('auth & loopback boundaries', () => {
       await assert.rejects(() => world.start(createMockHost()), { code: 'NON_LOOPBACK_HOST_FORBIDDEN' });
     }
 
-    assert.throws(() => assertLoopbackUrl('http://203.0.113.10:7801/v1/messages'), {
+    assert.throws(() => assertLoopbackUrl('http://203.0.113.10:4321/v1/messages'), {
       code: 'NON_LOOPBACK_URL_FORBIDDEN',
     });
   });
@@ -260,7 +260,7 @@ describe('Cortico World API 6 & package manifest contract', () => {
   it('provides sanitized worker deployment config template', () => {
     const cfgPath = new URL('../deploy/config.worker.example.json', import.meta.url);
     const cfg = JSON.parse(readFileSync(cfgPath, 'utf8'));
-    assert.equal(cfg.web.port, 7790);
+    assert.equal(cfg.web.port, 4341);
     assert.equal(cfg.worlds['peer-stream'].enabled, true);
     assert.equal(cfg.worlds['peer-stream'].port, 7811);
     assert.equal(cfg.worlds['external-notify'].enabled, false);
@@ -268,7 +268,7 @@ describe('Cortico World API 6 & package manifest contract', () => {
     assert.equal(cfg.worlds['im-bridge'].enabled, false);
     assert.equal(cfg.selfMem.agentId, 'peer-worker');
     assert.equal(cfg.selfMem.allowSelfPatch, false);
-    assert.equal(cfg.selfMem.remoteUrl, 'http://127.0.0.1:8896');
+    assert.equal(cfg.selfMem.remoteUrl, 'http://127.0.0.1:4310');
     assert.deepEqual(cfg.selfMem.rounds, { soft: 24, hard: 30 });
     assert.ok(cfg.selfMem.remoteToken.startsWith('__REPLACE_'));
   });

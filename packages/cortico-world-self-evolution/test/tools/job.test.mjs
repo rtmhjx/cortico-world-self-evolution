@@ -161,3 +161,23 @@ test('WSE-P2-02: workspaceJob supports session backgrounding, list with sessions
   await assert.rejects(workspaceJob({ action: 'input', id: regId }, ctx), TypeError);
   await workspaceJob({ action: 'cancel', id: regId }, ctx);
 });
+
+test('P1-4: tail on a running 0B job hints workspace_job wait, and the hint is absent once output exists', async t => {
+  const ctx = makeCtx(t);
+  await mkdir(ctx.rootDir, { recursive: true });
+
+  const bg = await workspaceRun({ ...node('setTimeout(() => process.exit(0), 800)'), wait: 0 }, ctx);
+  const id = bg.match(/^RUN bg id=(\S+)/)[1];
+
+  const tailed = await workspaceJob({ action: 'tail', id, lines: 5 }, ctx);
+  const lines = tailed.split('\n');
+  assert.ok(lines[0].length <= 160);
+  assert.match(lines[0], new RegExp(`^JOB ${id} tail \\(running, last 5 lines, 0B\\)$`));
+  assert.match(tailed, /^hint: no output yet; use workspace_job\(action="wait", id="[^"]+"\) to wait for completion instead of polling tail\.$/m);
+  assert.match(tailed, /^log: /m);
+
+  const done = await workspaceJob({ action: 'wait', id, wait: 5 }, ctx);
+  assert.match(done, /^JOB /);
+  const after = await workspaceJob({ action: 'tail', id, lines: 5 }, ctx);
+  assert.doesNotMatch(after, /^hint: /m);
+});

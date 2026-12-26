@@ -91,7 +91,10 @@ export async function workspaceJob(args = {}, ctx = {}) {
     const res = await mgr.tail(id, linesCount, maxBytes);
     const state = res.status === 'running' ? 'running' : `${res.status} exit=${res.code ?? res.signal ?? 'null'}`;
     const head = capAnchor(`JOB ${id} tail (${state}, last ${linesCount} lines, ${fmtSize(res.totalBytes)})`);
-    return [head, `log: ${res.logPath}`, res.output].filter(Boolean).join('\n');
+    const hint = res.status === 'running' && res.totalBytes === 0
+      ? `hint: no output yet; use workspace_job(action="wait", id="${id}") to wait for completion instead of polling tail.`
+      : '';
+    return [head, hint, `log: ${res.logPath}`, res.output].filter(Boolean).join('\n');
   }
 
   if (action === 'input') {

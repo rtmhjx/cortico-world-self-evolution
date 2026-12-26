@@ -4,6 +4,7 @@ import { resolvePath } from '../io/fsx.mjs';
 import { DEFAULT_MAX_LOG_BYTES, readLogView } from '../io/proc.mjs';
 import { ensureSessionManager, parseSessionSpec } from '../io/sessions.mjs';
 import { DEFAULT_WAIT_SEC } from '../config.mjs';
+import { assertRunInputClean } from '../io/transport-guard.mjs';
 
 const DEFAULT_OUTPUT_BYTES = 10 * 1024;
 const DEFAULT_OK_OUTPUT_BYTES = 2560;
@@ -68,6 +69,9 @@ function invocation({ script, command, args }, prefix = '', sessionLang) {
   if (typeof command !== 'string' || !command.trim() || command.includes('\0')
       || !Array.isArray(argv) || argv.some(a => typeof a !== 'string' || a.includes('\0'))) {
     throw new TypeError(`${prefix}command must be a non-empty string and args must be strings`);
+  }
+  if (argv.length === 0 && /\s/.test(command)) {
+    throw new TypeError(`${prefix}command must be a single executable path without whitespace; pass the shell line as script, or split executable and arguments into command + args`);
   }
   if (!sessionLang) return { command, args: argv };
   if (sessionLang === 'powershell') {
@@ -208,6 +212,7 @@ async function runSteps(steps, baseCwd, opts) {
 export async function workspaceRun(args = {}, ctx = {}) {
   const signal = ctx?.signal;
   signal?.throwIfAborted();
+  if (ctx?.invalidUrlGuard !== false) assertRunInputClean(args);
   const jobManager = ctx?.jobManager;
   const sessionManager = ensureSessionManager(ctx);
   if (!jobManager && !sessionManager) throw new Error('WORKSPACE_JOBS_UNAVAILABLE');

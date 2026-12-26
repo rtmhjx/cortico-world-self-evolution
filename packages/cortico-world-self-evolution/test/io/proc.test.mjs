@@ -441,3 +441,23 @@ test('cancel terminates a live child and grandchild and releases the log', async
   assert.equal(alive(proc.pid), false);
   await rm(proc.logPath);
 });
+
+test('Windows detached spawn is skipped for powershell/pwsh binaries (bare, uppercased or full path)', async () => {
+  const { isWindowsPowerShellBin, shouldDetach } = await import('../../src/io/proc.mjs');
+  for (const bin of [
+    'powershell', 'powershell.exe', 'pwsh', 'pwsh.exe', 'PWSH.EXE', 'PowerShell.EXE',
+    'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
+    'C:\\Program Files\\PowerShell\\7\\pwsh.exe',
+    'C:/Program Files/PowerShell/7/pwsh.exe',
+  ]) {
+    assert.equal(isWindowsPowerShellBin(bin), true, `expected PowerShell shell: ${bin}`);
+    assert.equal(shouldDetach({ win: true, jobId: 'j1-abc', shellBin: bin }), false, `must not detach: ${bin}`);
+  }
+  for (const bin of ['node', 'node.exe', 'bash', '/bin/bash', 'pwshx', 'mypwsh.exe', 'pwsh.cmd']) {
+    assert.equal(isWindowsPowerShellBin(bin), false, `expected non-PowerShell shell: ${bin}`);
+    assert.equal(shouldDetach({ win: true, jobId: 'j1-abc', shellBin: bin }), true, `expected detach: ${bin}`);
+  }
+  assert.equal(shouldDetach({ win: true, jobId: undefined, shellBin: 'node.exe' }), false);
+  assert.equal(shouldDetach({ win: false, jobId: undefined, shellBin: '/bin/bash' }), true);
+  assert.equal(shouldDetach({ win: false, jobId: 'j1-abc', shellBin: 'pwsh' }), true);
+});

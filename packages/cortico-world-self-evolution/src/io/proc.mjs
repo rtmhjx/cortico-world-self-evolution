@@ -31,6 +31,13 @@ const SENSITIVE_ENV_KEY_RE = /^(?:ANTHROPIC_|OPENAI_)|(?:^|_)(?:API_?KEY|TOKEN|S
 
 export const isSensitiveEnvKey = key => typeof key === 'string' && SENSITIVE_ENV_KEY_RE.test(key);
 
+// Windows PowerShell 5.1 (`powershell.exe`) and 7+ (`pwsh.exe`) exit silently with empty output
+// under DETACHED_PROCESS; match both shells whether bare, uppercased, or given as a full path.
+const WINDOWS_PS_BIN_RE = /^(?:.*[\\/])?(?:powershell|pwsh)(?:\.exe)?$/i;
+export const isWindowsPowerShellBin = bin => typeof bin === 'string' && WINDOWS_PS_BIN_RE.test(bin);
+export const shouldDetach = ({ win = windows, jobId, shellBin } = {}) =>
+  !win || (Boolean(jobId) && !isWindowsPowerShellBin(shellBin));
+
 export function buildChildEnv(baseEnv = process.env, extraEnv, stateDir) {
   // Normalize Path before merging. Windows treats PATH and Path as the same key.
   const envKey = key => windows && key.toUpperCase() === 'PATH' ? 'PATH' : key;
@@ -446,8 +453,8 @@ export async function runProcess({
     }
     signal?.throwIfAborted();
     const hasStdin = stdin !== undefined && stdin !== null;
-    // Windows PowerShell 5.1 exits silently with empty output under DETACHED_PROCESS.
-    const detached = !windows || (Boolean(jobId) && !/^powershell(?:\.exe)?$/i.test(shellBin));
+    // Windows PowerShell (5.1 and 7+) exits silently with empty output under DETACHED_PROCESS.
+    const detached = shouldDetach({ win: windows, jobId, shellBin });
     child = spawn(shellBin, shellArgs, {
       cwd, env: spawnEnv, stdio: [hasStdin ? 'pipe' : 'ignore', logHandle.fd, logHandle.fd],
       detached, windowsHide: true,

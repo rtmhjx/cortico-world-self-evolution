@@ -1,6 +1,6 @@
 import { describe, it, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -12,7 +12,6 @@ import { PeerTaskStore } from '../src/protocol.mjs';
 import { formatCompactStatus } from '../src/peer-cli.mjs';
 
 const CLI_PATH = fileURLToPath(new URL('../src/peer-cli.mjs', import.meta.url));
-const DISPATCH_SCRIPT = fileURLToPath(new URL('../../../toolkit/kit/scripts/dispatch', import.meta.url));
 const cleanups = [];
 
 function makeTempDir() {
@@ -840,8 +839,7 @@ describe('v0.2.4 static ENV_PROMPT (KV prefix preservation) & tail gauge', () =>
     );
   });
 
-  it('stays 100% compatible with toolkit/kit/scripts/dispatch status/send/steer/cancel and peer-cli report', async () => {
-    assert.equal(existsSync(DISPATCH_SCRIPT), true, 'dispatch script must exist for compatibility verification');
+  it('stays 100% compatible with peer-cli status/dispatch/steer/cancel and report fence loop', async () => {
     const dir = makeTempDir();
     const token = 'dispatch-compat-token';
     const tokenFile = makeTokenFile(dir, 'worker.token', token);
@@ -865,82 +863,52 @@ describe('v0.2.4 static ENV_PROMPT (KV prefix preservation) & tail gauge', () =>
     cleanups.push(() => world.stop());
 
     const baseUrl = `http://127.0.0.1:${world.address().port}`;
-    const windows = process.platform === 'win32';
-    const peerCliWrapper = join(dir, windows ? 'peer-cli.cmd' : 'peer-cli');
-    if (windows) {
-      writeFileSync(peerCliWrapper, `@echo off\r\n"${process.execPath}" "${CLI_PATH}" %*\r\n`);
-    } else {
-      writeFileSync(peerCliWrapper, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(CLI_PATH)} "$@"\n`, { mode: 0o755 });
-    }
-    const python = [['python3'], ['python'], ['py', '-3']].find(([bin, ...args]) =>
-      spawnSync(bin, [...args, '-c', 'import sys; assert sys.version_info >= (3, 10)'], { windowsHide: true }).status === 0);
-    assert.ok(python, 'dispatch integration requires Python 3.10+');
-    const dispatch = args => runSubprocess(python[0], [...python.slice(1), DISPATCH_SCRIPT, ...args], { PYTHONUTF8: '1' });
+    const peerCli = (args) => runSubprocess(process.execPath, [CLI_PATH, ...args]);
 
-    const targetsFile = join(dir, 'dispatch-targets.json');
-    const episodesFile = join(dir, 'episodes.jsonl');
-    writeFileSync(targetsFile, JSON.stringify({
-      schemaVersion: 1,
-      peerCli: peerCliWrapper,
-      runsRoot: dir,
-      targets: {
-        workerA: {
-          type: 'peer',
-          url: baseUrl,
-          tokenFile,
-          service: 'test-worker.service',
-        },
-      },
-    }), 'utf8');
-
-    // 1. dispatch status workerA --json (idle)
-    const stIdle = await dispatch([
-      'status', 'workerA', '--targets-file', targetsFile, '--json',
-    ]);
+    // 1. status --compact (idle)
+    const stIdle = await peerCli(['status', '--compact', '--url', baseUrl, '--token-file', tokenFile]);
     assert.equal(stIdle.status, 0, stIdle.stderr);
-    const stIdleObj = JSON.parse(stIdle.stdout);
-    assert.equal(stIdleObj.ok, true);
-    assert.equal(stIdleObj.targets.workerA.idle, true);
-    assert.ok(stIdleObj.targets.workerA.raw.includes('assignmentRev=0'));
-    assert.ok(stIdleObj.targets.workerA.raw.includes('lastReportSeq=0'));
+    assert.ok(stIdle.stdout.includes('task=idle'));
+    assert.ok(stIdle.stdout.includes('assignmentRev=0'));
+    assert.ok(stIdle.stdout.includes('lastReportSeq=0'));
 
-    // 2. dispatch send --to workerA
-    const sendRes = await dispatch([
-      'send', '--to', 'workerA',
-      '--task', 'sample-smoke',
+    // 2. dispatch
+    const sendRes = await peerCli([
+      'dispatch',
+      '--url', baseUrl,
+      '--token-file', tokenFile,
+      '--task-id', 'sample-smoke',
       '--goal', 'Verify dispatch CLI compat',
       '--text', 'Execute smoke test',
-      '--targets-file', targetsFile,
-      '--episodes-file', episodesFile,
-      '--json',
     ]);
     assert.equal(sendRes.status, 0, sendRes.stderr);
     const sendObj = JSON.parse(sendRes.stdout);
     assert.equal(sendObj.ok, true);
-    assert.equal(sendObj.event.epoch, 1);
-    assert.equal(sendObj.postStatus.idle, false);
-    assert.equal(sendObj.postStatus.taskId, 'sample-smoke');
-    assert.ok(sendObj.postStatus.raw.includes('assignmentRev=1'));
+    assert.equal(sendObj.task.epoch, 1);
+    assert.equal(sendObj.task.assignmentRev, 1);
 
-    // 3. dispatch steer --to workerA
-    const steerRes = await dispatch([
-      'steer', '--to', 'workerA',
-      '--task', 'sample-smoke',
+    const stAfterSend = await peerCli(['status', '--compact', '--url', baseUrl, '--token-file', tokenFile]);
+    assert.equal(stAfterSend.status, 0, stAfterSend.stderr);
+    assert.ok(stAfterSend.stdout.includes('task=sample-smoke'));
+    assert.ok(stAfterSend.stdout.includes('assignmentRev=1'));
+
+    // 3. steer
+    const steerRes = await peerCli([
+      'steer',
+      '--url', baseUrl,
+      '--token-file', tokenFile,
+      '--task-id', 'sample-smoke',
       '--text', 'Proceed to hop 2',
-      '--targets-file', targetsFile,
-      '--episodes-file', episodesFile,
-      '--json',
     ]);
     assert.equal(steerRes.status, 0, steerRes.stderr);
     const steerObj = JSON.parse(steerRes.stdout);
     assert.equal(steerObj.ok, true);
-    if (steerObj.hopInfo !== undefined) {
-      assert.deepEqual(steerObj.hopInfo, { hop: 1, maxHops: 10, remaining: 9 });
-    }
+    assert.equal(steerObj.task.hop, 2);
+    assert.equal(steerObj.task.assignmentRev, 2);
 
     // 4. peer-cli report --compact using current fence
-    const repCliRes = await runSubprocess(process.execPath, [
-      CLI_PATH, 'report',
+    const repCliRes = await peerCli([
+      'report',
       '--url', baseUrl,
       '--token-file', tokenFile,
       '--task-id', 'sample-smoke',
@@ -957,26 +925,22 @@ describe('v0.2.4 static ENV_PROMPT (KV prefix preservation) & tail gauge', () =>
     assert.ok(repCliRes.stdout.includes('assignmentRev=2'));
     assert.ok(repCliRes.stdout.includes('reportSeq=1'));
 
-    // 5. dispatch cancel --to workerA
-    const cancelRes = await dispatch([
-      'cancel', '--to', 'workerA',
-      '--task', 'sample-smoke',
+    // 5. cancel
+    const cancelRes = await peerCli([
+      'cancel',
+      '--url', baseUrl,
+      '--token-file', tokenFile,
+      '--task-id', 'sample-smoke',
       '--text', 'Smoke finished',
-      '--targets-file', targetsFile,
-      '--episodes-file', episodesFile,
-      '--json',
     ]);
     assert.equal(cancelRes.status, 0, cancelRes.stderr);
     const cancelObj = JSON.parse(cancelRes.stdout);
     assert.equal(cancelObj.ok, true);
 
-    const stFinal = await dispatch([
-      'status', 'workerA', '--targets-file', targetsFile, '--json',
-    ]);
+    const stFinal = await peerCli(['status', '--compact', '--url', baseUrl, '--token-file', tokenFile]);
     assert.equal(stFinal.status, 0, stFinal.stderr);
-    const stFinalObj = JSON.parse(stFinal.stdout);
-    assert.equal(stFinalObj.targets.workerA.idle, true);
-    assert.ok(stFinalObj.targets.workerA.raw.includes('assignmentRev=3'));
-    assert.ok(stFinalObj.targets.workerA.raw.includes('lastReportSeq=1'));
+    assert.ok(stFinal.stdout.includes('task=idle'));
+    assert.ok(stFinal.stdout.includes('assignmentRev=3'));
+    assert.ok(stFinal.stdout.includes('lastReportSeq=1'));
   });
 });

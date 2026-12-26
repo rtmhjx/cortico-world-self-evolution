@@ -105,8 +105,10 @@ test('formatNotFoundMessage preserves WSE-P0-06 score >= 0.9 transport warning',
 
   for (const [fn, pat] of [
     [() => applyEditsDetailed('a\n', [{ at: '1:aa' }]), /requires string new$/],
-    [() => applyEditsDetailed('a\n', [{ at: '1:aa', old: 'a', new: 'b' }]), /cannot combine at with old$/],
-    [() => applyEditsDetailed('a\n', [{ old: '', new: 'b' }]), /edits\[0\]\.old must be a non-empty string$/],
+    [() => applyEditsDetailed('a\n', [{ at: '1:aa+', old: 'a', new: 'b' }]), /omit `at` or `old`/],
+    [() => applyEditsDetailed('a\n', [{ old: 123, new: 'b' }]), /edits\[0\]\.old must be a non-empty string$/],
+    [() => applyEditsDetailed('a\n', [{ old: '', new: 'b' }]), /requires at or old$/],
+    [() => applyEditsDetailed('a\n', [{ at: '   ', old: ' \t ', new: 'b' }]), /requires at or old$/],
     [() => applyEditsDetailed('a\n', [{ new: 'b' }]), /requires at or old$/],
     [() => editList({}), /\{ at \| old, new \}/],
   ]) {
@@ -115,6 +117,10 @@ test('formatNotFoundMessage preserves WSE-P0-06 score >= 0.9 transport warning',
       err => err instanceof TypeError && pat.test(err.message) && !/oldString|newString|startLine/.test(err.message),
     );
   }
+  assert.throws(
+    () => applyEditsDetailed('a\n', [{ at: '1:aa', startLine: 1, new: 'b' }]),
+    err => err instanceof TypeError && /cannot combine at with startLine\/endLine$/.test(err.message),
+  );
 });
 
 test('editList, line-range edits, scoped oldString, no-op, and buildContextPreview behave cleanly', () => {
@@ -212,4 +218,101 @@ test('adjacent N:hh+ insert and N+1:hh replace are order-independent and boundar
   assert.ok(utf8ByteLength(mbPreview) <= 90);
   assert.equal(Buffer.from(mbPreview, 'utf8').toString('utf8'), mbPreview);
   assert.equal(/[\uD800-\uDFFF]/.test(mbPreview.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g, '')), false);
+});
+
+test('at + old window scoping, blank placeholders, insert-anchor rejection, and invalid-anchor guidance', () => {
+  const doc = [
+    'const target = "first";',
+    'function block() {',
+    '  const a = 1;',
+    '  const b = 2;',
+    '}',
+    'const target = "second";',
+  ].join('\n');
+  const h1 = lineHash('const target = "first";');
+  const h2 = lineHash('function block() {');
+  const h5 = lineHash('}');
+  const h6 = lineHash('const target = "second";');
+
+  // 1) at range/single + old disambiguates repeated text and preserves surrounding lines
+  const scopedRange = applyEditsDetailed(doc, [
+    { at: `2:${h2}-5:${h5}`, old: 'const a = 1;\nconst b = 2;', new: 'const a = 10;\nconst b = 20;' },
+  ]);
+  assert.equal(scopedRange.normalizedIndent, true);
+  assert.equal(scopedRange.text, 'const target = "first";\nfunction block() {\n  const a = 10;\n  const b = 20;\n}\nconst target = "second";');
+
+  const scopedSingle = applyEditsDetailed(doc, [
+    { at: `6:${h6}`, old: '"second"', new: '"updated"' },
+  ]);
+  assert.equal(scopedSingle.text.endsWith('const target = "updated";'), true);
+  assert.equal(scopedSingle.results[0].lineStart, 6);
+
+  // Shifted anchor window + old still relocates and marks relocated:true
+  const shifted = '// header\n' + doc;
+  const relocScoped = applyEditsDetailed(shifted, [
+    { at: `2:${h2}-5:${h5}`, old: '  const a = 1;', new: '  const a = 99;' },
+  ]);
+  assert.equal(relocScoped.results[0].relocated, true);
+  assert.equal(relocScoped.results[0].lineStart, 4);
+  assert.ok(relocScoped.text.includes('  const a = 99;'));
+
+  // 2) at range + mismatched old fails with WORKSPACE_EDIT_NOT_FOUND and fresh N:hh| anchors of that window
+  assert.throws(
+    () => applyEditsDetailed(doc, [{ at: `2:${h2}-5:${h5}`, old: 'totally_unrelated_xyz', new: 'x' }], { currentVersion: '10:v1' }),
+    err => /WORKSPACE_EDIT_NOT_FOUND/.test(err.message)
+      && /anchor lines 2-5/.test(err.message)
+      && err.message.includes(`2:${h2}|function block() {`)
+      && err.message.includes(`5:${h5}|}`)
+      && /omit `old`/.test(err.message)
+      && !/oldString|newString|startLine/.test(err.message),
+  );
+
+  // Near-exact miss inside at window preserves transport corruption warning; match outside window is noted
+  assert.throws(
+    () => applyEditsDetailed(doc, [{ at: `2:${h2}-5:${h5}`, old: 'function block() {\n  const a = 1;\n  const b = 9;\n}', new: 'x' }]),
+    err => /WORKSPACE_EDIT_NOT_FOUND/.test(err.message)
+      && /payload may be corrupted in transport/.test(err.message)
+      && err.message.includes(`2:${h2}|function block() {`),
+  );
+  assert.throws(
+    () => applyEditsDetailed(doc, [{ at: `2:${h2}-5:${h5}`, old: 'const target = "second";', new: 'x' }]),
+    err => /WORKSPACE_EDIT_NOT_FOUND/.test(err.message)
+      && /closest match elsewhere \(lines 6-6/.test(err.message)
+      && err.message.includes(`2:${h2}|function block() {`),
+  );
+
+  // Stale anchor hash + old still enforces WORKSPACE_EDIT_ANCHOR_MISMATCH
+  assert.throws(
+    () => applyEditsDetailed(doc, [{ at: '6:zz', old: '"second"', new: '"updated"' }]),
+    /WORKSPACE_EDIT_ANCHOR_MISMATCH/,
+  );
+
+  // 3) Empty or whitespace-only at / old is ignored when the counterpart is valid
+  const blankAt = applyEditsDetailed(doc, [{ at: '  ', old: 'const target = "first";', new: 'const target = "1st";' }]);
+  assert.ok(blankAt.text.startsWith('const target = "1st";'));
+
+  const blankOld = applyEditsDetailed(doc, [{ at: `1:${h1}`, old: '', new: 'const target = "uno";' }]);
+  assert.ok(blankOld.text.startsWith('const target = "uno";'));
+
+  const blankViaEditList = applyEditsDetailed(doc, editList({ at: '', old: 'const target = "second";', new: 'const target = "2nd";' }));
+  assert.ok(blankViaEditList.text.endsWith('const target = "2nd";'));
+  const blankOldViaEditList = applyEditsDetailed(doc, editList({ at: `1:${h1}`, old: ' \t ', new: 'const target = "one";' }));
+  assert.ok(blankOldViaEditList.text.startsWith('const target = "one";'));
+
+  // 4) N:hh+ insert anchor + non-empty old rejects with clear omit at or old guidance
+  assert.throws(
+    () => applyEditsDetailed(doc, [{ at: `1:${h1}+`, old: 'const target = "first";', new: '// after' }]),
+    err => err instanceof TypeError && /insert anchor/.test(err.message) && /omit `at` or `old`/.test(err.message) && !/oldString|newString|startLine/.test(err.message),
+  );
+
+  // 5) Non-blank invalid placeholder at + non-empty old rejects with WORKSPACE_EDIT_INVALID_ANCHOR and advises omitting at
+  for (const placeholder of ['unused', 'x', 'not-used', '*']) {
+    assert.throws(
+      () => applyEditsDetailed(doc, [{ at: placeholder, old: 'const target = "first";', new: '// x' }]),
+      err => /WORKSPACE_EDIT_INVALID_ANCHOR/.test(err.message)
+        && err.message.includes(`"${placeholder}"`)
+        && /omit `at`/.test(err.message)
+        && !/oldString|newString|startLine/.test(err.message),
+    );
+  }
 });

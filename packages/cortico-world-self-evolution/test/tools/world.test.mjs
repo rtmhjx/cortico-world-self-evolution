@@ -33,6 +33,14 @@ test('specs.mjs exposes 31 top-level params, 42000 read cap, and zero gateway le
   const edit = specs.find(s => s.name === 'workspace_edit').parameters;
   assert.equal(edit.properties.version.type, 'string');
   assert.deepEqual(edit.required, ['path', 'edits']);
+  const editItem = edit.properties.edits.items;
+  assert.equal(editItem.oneOf, undefined);
+  assert.equal(editItem.anyOf, undefined);
+  assert.deepEqual(Object.keys(editItem.properties), ['at', 'old', 'new']);
+  assert.equal(editItem.properties.at.minLength, undefined);
+  assert.equal(editItem.properties.old.minLength, undefined);
+  assert.match(editItem.properties.at.description, /omit if using old/);
+  assert.match(editItem.properties.old.description, /omit if using at/);
 
   const runSpec = specs.find(s => s.name === 'workspace_run');
   const jobSpec = specs.find(s => s.name === 'workspace_job');
@@ -86,8 +94,9 @@ test('ENV_PROMPT.md renders <=400c without SKILL.md instruction and parseConfig 
   assert.equal(rendered.includes('stdin'), false, 'ENV_PROMPT must drop 0/5 stdin hint');
   assert.match(rendered, /结束会自动唤醒你/);
   assert.match(rendered, /传输中受损/);
+  assert.match(rendered, /重工程先查扩展市场或 npm 找现成 World 拆解热挂/);
 
-  // FLU-12: native non-Robin provider omits transport-corruption attribution
+  // FLU-12: native direct provider omits transport-corruption attribution
   const nativeWorld = createWorld({ rootDir, stateDir, envDir, provider: 'anthropic-native' });
   t.after(() => nativeWorld.stop());
   const nativeRendered = nativeWorld.renderEnvPrompt();

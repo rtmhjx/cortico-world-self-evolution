@@ -12,6 +12,8 @@ export const DEFAULT_JOB_WAIT_SEC = 120;
 const TOGGLES = Object.freeze({ read: 'allowRead', write: 'allowWrite', execute: 'allowExecute' });
 const boolOpt = (v, k) => { if (typeof v !== 'boolean') throw new TypeError(`${k} must be a boolean`); return v; };
 
+// Detection-only legacy v2.x keys for warnMigration() — ignored at runtime in 3.x (v2.x sandbox moved to cortico-world-super-agent).
+// allowSubagent has already been removed from 3.x; allowSkills is kept here strictly to flag old configs once.
 const V2_KEYS = ['mode', 'allowShell', 'allowExec', 'sandbox', 'sandboxMode', 'allowSkills', 'applyGate', 'workspaceRoot', 'allowedRoots'];
 
 export function legacyConfigKeys(ctx) {
@@ -25,7 +27,7 @@ export function legacyConfigKeys(ctx) {
 /** Return default World configuration section for Cortico assembly. */
 export function defaults() {
   return {
-    enabled: false, root: '', stateDir: '', envDir: '', withHash: true, strictCritical: true,
+    enabled: false, root: '', stateDir: '', envDir: '', withHash: true, strictCritical: true, invalidUrlGuard: true,
     maxLogBytes: DEFAULT_MAX_LOG_BYTES, defaultWaitSec: DEFAULT_WAIT_SEC,
     loginShell: true, useScope: true, allowRead: true, allowWrite: true, allowExecute: true, permissions: [...PERMS],
   };
@@ -38,21 +40,23 @@ export function parseConfig(input = {}) {
   const pick = (k, fallback) => (ctx[k] !== undefined ? ctx[k] : (cfg[k] !== undefined ? cfg[k] : fallback));
 
   const nonEmpty = v => (typeof v === 'string' && !v.trim() ? undefined : v);
+  const baseDir = resolvePath(process.cwd(), nonEmpty(ctx.botDir) ?? nonEmpty(ctx.repoRoot) ?? process.cwd());
 
   const rawRoot = nonEmpty(ctx.rootDir) ?? nonEmpty(cfg.rootDir) ?? nonEmpty(cfg.root)
     ?? ((ctx.dataDir ? join(ctx.dataDir, 'workspace') : '') || ctx.botDir || ctx.repoRoot || process.cwd());
-  const rootDir = resolvePath(process.cwd(), rawRoot);
+  const rootDir = resolvePath(baseDir, rawRoot);
   const rawState = nonEmpty(ctx.stateDir) ?? nonEmpty(cfg.stateDir) ?? nonEmpty(cfg.jobsDir)
     ?? (ctx.dataDir ? join(ctx.dataDir, 'wse-state')
       : (ctx.botDir ? join(ctx.botDir, 'wse-state') : join(homedir(), '.local', 'state', 'wse')));
-  const stateDir = resolvePath(process.cwd(), rawState);
+  const stateDir = resolvePath(baseDir, rawState);
   const rawEnv = ctx.envDir !== undefined ? ctx.envDir
     : (typeof cfg.envDir === 'string' && cfg.envDir.trim() ? cfg.envDir : (ctx.botDir || rootDir));
-  const envDir = rawEnv ? resolvePath(process.cwd(), rawEnv) : '';
-  const dataDir = ctx.dataDir ? resolvePath(process.cwd(), ctx.dataDir) : '';
+  const envDir = rawEnv ? resolvePath(baseDir, rawEnv) : '';
+  const dataDir = ctx.dataDir ? resolvePath(baseDir, ctx.dataDir) : '';
 
   const withHash = boolOpt(pick('withHash', true), 'withHash');
   const strictCritical = boolOpt(pick('strictCritical', true), 'strictCritical');
+  const invalidUrlGuard = boolOpt(pick('invalidUrlGuard', true), 'invalidUrlGuard');
   const loginShell = boolOpt(pick('loginShell', true), 'loginShell');
   const useScope = boolOpt(pick('useScope', true), 'useScope');
   const maxLogBytes = pick('maxLogBytes', DEFAULT_MAX_LOG_BYTES);
@@ -74,6 +78,6 @@ export function parseConfig(input = {}) {
 
   return Object.freeze({
     id: ID, rootDir, stateDir, envDir, dataDir,
-    withHash, strictCritical, maxLogBytes, defaultWaitSec, defaultTimeoutSec: rawTimeout, loginShell, useScope, permissions,
+    withHash, strictCritical, invalidUrlGuard, maxLogBytes, defaultWaitSec, defaultTimeoutSec: rawTimeout, loginShell, useScope, permissions,
   });
 }

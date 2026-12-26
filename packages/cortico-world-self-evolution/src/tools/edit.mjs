@@ -3,6 +3,7 @@ import { decodeTextSlice, indexLines } from '../algos/lines.mjs';
 import { applyEditsDetailed, editList, hasRangeInterior } from '../algos/match.mjs';
 import { atomicReplace, checkLastRead, isCriticalPath, resolvePath, statFile, statVersion, withPathLock } from '../io/fsx.mjs';
 import { checkSyntaxDetailed, precheckSyntaxDetailed } from '../io/verify.mjs';
+import { assertEditInputClean, assertWriteInputClean } from '../io/transport-guard.mjs';
 
 const MAX_EDIT_BYTES = 8 * 1024 * 1024;
 
@@ -67,6 +68,7 @@ export async function workspaceWrite(args = {}, ctx = {}) {
   if (executable !== undefined && typeof executable !== 'boolean') throw new TypeError('executable must be a boolean');
   if (overwrite !== undefined && typeof overwrite !== 'boolean') throw new TypeError('overwrite must be a boolean');
   validateVersionArg(version);
+  if (ctx?.invalidUrlGuard !== false) assertWriteInputClean(displayPath, text);
 
   const makeExec = process.platform !== 'win32' && (exec ?? executable ?? false);
   const mode = makeExec ? 0o755 : undefined;
@@ -117,6 +119,7 @@ export async function workspaceEdit(args = {}, ctx = {}) {
   validateVersionArg(version);
   if (typeof preview !== 'boolean') throw new TypeError('preview must be a boolean');
   const normalizedEdits = editList({ edits, at, oldString, old, newString, new: newAlias, startLine, endLine });
+  if (ctx?.invalidUrlGuard !== false) assertEditInputClean(displayPath, normalizedEdits);
   const withHash = ctx?.withHash ?? true;
 
   return withPathLock(targetPath, async () => {

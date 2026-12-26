@@ -4,7 +4,7 @@
   "activeProvider": "openai-compatible",
   "web": {
     "host": "127.0.0.1",
-    "port": 7790,
+    "port": 4341,
     "allowedHosts": [
       "localhost",
       "127.0.0.1"
@@ -23,9 +23,9 @@
       "host": "127.0.0.1",
       "port": 7811,
       "tokenSecret": "PEER_STREAM_TOKEN",
-      "callbackUrl": "http://127.0.0.1:7801/v1/messages",
+      "callbackUrl": "http://127.0.0.1:4321/v1/messages",
       "callbackTokenSecret": "PEER_CALLBACK_TOKEN",
-      "callbackTimeoutMs": 15000
+      "callbackTimeoutMs": 30000
     },
     "workspace": {
       "enabled": true,
@@ -62,9 +62,9 @@
   "selfMem": {
     "agentId": "peer-worker",
     "allowSelfPatch": false,
-    "remoteUrl": "http://127.0.0.1:8896",
+    "remoteUrl": "http://127.0.0.1:4310",
     "remoteToken": "__REPLACE_WITH_MEM_TOKEN__",
-    "seedFile": "/path/to/worker/prompts/SEED.md",
+    "seedFile": "/path/to/worker/prompts/SELF.md",
     "captureReasoning": true,
     "rounds": {
       "soft": 24,

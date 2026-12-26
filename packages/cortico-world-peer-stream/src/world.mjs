@@ -25,8 +25,11 @@ import {
 export const ID = 'peer-stream';
 export const DEFAULT_HOST = '127.0.0.1';
 export const DEFAULT_PORT = 7811;
-export const DEFAULT_CALLBACK_URL = 'http://127.0.0.1:7801/v1/messages';
-export const DEFAULT_CALLBACK_TIMEOUT_MS = 15000;
+export const DEFAULT_CALLBACK_URL = 'http://127.0.0.1:4321/v1/messages';
+export const DEFAULT_CALLBACK_TIMEOUT_MS = 30000;
+export const CALLBACK_TIMEOUT_ENV = 'PEER_STREAM_CALLBACK_TIMEOUT_MS';
+export const MIN_CALLBACK_TIMEOUT_MS = 100;
+export const MAX_CALLBACK_TIMEOUT_MS = 120000;
 export const DEFAULT_IDLE_STALL_NOTIFY_MS = 8000;
 
 const BUSY_RUN_PHASES = new Set(['delivering', 'model', 'tools']);
@@ -35,7 +38,7 @@ const envPromptPath = fileURLToPath(new URL('../ENV_PROMPT.md', import.meta.url)
 export const PEER_REPORT_SPEC = Object.freeze({
   name: 'peer_report',
   description:
-    '向主脑回报当前副流任务进展（progress）、请示决策（need_decision）、阻塞原因（blocked）、失败（failed）或完工结果（done）。支持并建议透传当前指令帧中的 (assignmentRev, epoch, hop, reportSeq) 四元组栅栏以防旧 ACK 串台；仅限当前已派发任务使用，禁止闲聊或重复确认。',
+    '向主脑回报当前副流任务进展（progress）、请示决策（need_decision）、阻塞原因（blocked）、失败（failed）或完工结果（done）。支持并建议透传当前指令帧中的 (assignmentRev, epoch, hop, reportSeq) 四元组栅栏以防旧 ACK 串台；仅限当前已派发任务使用，禁止闲聊或重复确认。门禁或栅栏拒绝不消耗 reportSeq，收到拒绝后按回执 expected/nextReportSeq 重发。',
   tags: ['speak', 'flow'],
   parameters: {
     type: 'object',
@@ -162,6 +165,7 @@ export function defaults() {
     workerTag: '',
     stateFile: '',
     strictFence: false,
+    verifyArtifacts: true,
   };
 }
 
@@ -191,9 +195,24 @@ function resolveSettings(ctx) {
     throw protocolError('INVALID_PORT', 400, `port must be an integer in 0..65535; got ${cfg.port}`);
   }
   const callbackUrl = assertLoopbackUrl(cfg.callbackUrl ?? DEFAULT_CALLBACK_URL, 'callbackUrl').toString();
-  const callbackTimeoutMs = Number(cfg.callbackTimeoutMs ?? DEFAULT_CALLBACK_TIMEOUT_MS);
-  if (!Number.isSafeInteger(callbackTimeoutMs) || callbackTimeoutMs < 100 || callbackTimeoutMs > 120000) {
-    throw protocolError('INVALID_CALLBACK_TIMEOUT', 400, 'callbackTimeoutMs must be in 100..120000');
+  const envTimeoutRaw = process.env[CALLBACK_TIMEOUT_ENV];
+  const envTimeout = envTimeoutRaw !== undefined && String(envTimeoutRaw).trim() !== ''
+    ? Number(envTimeoutRaw)
+    : null;
+  const configuredTimeout = Number(cfg.callbackTimeoutMs ?? DEFAULT_CALLBACK_TIMEOUT_MS);
+  const callbackTimeoutMs = (
+    Number.isFinite(envTimeout) && envTimeout > 0
+  ) ? envTimeout : configuredTimeout;
+  if (
+    !Number.isSafeInteger(callbackTimeoutMs)
+    || callbackTimeoutMs < MIN_CALLBACK_TIMEOUT_MS
+    || callbackTimeoutMs > MAX_CALLBACK_TIMEOUT_MS
+  ) {
+    throw protocolError(
+      'INVALID_CALLBACK_TIMEOUT',
+      400,
+      `callbackTimeoutMs must be in ${MIN_CALLBACK_TIMEOUT_MS}..${MAX_CALLBACK_TIMEOUT_MS}`,
+    );
   }
   const idleStallNotifyMs = Number(cfg.idleStallNotifyMs ?? DEFAULT_IDLE_STALL_NOTIFY_MS);
   if (!Number.isSafeInteger(idleStallNotifyMs) || idleStallNotifyMs < 0 || idleStallNotifyMs > 600000) {
@@ -215,6 +234,7 @@ function resolveSettings(ctx) {
     secretKey: 'callbackTokenSecret',
     fileKey: 'callbackTokenFile',
     defaultSecretName: 'PEER_CALLBACK_TOKEN',
+    env: process.env,
   });
   const baseDir = ctx?.dataDir || ctx?.botDir || process.cwd();
   const stateFile = typeof cfg.stateFile === 'string' && cfg.stateFile.trim()
@@ -222,6 +242,7 @@ function resolveSettings(ctx) {
     : join(baseDir, 'peer-stream-state.json');
   const workerTag = sanitizeWorkerTag(typeof cfg.workerTag === 'string' ? cfg.workerTag : '');
   const strictFence = cfg.strictFence === true;
+  const verifyArtifacts = cfg.verifyArtifacts !== false;
 
   return {
     host,
@@ -234,6 +255,7 @@ function resolveSettings(ctx) {
     workerTag,
     stateFile,
     strictFence,
+    verifyArtifacts,
   };
 }
 
@@ -359,13 +381,13 @@ function peerConfigGroup(zh) {
         'worlds.peer-stream.tokenFile': field('string', zh ? '入站密钥文件路径' : 'Inbound Token File',
           zh ? '可选密钥文件路径（POSIX 0600）。' : 'Optional token file path (POSIX 0600).'),
         'worlds.peer-stream.callbackUrl': field('string', zh ? '主脑回调 URL' : 'Main Brain Callback URL',
-          zh ? '主脑接收副流回报的回环地址（默认 http://127.0.0.1:7801/v1/messages）。' : 'Loopback callback endpoint on main brain.'),
+          zh ? '主脑接收副流回报的回环地址（默认 http://127.0.0.1:4321/v1/messages）。' : 'Loopback callback endpoint on main brain.'),
         'worlds.peer-stream.callbackTokenSecret': field('string', zh ? '回调鉴权密钥名' : 'Callback Token Secret Name',
           zh ? '向主脑回调使用的密钥名（默认 PEER_CALLBACK_TOKEN）。' : 'Env secret name for callback Bearer auth.'),
         'worlds.peer-stream.callbackTokenFile': field('string', zh ? '回调密钥文件路径' : 'Callback Token File',
           zh ? '可选回调密钥文件路径（POSIX 0600）。' : 'Optional callback token file path (POSIX 0600).'),
         'worlds.peer-stream.callbackTimeoutMs': field('integer', zh ? '回调超时（毫秒）' : 'Callback Timeout (ms)',
-          zh ? '向主脑回调 HTTP 超时时间（默认 15000）。' : 'HTTP timeout for callback requests.', { minimum: 100, maximum: 120000 }),
+          zh ? '向主脑回调 HTTP 超时时间（默认 30000；可用环境变量 PEER_STREAM_CALLBACK_TIMEOUT_MS 覆盖）。' : 'HTTP timeout for callback requests (default 30000; env PEER_STREAM_CALLBACK_TIMEOUT_MS overrides).', { minimum: 100, maximum: 120000 }),
         'worlds.peer-stream.idleStallNotifyMs': field('integer', zh ? '空闲停滞提醒防抖（毫秒）' : 'Idle-While-Running Notify Debounce (ms)',
           zh ? '运行中任务退回 idle 超过该时间未结单时自动向主脑发 needs_continue（0 为关闭，默认 8000）。' : 'Debounce ms before emitting needs_continue when running task returns to idle (0 disables, default 8000).', { minimum: 0, maximum: 600000 }),
         'worlds.peer-stream.workerTag': field('string', zh ? '节点标识（回调防碰撞）' : 'Worker Instance Tag',
@@ -374,6 +396,8 @@ function peerConfigGroup(zh) {
           zh ? '留空时默认保存在 <dataDir>/peer-stream-state.json。' : 'Defaults to <dataDir>/peer-stream-state.json.'),
         'worlds.peer-stream.strictFence': field('boolean', zh ? '严格四元组栅栏校验' : 'Strict 4-Tuple Fence Mode',
           zh ? '开启后 peer_report 工具也强制要求传齐 assignmentRev/epoch/hop/reportSeq（默认关闭以兼容旧调用方）。' : 'When true, peer_report also requires all 4 fence fields (assignmentRev, epoch, hop, reportSeq).'),
+        'worlds.peer-stream.verifyArtifacts': field('boolean', zh ? '结单产物落盘核验' : 'Verify Done Artifacts',
+          zh ? '开启后 peer_report(status="done") 会校验本地绝对路径产物存在且非空（默认开启）。' : 'When true, peer_report(status="done") verifies declared local paths exist and are non-empty (default true).'),
       },
     },
   };
@@ -764,7 +788,10 @@ export class PeerStreamWorld {
     if (!this.host || !this.settings || !this.store) {
       throw protocolError('PEER_STREAM_NOT_STARTED', 503, 'peer-stream world is not running');
     }
-    const prepared = this.store.prepareReport(rawArgs, { requireFence });
+    const prepared = this.store.prepareReport(rawArgs, {
+      requireFence,
+      verifyArtifacts: this.settings.verifyArtifacts !== false,
+    });
     if (prepared.idempotent) {
       this.sawReportInCurrentTurn = true;
       return {
@@ -885,6 +912,9 @@ export class PeerStreamWorld {
         seq,
         reportSeq: seq,
         message: result.message,
+        ...(result.error === 'CALLBACK_TIMEOUT'
+          ? { retryable: true, retryReportSeq: seq, retryHint: 'Outcome unknown: safely retry peer_report with the same reportSeq (same or revised summary).' }
+          : {}),
       },
     };
   }
@@ -914,8 +944,10 @@ export class PeerStreamWorld {
           ok: false,
           error: error?.code || 'INVALID_REPORT',
           ...(error?.missing ? { missing: error.missing } : {}),
+          ...(error?.empty ? { empty: error.empty } : {}),
           ...(error?.expected !== undefined ? { expected: error.expected } : {}),
           ...(error?.got !== undefined ? { got: error.got } : {}),
+          ...(error?.nextReportSeq !== undefined ? { nextReportSeq: error.nextReportSeq } : {}),
           message: redactSecrets(error?.message || String(error), [this.settings.inboundToken, this.settings.callbackToken]),
         }),
         failed: true,
@@ -1074,8 +1106,10 @@ export class PeerStreamWorld {
           ok: false,
           error: code,
           ...(error?.missing ? { missing: error.missing } : {}),
+          ...(error?.empty ? { empty: error.empty } : {}),
           ...(error?.expected !== undefined ? { expected: error.expected } : {}),
           ...(error?.got !== undefined ? { got: error.got } : {}),
+          ...(error?.nextReportSeq !== undefined ? { nextReportSeq: error.nextReportSeq } : {}),
           message,
         },
         { close: status === 413 },

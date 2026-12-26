@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 
 export const TASK_ID_RE = /^[A-Za-z0-9._-]{3,80}$/;
@@ -1393,7 +1393,7 @@ export class PeerTaskStore {
     return marked;
   }
 
-  prepareReport(rawArgs, { requireFence = false } = {}) {
+  prepareReport(rawArgs, { requireFence = false, verifyArtifacts = true } = {}) {
     const input = validateReportInput(rawArgs, { requireFence });
     const task = this.state.tasks[input.taskId];
     if (!task) {
@@ -1479,6 +1479,13 @@ export class PeerTaskStore {
       throw protocolError('HOP_LIMIT_EXCEEDED', 409, `Task ${input.taskId} exceeded maxHops (${task.maxHops})`);
     }
 
+    // Verify declared local artifacts before allocating reportSeq or writing pendingReportRetry.
+    verifyReportArtifacts(input.artifacts, {
+      status: input.status,
+      verifyArtifacts,
+      nextReportSeq: (task.reportSeq ?? 0) + 1,
+    });
+
     let seq;
     if (input.reportSeq !== undefined) {
       if (
@@ -1490,6 +1497,15 @@ export class PeerTaskStore {
       ) {
         if (task.pendingReportRetry.signature === signature) {
           seq = input.reportSeq;
+        } else if (task.lastReportError === 'CALLBACK_TIMEOUT') {
+          // the previous attempt for this reportSeq ended in an unconfirmed client-side
+          // timeout (server may or may not have committed). Re-arm the pending signature so the
+          // worker can safely retry the SAME reportSeq with a revised summary instead of being
+          // pushed into a bogus REPORT_SEQ_CONFLICT / seq-burn loop.
+          task.pendingReportRetry.signature = signature;
+          task.pendingReportRetry.revisedAfterTimeout = (task.pendingReportRetry.revisedAfterTimeout ?? 0) + 1;
+          seq = input.reportSeq;
+          this.save();
         } else {
           throw protocolError(
             'REPORT_SEQ_CONFLICT',
@@ -1705,6 +1721,9 @@ export class PeerTaskStore {
     }
 
     task.lastReportError = error;
+    if (error === 'CALLBACK_TIMEOUT' && task.pendingReportRetry && task.pendingReportRetry.seq === fence.reportSeq) {
+      task.pendingReportRetry.lastTimeoutAt = at;
+    }
     task.updatedAt = at;
     this.save();
     return {
@@ -1750,4 +1769,64 @@ export class PeerTaskStore {
       tasks: clone(this.state.tasks),
     };
   }
+}
+
+const NON_LOCAL_ARTIFACT_PREFIXES = [
+  'http://', 'https://', 'note:', 'src:', 'blob:', 'bot:', 'ref:', 'mem:', 'log:',
+];
+
+function isLocalArtifactPath(entry) {
+  if (typeof entry !== 'string') return false;
+  const trimmed = entry.trim();
+  if (!trimmed.startsWith('/')) return false;
+  const lower = trimmed.toLowerCase();
+  if (NON_LOCAL_ARTIFACT_PREFIXES.some((p) => lower.startsWith(p))) return false;
+  return true;
+}
+
+export function verifyReportArtifacts(artifacts, opts = {}) {
+  const status = String(opts?.status ?? 'done');
+  const enabled = opts?.verifyArtifacts !== false;
+  if (status !== 'done' || !enabled) {
+    return { ok: true, skipped: true, missing: [], empty: [] };
+  }
+  const list = Array.isArray(artifacts) ? artifacts : [];
+  const missing = [];
+  const empty = [];
+  for (const item of list) {
+    if (!isLocalArtifactPath(item)) continue;
+    const p = item.trim();
+    let st;
+    try {
+      st = statSync(p);
+    } catch {
+      missing.push(p);
+      continue;
+    }
+    if (st.isDirectory()) {
+      let entries = [];
+      try {
+        entries = readdirSync(p);
+      } catch {
+        empty.push(p);
+        continue;
+      }
+      if (entries.length === 0) empty.push(p);
+    } else if (st.size === 0) {
+      empty.push(p);
+    }
+  }
+  if (missing.length > 0 || empty.length > 0) {
+    const nextReportSeq = Number.isSafeInteger(opts?.nextReportSeq) ? opts.nextReportSeq : null;
+    const hint = nextReportSeq !== null
+      ? `本次门禁拦截不占用 reportSeq，补齐产物后请使用 \`reportSeq=${nextReportSeq}\` 重试。`
+      : '';
+    throw protocolError(
+      'ARTIFACT_VERIFICATION_FAILED',
+      400,
+      `ARTIFACT_VERIFICATION_FAILED: missing=[${missing.join(', ')}] empty=[${empty.join(', ')}] — 禁止空口报 done，先落盘验证后再汇报。${hint}`,
+      { missing, empty, ...(nextReportSeq !== null ? { nextReportSeq } : {}) },
+    );
+  }
+  return { ok: true, skipped: false, missing: [], empty: [] };
 }

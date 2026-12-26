@@ -11,18 +11,30 @@ import {
 } from './auth.mjs';
 
 const DEFAULT_URL = 'http://127.0.0.1:7811';
+const DEFAULT_STALE_WARN_SEC = 3600;
+const DEFAULT_STALE_CRIT_SEC = 86400;
 const TERMINAL_STATUSES = new Set(['done', 'failed', 'cancelled', 'blocked']);
-const BOOLEAN_FLAGS = new Set(['compact', 'help', 'all', 'awaiting-async']);
+const BOOLEAN_FLAGS = new Set(['compact', 'help', 'h', 'all', 'awaiting-async']);
+const USAGE_TEXT = 'Usage: peer-cli.mjs <status|peers|dispatch|steer|cancel|wait|report> [--worker ALIAS] [--workers-file FILE] [--all] [--compact] [--stale-warn-sec SEC] [--stale-crit-sec SEC] [--task-id ID] [--text TEXT | --text-file FILE] [--goal TEXT] [--acceptance ITEM] [--expected-epoch N|auto] [--expected-rev N] [--assignment-rev N] [--epoch N] [--hop N] [--max-hops N] [--report-seq N] [--status STATUS] [--summary TEXT] [--ref REF] [--workdir DIR] [--timeout SEC] [--poll-ms MS] [--url URL] [--token-file FILE] [--env-file FILE]';
 function cliError(code, message) {
   return Object.assign(new Error(message), { code });
 }
 
 function parseArgs(argv) {
-  const [command, ...rest] = argv;
+  const [rawCommand, ...rest] = argv;
   const opts = { refs: [], acceptance: [], artifacts: [] };
+  if (rawCommand === '--help' || rawCommand === '-h' || rawCommand === 'help') {
+    opts.help = true;
+    return { command: 'help', opts, positionals: [] };
+  }
+  const command = rawCommand;
   const positionals = [];
   for (let i = 0; i < rest.length; i += 1) {
     const arg = rest[i];
+    if (arg === '-h') {
+      opts.help = true;
+      continue;
+    }
     if (!arg.startsWith('--')) {
       positionals.push(arg);
       continue;
@@ -223,7 +235,86 @@ export function isDirectCliExecution(argv1, metaUrl = import.meta.url) {
   }
 }
 
-export function formatCompactStatus(data) {
+export function formatAgeHuman(ageSec) {
+  const s = Math.max(0, Math.floor(Number(ageSec) || 0));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m${s % 60}s`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h}h${m % 60}m`;
+  const d = Math.floor(h / 24);
+  return `${d}d${h % 24}h`;
+}
+
+export function selectHeartbeatTimestamp(data) {
+  if (!data || typeof data !== 'object') return null;
+  const candidates = [];
+  const push = (source, raw) => {
+    if (typeof raw !== 'string' || !raw.trim()) return;
+    const ms = Date.parse(raw);
+    if (Number.isFinite(ms)) candidates.push({ source, at: raw, ms });
+  };
+  push('heartbeatAt', data.heartbeatAt);
+  push('stateUpdatedAt', data.stateUpdatedAt);
+  push('lastTurnEnded.at', data.lastTurnEnded?.at);
+  push('runPhase.enteredAt', data.runPhase?.enteredAt);
+  push('lastReportAt', data.lastReportAt);
+  push('activeTask.updatedAt', data.activeTask?.updatedAt);
+  if (Array.isArray(data.recentTasks) && data.recentTasks.length > 0) {
+    push('recentTasks[0].finishedAt', data.recentTasks[0]?.finishedAt);
+    push('recentTasks[0].updatedAt', data.recentTasks[0]?.updatedAt);
+  }
+  if (data.tasks && typeof data.tasks === 'object') {
+    for (const [taskId, task] of Object.entries(data.tasks)) {
+      if (!task || typeof task !== 'object') continue;
+      push(`tasks.${taskId}.updatedAt`, task.updatedAt);
+      push(`tasks.${taskId}.finishedAt`, task.finishedAt);
+      push(`tasks.${taskId}.lastReportAt`, task.lastReportAt);
+    }
+  }
+  if (candidates.length === 0) return null;
+  candidates.sort((a, b) => b.ms - a.ms);
+  return candidates[0];
+}
+
+export function evaluateHeartbeatStaleness(
+  data,
+  {
+    nowMs = Date.now(),
+    warnSec = DEFAULT_STALE_WARN_SEC,
+    critSec = DEFAULT_STALE_CRIT_SEC,
+  } = {},
+) {
+  const sample = selectHeartbeatTimestamp(data);
+  if (!sample) return null;
+  const effCritSec = Number.isFinite(critSec) && critSec > 0 ? critSec : DEFAULT_STALE_CRIT_SEC;
+  const rawWarnSec = Number.isFinite(warnSec) && warnSec > 0 ? warnSec : DEFAULT_STALE_WARN_SEC;
+  const effWarnSec = Math.min(rawWarnSec, effCritSec);
+  const ageSec = Math.max(0, Math.floor((nowMs - sample.ms) / 1000));
+  let level = null;
+  let thresholdSec = 0;
+  if (ageSec >= effCritSec) {
+    level = 'critical';
+    thresholdSec = effCritSec;
+  } else if (ageSec >= effWarnSec) {
+    level = 'warn';
+    thresholdSec = effWarnSec;
+  } else {
+    return null;
+  }
+  const ageHuman = formatAgeHuman(ageSec);
+  return {
+    level,
+    ageSec,
+    ageHuman,
+    thresholdSec,
+    lastSeenAt: sample.at,
+    source: sample.source,
+    message: `副实例上次心跳/状态更新距今 ${ageHuman}（source=${sample.source}, last=${sample.at}, 阈值=${formatAgeHuman(thresholdSec)}）；请检查副实例进程、计划任务与回调接收端。`,
+  };
+}
+
+export function formatCompactStatus(data, heartbeatOpts = undefined) {
   const active = data.activeTask;
   const taskId = data.activeTaskId || 'idle';
   const baseStatus = active ? active.status : 'idle';
@@ -259,6 +350,11 @@ export function formatCompactStatus(data) {
   }
   extras.push(`assignmentRev=${assignmentRev}`);
   extras.push(`lastReportSeq=${lastReportSeq}`);
+  const warning = evaluateHeartbeatStaleness(data, heartbeatOpts);
+  if (warning) {
+    const tag = warning.level === 'critical' ? 'CRIT' : 'WARN';
+    extras.push(`staleHeartbeat=${tag}(age=${warning.ageHuman},source=${warning.source},last=${warning.lastSeenAt})`);
+  }
   const suffix = extras.length > 0 ? ` ${extras.join(' ')}` : '';
   return `task=${taskId} status=${status} phase=${phase} hop=${hop} epoch=${epoch} unreadSteers=${unreadSteers} idleWhileRunningMs=${idleWhileRunningMs}${suffix}`;
 }
@@ -331,14 +427,19 @@ export async function runCli(argv, { env = process.env, stdout = process.stdout,
 
   try {
     const { command, opts, positionals } = parseArgs(argv);
-    if (!command || opts.help || !['status', 'peers', 'dispatch', 'steer', 'cancel', 'wait', 'report'].includes(command)) {
-      throw cliError(
-        'USAGE',
-        'Usage: peer-cli.mjs <status|peers|dispatch|steer|cancel|wait|report> [--worker ALIAS] [--workers-file FILE] [--all] [--compact] [--task-id ID] [--text TEXT | --text-file FILE] [--goal TEXT] [--acceptance ITEM] [--expected-epoch N|auto] [--expected-rev N] [--assignment-rev N] [--epoch N] [--hop N] [--max-hops N] [--report-seq N] [--status STATUS] [--summary TEXT] [--ref REF] [--workdir DIR] [--timeout SEC] [--poll-ms MS] [--url URL] [--token-file FILE] [--env-file FILE]',
-      );
+    if (opts.help || command === 'help') {
+      writeLine(stdout, USAGE_TEXT);
+      return 0;
+    }
+    if (!command || !['status', 'peers', 'dispatch', 'steer', 'cancel', 'wait', 'report'].includes(command)) {
+      throw cliError('USAGE', USAGE_TEXT);
     }
 
     const timeoutMs = readOptionalInt(opts['timeout-ms'], 'timeout-ms') ?? 15000;
+    const heartbeatOpts = {
+      warnSec: readPositiveNumber(opts['stale-warn-sec'] ?? env.PEER_HEARTBEAT_WARN_SEC, 'stale-warn-sec', DEFAULT_STALE_WARN_SEC),
+      critSec: readPositiveNumber(opts['stale-crit-sec'] ?? env.PEER_HEARTBEAT_CRIT_SEC, 'stale-crit-sec', DEFAULT_STALE_CRIT_SEC),
+    };
 
     if (command === 'peers' || (command === 'status' && opts.all)) {
       const { workers } = readWorkersRegistry(opts, env);
@@ -356,7 +457,7 @@ export async function runCli(argv, { env = process.env, stdout = process.stdout,
             const errCode = data?.error || `HTTP_${res.status}`;
             return `[${key}] offline error=${errCode}`;
           }
-          return `[${key}] ${formatCompactStatus(data)}`;
+          return `[${key}] ${formatCompactStatus(data, heartbeatOpts)}`;
         } catch (error) {
           const isTimeout = error?.name === 'TimeoutError' || error?.code === 'ABORT_ERR';
           const errLabel = isTimeout
@@ -554,7 +655,7 @@ export async function runCli(argv, { env = process.env, stdout = process.stdout,
       return 1;
     }
     if (command === 'status' && opts.compact) {
-      writeLine(stdout, formatCompactStatus(data));
+      writeLine(stdout, formatCompactStatus(data, heartbeatOpts));
       return 0;
     }
     if ((command === 'dispatch' || command === 'steer' || command === 'cancel') && opts.compact) {
@@ -567,6 +668,13 @@ export async function runCli(argv, { env = process.env, stdout = process.stdout,
         `ok=${Boolean(data.ok)} idempotent=${Boolean(data.idempotent)} task=${data.taskId || 'unknown'} status=${data.status || 'unknown'} assignmentRev=${data.assignmentRev ?? 0} epoch=${data.epoch ?? 0} hop=${data.hop ?? 0} reportSeq=${data.reportSeq ?? data.seq ?? 0}`,
       );
       return 0;
+    }
+    if (command === 'status') {
+      const staleHeartbeatWarning = evaluateHeartbeatStaleness(data, heartbeatOpts);
+      if (staleHeartbeatWarning) {
+        writeOut(stdout, { ...data, staleHeartbeatWarning });
+        return 0;
+      }
     }
     writeOut(stdout, data);
     return 0;

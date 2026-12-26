@@ -6,6 +6,7 @@ import {
 const ANCHOR_AFTER_RE = /^([1-9]\d*):([a-z0-9]{2})\+$/;
 const ANCHOR_RANGE_RE = /^([1-9]\d*):([a-z0-9]{2})(?:-([1-9]\d*):([a-z0-9]{2}))?$/;
 const rstrip = line => line.replace(/[ \t]+$/, '');
+const nonBlank = val => (typeof val === 'string' && !val.trim() ? undefined : val);
 
 function commonLeadingWs(lines) {
   const nonEmpty = lines.filter(l => l.trim().length > 0);
@@ -61,9 +62,14 @@ export function parseAnchorSpec(at) {
 
 /** Endpoint tags alone cannot verify the interior of a replacement. */
 export function hasRangeInterior(edit) {
-  if (edit?.at === undefined) return false;
-  const { startLine, endLine } = parseAnchorSpec(edit.at);
-  return endLine > startLine + 1;
+  const at = nonBlank(edit?.at);
+  if (at === undefined) return false;
+  try {
+    const { mode, startLine, endLine } = parseAnchorSpec(at);
+    return mode === 'range' && endLine > startLine + 1;
+  } catch {
+    return false;
+  }
 }
 
 /** Verify or uniquely relocate a line anchor within ±window lines. */
@@ -138,6 +144,26 @@ export function formatNotFoundMessage(index, currentVersion, closestMatches = []
   return capMessage(header + closestMatches.map((m, i) =>
     `\n--- match ${i + 1} (lines ${m.startLine}-${m.endLine}, context ${m.contextStart}-${m.contextEnd}, score ${m.score}) ---\n${m.snippet}`,
   ).join(''), 3072);
+}
+
+function formatWindowNotFoundMessage(index, currentVersion, sLine, eLine, lines, oldString, relocated) {
+  const verNote = currentVersion ? `currentVersion=${currentVersion}` : 'this version';
+  const winLines = lines.slice(sLine - 1, eLine);
+  const winClosest = findClosestMatches(winLines, oldString, { topK: 1, contextLines: 0 });
+  const topWinScore = winClosest[0]?.score ?? 0;
+  const locLabel = relocated ? `relocated anchor lines ${sLine}-${eLine}` : `anchor lines ${sLine}-${eLine}`;
+  const header = topWinScore >= 0.9
+    ? `WORKSPACE_EDIT_NOT_FOUND: edits[${index}].old has a near-exact match (score=${topWinScore}) in ${locLabel} (${verNote}) — payload may be corrupted in transport; shrink the edit scope and resend cleanly (or omit \`old\` to replace \`at\` directly):`
+    : `WORKSPACE_EDIT_NOT_FOUND: edits[${index}].old does not occur in ${locLabel} (${verNote}). Copy exact text from the fresh anchors below, omit \`old\` to replace \`at\` directly, or omit \`at\` to match anywhere:`;
+  const winSnippet = formatAnchoredLines(lines, sLine, eLine, { maxBytes: 1100 }).text;
+  const blocks = [`\n--- anchor window (lines ${sLine}-${eLine}) ---\n${winSnippet}`];
+  const elsewhere = findClosestMatches(lines, oldString, { topK: 1, hintLine: sLine })
+    .filter(m => m.endLine < sLine || m.startLine > eLine);
+  if (elsewhere.length) {
+    const m = elsewhere[0];
+    blocks.push(`\n--- closest match elsewhere (lines ${m.startLine}-${m.endLine}, context ${m.contextStart}-${m.contextEnd}, score ${m.score}) ---\n${m.snippet}`);
+  }
+  return capMessage(header + blocks.join(''), 3072);
 }
 
 function ambiguousError(index, match, lines, currentVersion) {
@@ -220,16 +246,17 @@ function resolveLineRange(lines, fileEol, sLine, eLine, newString) {
   return { start, end, newString: rep };
 }
 
-function resolveAtEdit(lines, fileEol, at, newString, index, anchorWindow) {
-  const spec = parseAnchorSpec(at);
+function resolveAfterEdit(lines, fileEol, spec, newString, index, anchorWindow) {
   const startRes = relocateAnchor(lines, spec.startLine, spec.startHash, anchorWindow);
-  if (spec.mode === 'after') {
-    const target = lines[startRes.lineNo - 1];
-    const body = newString === '' ? '' : target.eol === ''
-      ? fileEol + normalizeEol(newString, fileEol)
-      : normalizeEol(newString, fileEol) + (/\r?\n$/.test(newString) ? '' : fileEol);
-    return { index, start: target.fullEnd, end: target.fullEnd, newString: body, lineStart: startRes.lineNo, lineEnd: startRes.lineNo, isInsert: true, relocated: startRes.relocated };
-  }
+  const target = lines[startRes.lineNo - 1];
+  const body = newString === '' ? '' : target.eol === ''
+    ? fileEol + normalizeEol(newString, fileEol)
+    : normalizeEol(newString, fileEol) + (/\r?\n$/.test(newString) ? '' : fileEol);
+  return { index, start: target.fullEnd, end: target.fullEnd, newString: body, lineStart: startRes.lineNo, lineEnd: startRes.lineNo, isInsert: true, relocated: startRes.relocated };
+}
+
+function resolveAnchorWindow(lines, spec, anchorWindow) {
+  const startRes = relocateAnchor(lines, spec.startLine, spec.startHash, anchorWindow);
   let endRes = startRes;
   if (spec.mode === 'range') {
     const shiftedEnd = spec.endLine + startRes.offset;
@@ -241,47 +268,12 @@ function resolveAtEdit(lines, fileEol, at, newString, index, anchorWindow) {
     }
     endRes = { lineNo: shiftedEnd, offset: startRes.offset, relocated: startRes.relocated };
   }
-  return { index, ...resolveLineRange(lines, fileEol, startRes.lineNo, endRes.lineNo, newString), lineStart: startRes.lineNo, lineEnd: endRes.lineNo, relocated: startRes.relocated || endRes.relocated };
+  return { lineStart: startRes.lineNo, lineEnd: endRes.lineNo, relocated: startRes.relocated || endRes.relocated };
 }
 
-function resolveSingleEdit(original, lines, fileEol, edit, index, currentVersion, anchorWindow) {
-  const e = edit ?? {};
-  if (e.oldString !== undefined && e.old !== undefined) throw new TypeError(`edits[${index}] cannot pass both oldString and old`);
-  if (e.newString !== undefined && e.new !== undefined) throw new TypeError(`edits[${index}] cannot pass both newString and new`);
-  const oldString = e.oldString !== undefined ? e.oldString : e.old;
-  const newString = e.newString !== undefined ? e.newString : e.new;
-  const { at, startLine, endLine } = e;
-  if (typeof newString !== 'string') throw new TypeError(`edits[${index}] requires string new`);
-  if (at !== undefined) {
-    if (oldString !== undefined || startLine !== undefined || endLine !== undefined) {
-      const conflict = [oldString !== undefined && 'old', (startLine !== undefined || endLine !== undefined) && 'startLine/endLine'].filter(Boolean).join('/');
-      throw new TypeError(`edits[${index}] cannot combine at with ${conflict}`);
-    }
-    return resolveAtEdit(lines, fileEol, at, newString, index, anchorWindow);
-  }
-  if (oldString !== undefined && (typeof oldString !== 'string' || !oldString)) throw new TypeError(`edits[${index}].old must be a non-empty string`);
-  for (const [k, v] of [['startLine', startLine], ['endLine', endLine]]) {
-    if (v !== undefined && (!Number.isSafeInteger(v) || v < 1)) throw new TypeError(`edits[${index}].${k} must be a positive integer`);
-  }
-  if (startLine !== undefined && endLine !== undefined && endLine < startLine) throw new TypeError(`edits[${index}].endLine (${endLine}) < startLine (${startLine})`);
-  if (oldString === undefined && startLine === undefined) throw new TypeError(`edits[${index}] requires at or old`);
-
-  const ver = currentVersion ? ` (currentVersion=${currentVersion})` : '';
-  const assertRange = (s, end) => {
-    if (!lines.length || s > lines.length || end > lines.length || end < s) {
-      throw new Error(`WORKSPACE_EDIT_OUT_OF_RANGE: edits[${index}] line range ${s}..${end} exceeds file lines (1..${lines.length})${ver}`);
-    }
-  };
-  if (oldString === undefined) {
-    const eLine = endLine ?? startLine;
-    assertRange(startLine, eLine);
-    return { index, ...resolveLineRange(lines, fileEol, startLine, eLine, newString), lineStart: startLine, lineEnd: eLine };
-  }
-
+function matchOldInWindow(original, lines, fileEol, oldString, newString, index, currentVersion, sLine, eLine, { anchored = false, relocated = false } = {}) {
   let windowLines = lines, windowStart = 0, windowEnd = original.length;
-  if (startLine !== undefined || endLine !== undefined) {
-    const sLine = startLine ?? 1, eLine = endLine ?? lines.length;
-    assertRange(sLine, eLine);
+  if (sLine !== undefined || eLine !== undefined) {
     windowLines = lines.slice(sLine - 1, eLine);
     windowStart = windowLines[0].start;
     windowEnd = windowLines[windowLines.length - 1].fullEnd;
@@ -297,8 +289,11 @@ function resolveSingleEdit(original, lines, fileEol, edit, index, currentVersion
   }
   if (match && match.count > 1) throw ambiguousError(index, match, lines, currentVersion);
   if (!match) {
-    const closest = findClosestMatches(lines, oldString, { hintLine: startLine });
-    const err = new Error(formatNotFoundMessage(index, currentVersion, closest));
+    const closest = findClosestMatches(lines, oldString, { hintLine: sLine });
+    const message = anchored
+      ? formatWindowNotFoundMessage(index, currentVersion, sLine, eLine, lines, oldString, relocated)
+      : formatNotFoundMessage(index, currentVersion, closest);
+    const err = new Error(message);
     err.closestMatches = closest;
     throw err;
   }
@@ -306,8 +301,77 @@ function resolveSingleEdit(original, lines, fileEol, edit, index, currentVersion
     index, start: match.start, end: match.end, newString: match.newString,
     lineStart: lineNumberForOffset(lines, match.start),
     lineEnd: lineNumberForOffset(lines, Math.max(match.start, match.end - 1)),
+    ...(relocated && { relocated: true }),
     normalizedIndent,
   };
+}
+
+function resolveSingleEdit(original, lines, fileEol, edit, index, currentVersion, anchorWindow) {
+  const e = edit ?? {};
+  if (e.oldString !== undefined && e.old !== undefined) throw new TypeError(`edits[${index}] cannot pass both oldString and old`);
+  if (e.newString !== undefined && e.new !== undefined) throw new TypeError(`edits[${index}] cannot pass both newString and new`);
+  const rawOld = e.oldString !== undefined ? e.oldString : e.old;
+  const newString = e.newString !== undefined ? e.newString : e.new;
+  if (typeof newString !== 'string') throw new TypeError(`edits[${index}] requires string new`);
+  if (rawOld !== undefined && typeof rawOld !== 'string') throw new TypeError(`edits[${index}].old must be a non-empty string`);
+  const at = nonBlank(e.at);
+  const oldString = nonBlank(rawOld);
+  const { startLine, endLine } = e;
+  for (const [k, v] of [['startLine', startLine], ['endLine', endLine]]) {
+    if (v !== undefined && (!Number.isSafeInteger(v) || v < 1)) throw new TypeError(`edits[${index}].${k} must be a positive integer`);
+  }
+  if (startLine !== undefined && endLine !== undefined && endLine < startLine) throw new TypeError(`edits[${index}].endLine (${endLine}) < startLine (${startLine})`);
+
+  if (at !== undefined) {
+    if (startLine !== undefined || endLine !== undefined) {
+      throw new TypeError(`edits[${index}] cannot combine at with startLine/endLine`);
+    }
+    let spec;
+    try {
+      spec = parseAnchorSpec(at);
+    } catch (err) {
+      if (oldString !== undefined) {
+        throw new Error(
+          `WORKSPACE_EDIT_INVALID_ANCHOR: invalid edits[${index}].at "${at}" (expected "N:hh", "N:hh-M:hh", or "N:hh+"); omit \`at\` to match by \`old\` alone (or omit \`at\` or \`old\`).`,
+          { cause: err },
+        );
+      }
+      throw err;
+    }
+    if (spec.mode === 'after') {
+      if (oldString !== undefined) {
+        throw new TypeError(`edits[${index}] insert anchor "${at}" (+) cannot combine with \`old\`; omit \`at\` or \`old\` (keep only one)`);
+      }
+      return resolveAfterEdit(lines, fileEol, spec, newString, index, anchorWindow);
+    }
+    const win = resolveAnchorWindow(lines, spec, anchorWindow);
+    if (oldString === undefined) {
+      return { index, ...resolveLineRange(lines, fileEol, win.lineStart, win.lineEnd, newString), lineStart: win.lineStart, lineEnd: win.lineEnd, relocated: win.relocated };
+    }
+    return matchOldInWindow(original, lines, fileEol, oldString, newString, index, currentVersion, win.lineStart, win.lineEnd, { anchored: true, relocated: win.relocated });
+  }
+
+  if (oldString === undefined && startLine === undefined) throw new TypeError(`edits[${index}] requires at or old`);
+
+  const ver = currentVersion ? ` (currentVersion=${currentVersion})` : '';
+  const assertRange = (s, end) => {
+    if (!lines.length || s > lines.length || end > lines.length || end < s) {
+      throw new Error(`WORKSPACE_EDIT_OUT_OF_RANGE: edits[${index}] line range ${s}..${end} exceeds file lines (1..${lines.length})${ver}`);
+    }
+  };
+  if (oldString === undefined) {
+    const eLine = endLine ?? startLine;
+    assertRange(startLine, eLine);
+    return { index, ...resolveLineRange(lines, fileEol, startLine, eLine, newString), lineStart: startLine, lineEnd: eLine };
+  }
+
+  let sLine, eLine;
+  if (startLine !== undefined || endLine !== undefined) {
+    sLine = startLine ?? 1;
+    eLine = endLine ?? lines.length;
+    assertRange(sLine, eLine);
+  }
+  return matchOldInWindow(original, lines, fileEol, oldString, newString, index, currentVersion, sLine, eLine);
 }
 
 /** Normalize single-edit or edits-array payload into an array of edit descriptors. */
@@ -317,9 +381,14 @@ export function editList({ edits, at, oldString, old, newString, new: newAlias, 
     throw new TypeError('provide a non-empty edits array (do not mix with top-level edit fields)');
   }
   const resolvedNew = newString !== undefined ? newString : newAlias;
-  const resolvedOld = oldString !== undefined ? oldString : old;
-  if (typeof resolvedNew === 'string' && (at !== undefined || (typeof resolvedOld === 'string' && resolvedOld) || Number.isSafeInteger(startLine))) {
-    return [{ ...(at !== undefined && { at }), ...(resolvedOld !== undefined && { oldString: resolvedOld }), newString: resolvedNew, ...(startLine !== undefined && { startLine }), ...(endLine !== undefined && { endLine }) }];
+  if (oldString !== undefined && old !== undefined) throw new TypeError('cannot pass both oldString and old');
+  if (newString !== undefined && newAlias !== undefined) throw new TypeError('cannot pass both newString and new');
+  const rawOld = oldString !== undefined ? oldString : old;
+  if (rawOld !== undefined && typeof rawOld !== 'string') throw new TypeError('edits[0].old must be a non-empty string');
+  const cleanAt = nonBlank(at);
+  const cleanOld = nonBlank(rawOld);
+  if (typeof resolvedNew === 'string' && (cleanAt !== undefined || cleanOld !== undefined || Number.isSafeInteger(startLine))) {
+    return [{ ...(cleanAt !== undefined && { at: cleanAt }), ...(cleanOld !== undefined && { oldString: cleanOld }), newString: resolvedNew, ...(startLine !== undefined && { startLine }), ...(endLine !== undefined && { endLine }) }];
   }
   throw new TypeError('edits must be a non-empty array of { at | old, new }');
 }

@@ -1,4 +1,4 @@
-# 自我进化 · 工具（cortico-world-self-evolution） (v3.1.0)
+# 自我进化 · 工具（cortico-world-self-evolution） (v3.5.5)
 
 > 以顺手为第一原则的 Cortico 宿主机工作区 World（`workspace_read` / `workspace_edit` / `workspace_write` / `workspace_search` / `workspace_run` / `workspace_job` + `wse` 前像回滚 CLI）。
 >
@@ -22,7 +22,9 @@
 1. **单独安装本包即可运行（必装核心）**：只需在主脑 Cortico 安装 `cortico-world-self-evolution`，无需其他 World 即可直接使用全套 6 个工作区工具与 `wse` 回滚 CLI。
 2. **副事件流 World（可选，仅双脑/多脑派单需要）**：[`cortico-world-peer-stream`](https://www.npmjs.com/package/cortico-world-peer-stream) — 仅在需要「主脑 + 独立副事件流（Worker Stream）」并行派单与 `peer_report` 汇报时，安装到副脑 Cortico 实例上。
 3. **Cortico Core 运行时补丁（可选，推荐）**：不打补丁也能在原版 Cortico 上正常运行本 World；若希望获得「>600 字纯文本回执折叠保留首行锚点」、「按工具放宽 `maxResultChars`（如 `workspace_read` 42KB）」、「传输完整性 `integrity` 透传」及「300s 截断明示提示」，可从完整仓库应用 [`runtime-patches/`](https://github.com/rtmhjx/cortico-world-self-evolution/tree/main/runtime-patches) 中的补丁。
-4. Step 2 可选安装 `cortico-world-dynamic-operator@0.1.1`，通过 `world_operator` 按需加载 World。包内含 6 张经验卡，仓库另附 `toolkit/experience-distiller/`。
+4. 按需热加载扩展（可选）：`cortico-world-hot-change`，通过单一入口 `world_hot_change` 按需挂载与空闲卸载外部 World，内置 6 张经验卡，仓库另附 `toolkit/experience-distiller/`。
+5. **完全体配齐指南（按需冷读）**：想把 Step 1–3 全家桶（`cortico-world-peer-stream`、`cortico-world-hot-change`、`cortico-self-mem`、`cortico-self-evo`、`cortico-swarm-cli` 与 `runtime-patches/`）配齐的 bot，读 [`skills/full-stack-setup/SKILL.md`](./skills/full-stack-setup/SKILL.md)——内含 6 包地图、跨平台装配自检与中/弱模型适配清单。
+6. **默认原则 · 重工程先找现成 World**：缺能力时先把 Cortico 扩展市场（[`Pal-AI-Lab/cortico-extensions`](https://github.com/Pal-AI-Lab/cortico-extensions) 的 `catalog.json`，含 `schema` / `sticky` / `packages`）和 npm 搜一遍，优先用 `cortico-world-hot-change` 热挂载或拆解复用现成 World，别急着从零手搓；细则见 `skills/full-stack-setup/SKILL.md` 第 0.5 节。
 
 ## Highlights
 
@@ -32,11 +34,12 @@
 - **Persistent stateful REPL sessions** (`shell`, `powershell`, `python`, `node`, or named sessions) via `workspace_run.session` + `workspace_job(action:"input")`.
 - **Syntax checks** across 13 code/config extensions. `wse changed` lists pending operations. `wse undo` checks the current contents before reverting. Use `--force` to discard later edits to a committed file.
 - **Single-point `.env` secret redaction** on tool receipts and background notifications.
+- **Market-first default (3.5.4)**: for heavy engineering work, search the Cortico extension market (`Pal-AI-Lab/cortico-extensions` `catalog.json`) or npm for an existing World first — hot-mount it with `cortico-world-hot-change` or reuse its code before hand-rolling from scratch.
 
 ## Install & Configure
 
 ```bash
-npm install --save-exact cortico-world-self-evolution@3.1.0
+npm install --save-exact cortico-world-self-evolution@3.5.5
 ```
 
 ```json
@@ -54,3 +57,38 @@ npm install --save-exact cortico-world-self-evolution@3.1.0
 ```
 
 Full Step 1 + Step 2 bundle (including `cortico-world-peer-stream`, Cortico Core `runtime-patches/`, `evo`/`kit`/`dispatch` toolkit, and field experience notes): <https://github.com/rtmhjx/cortico-world-self-evolution>
+
+## 3.5.5 更新要点
+
+- **传输层伪造/损坏 URL 占位符拦截守卫**：新增 `src/io/wire-rewrite-guard.mjs` 并整合 `src/io/transport-guard.mjs` 去重检测，`workspace_run` 脚本与代码/配置类写入命中占位哨兵时 fail-fast（`WORKSPACE_INPUT_REWRITTEN`，`invalidUrlGuard` 默认 `true`）。
+- **`workspace_job` `tail` 空输出提示**：作业仍在运行且日志为 `0B` 时追加提示，建议改用 `workspace_job(action="wait", id=...)` 等待完成。
+- **`wse changed` 自动探测宿主 `stateDir`**：未传 `--state-dir` 时支持 `--config <path>`、`./wse-state`、`$CORTICO_HOME` 与向上查找最多 5 层 `config.json` / `home/companion/config.json` 的 `worlds.workspace.stateDir`（支持含 BOM 的 UTF-8 配置），并回显实际使用的 `stateDir` 与来源。
+- **后台作业生命周期与旧 2.x 配置说明**：在 `workspace_run` 工具描述、`ENV_PROMPT.md` 与文档中明示 Windows/macOS 后台作业随主实例退出而结束（独立守护进程应使用 Linux systemd 或 Windows 计划任务 `schtasks`），并说明旧 2.x `allowSkills` 仅用于一次性迁移告警探测、`allowSubagent` 已在 3.x 移除。
+
+## 3.5.4 更新要点
+
+- **默认原则：重工程先找现成 World**（`skills/full-stack-setup/SKILL.md` 第 0.5 节、`skills/workspace/SKILL.md` 第 5 节）：重工程先去 Cortico 扩展市场（`Pal-AI-Lab/cortico-extensions` 的 `catalog.json`）或 npm 搜现成 World，优先评估用 `cortico-world-hot-change` 热挂载或拆解复用，别急着从零手搓。
+- `ENV_PROMPT.md` 加一行薄提醒（渲染后仍 ≤400 字符），`describe.json` 已同步。
+
+## 排障
+
+### World ID 撞名（与 super-agent 二选一）
+
+`cortico-world-self-evolution` 的 world id 是 `workspace`，与 `cortico-world-super-agent` 相同。扩展按 `data/extensions/package.json` 的 dependencies 顺序先到先得，装了两个就是「后装顶掉先装」；`extensions/world-owners.json` 每次启动会被宿主重写，改它无效——要换回就从 dependencies 里删掉另一个。只装其一最省事。
+
+### `workspace_run` 的 30 分钟默认硬超时与后台作业生命周期
+
+不传 `timeout` 的 `workspace_run` 也会在 30 分钟（1800s）到点被终止；且在 Windows / macOS 上，后台与常驻 job 会随主实例退出而结束（仅 Linux 启用用户级 systemd 且 `useScope: true` 时可跨宿主重载保活）。独立守护进程请交给 Linux `systemd` 或 Windows 计划任务 `schtasks`（`cortico-world-peer-stream` 的 `deploy/win-peer-keepalive/` 提供零依赖 `schtasks` 保活脚本），不要靠 `workspace_run` 的后台 job 撑着。
+
+### Windows 副实例（peer-stream）
+
+桌面客户端窗口版不适合双开；副实例请用 headless 方式启动（`deploy/windows-worker.ps1` 或 `deploy/win-peer-keepalive/install-peer-worker-task.ps1` + `schtasks`），回调端可用 `deploy/callback-receiver.mjs`。默认 `callbackUrl` 是 `http://127.0.0.1:<主实例端口>/v1/messages`，主实例 core web 只有 `/api/*`，没有这条路由——没起 receiver 就会一直 `CALLBACK_REQUEST_FAILED`。
+
+### 旧 2.x 配置项说明（`allowSkills` / `allowSubagent`）
+
+- `allowSkills` 仅保留在 `src/config.mjs` 的 `V2_KEYS` 列表中，用于启动时一次性检测旧 2.x 配置并输出迁移提示，在 3.x 运行时不生效。
+- `allowSubagent` 已在 3.x 中移除（本包内无引用）。原 2.x 沙箱版能力已迁至 `cortico-world-super-agent`。
+
+### Git 自动提交失败告警归属（`core.persona`）
+
+日志中出现的 `WARN core.persona: workspace 提交失败（文件已保存，本次修改未提交）` 及 `git add -A` 自动提交逻辑位于 **Cortico 宿主（`core.persona`）**，不在 `cortico-world-self-evolution` 插件包内。若宿主暂未透出 `stderr`，可排查工作区的 `.git/index.lock`、`safe.directory` 所有权配置以及被编辑器/杀毒软件占用的文件锁。

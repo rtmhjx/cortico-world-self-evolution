@@ -56,7 +56,7 @@ export function createSelfMemBot({ extraTools = [], extraSessions = [], mem = nu
         selfMem: {
           captureReasoning: true,
           memoryGuidance: normalizeMemoryGuidance(),
-          memoryIngress: { enabled: false, host: '127.0.0.1', port: 8895, instance: 'main', ownerId: 'local-owner' },
+          memoryIngress: { enabled: false, host: '127.0.0.1', port: 4310, instance: 'main', ownerId: 'local-owner' },
           rounds: { soft: 4, hard: 8 },
         },
       };

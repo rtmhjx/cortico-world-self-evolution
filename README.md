@@ -1,13 +1,24 @@
 # Cortico Self Evolution · Step 1 + Step 2
 
+> **English Summary** — MIT-licensed, zero-dependency agent execution and dynamic tool-mounting workbench for **Cortico World API 6** (Node.js ≥ 24, Linux / macOS / Windows).
+> - **Packages**: [`cortico-world-self-evolution@3.5.5`](./packages/cortico-world-self-evolution/) (6 workspace tools, line-hash edits, 10s auto-background jobs, `wse` preimage rollback, invalid-URL input guard), [`cortico-world-peer-stream@3.5.3`](./packages/cortico-world-peer-stream/) (loopback multi-worker delegation, artifact gate, `peer-cli` heartbeat alerts, Windows `schtasks` keepalive), [`cortico-world-dynamic-operator@0.1.1`](./packages/cortico-world-dynamic-operator/) (fixed `world_operator` bridge + 6 bundled ≤350-token experience cards).
+> - **Install**: `npm install --save-exact cortico-world-self-evolution@3.5.5`
+> - **Optional companions**: `npm install --save-exact cortico-world-peer-stream@3.5.3 cortico-world-dynamic-operator@0.1.1`
+> - **Quick start**: Enable `"workspace": { "enabled": true }` in your Cortico instance config, reload, then run `workspace_read({"paths":["."]})` and `wse changed --limit 10` (auto-detects `stateDir` via `--config`, `$CORTICO_HOME`, or ancestor `config.json`).
+> - **Distillation data**: [`docs/DISTILLATION-44K-REPORT.md`](./docs/DISTILLATION-44K-REPORT.md) summarizes 148 cached logs, 27,102 turns, and 44,581 tool calls (765 failures) behind the 6 built-in experience cards.
+> - **Benchmarks (simulated KV cache)**: In a 5-turn, 2-mount simulation ([RFC](./docs/RFC-DYNAMIC-WORLD-OPERATOR.md)), Prefix KV Cache hit rate was `3.40%` with a dynamic tool table vs. `98.47%` with a fixed single entry; real hit rates depend on server-side caching.
+> - **Offline replay (fixed rules)**: Across 25 fixed episodes with demo cards, rule hit rate rose `12.77% (6/47) → 100% (47/47)` and hard assertions `8.47% (5/59) → 100% (59/59)`; these measure rule coverage, not general model task success.
+> - **Runtime safety**: Core packages have zero external runtime dependencies, no telemetry, and no outbound calls by default; `workspace_run` inherits host account permissions and network access. Optional Core patches live in [`runtime-patches/`](./runtime-patches/PATCHES.md).
+> - **License & docs**: MIT ([`LICENSE`](./LICENSE)) · Test per package with `npm test` · Field notes in [`docs/FIELD-EXPERIENCE.md`](./docs/FIELD-EXPERIENCE.md) · Early-stage active project (sandbox edition moved to [`cortico-world-super-agent`](https://github.com/rtmhjx/cortico-world-super-agent)).
+
 先用六个工作区工具读文件、改代码和运行命令。需要并行执行时，把任务交给独立副事件流。需要临时工具时，用一个常驻入口 `world_operator` 挂载 World，在回执里取得对应的操作示例和经验卡。
 
 三个包原生支持 Linux / macOS / Windows，使用 Node.js ≥ 24 和 Cortico World API 6。仓库中的 Python 工具需要 Python ≥ 3.10。三个 npm 包均采用 MIT 许可，无第三方运行时依赖。
 
 | 步骤 | 组件 | 安装位置与用途 |
 |---|---|---|
-| Step 1 必装 | [`cortico-world-self-evolution@3.1.0`](./packages/cortico-world-self-evolution/) | 主实例。提供六个工具、`wse` 回滚命令和工作区图标。 |
-| Step 1 可选 | [`cortico-world-peer-stream@0.2.7`](./packages/cortico-world-peer-stream/) | 副实例。接收派单、纠偏和取消指令，经 `peer_report` 回报。 |
+| Step 1 必装 | [`cortico-world-self-evolution@3.5.5`](./packages/cortico-world-self-evolution/) | 主实例。提供六个工具、`wse` 回滚命令、传输改写守卫和工作区图标。 |
+| Step 1 可选 | [`cortico-world-peer-stream@3.5.3`](./packages/cortico-world-peer-stream/) | 副实例。接收派单、纠偏和取消指令，含结单产物门禁、心跳失联告警、Windows `schtasks` 保活脚本并经 `peer_report` 回报。 |
 | Step 2 可选 | [`cortico-world-dynamic-operator@0.1.1`](./packages/cortico-world-dynamic-operator/) | 需要动态工具的实例。提供一个入口和 [6 张内置经验卡](./packages/cortico-world-dynamic-operator/experience-cards/)。 |
 | Step 2 可选 | [`experience-distiller`](./toolkit/experience-distiller/) | 仓库内的离线脚本。从本地调用统计生成脱敏报告。使用内置卡无需运行它。 |
 
@@ -24,7 +35,7 @@
 在主实例的 Cortico 扩展目录安装核心包。
 
 ```bash
-npm install --save-exact cortico-world-self-evolution@3.1.0
+npm install --save-exact cortico-world-self-evolution@3.5.5
 ```
 
 将以下配置合并到实例配置中。先创建工作目录和独立状态目录，按实际位置调整路径。相对路径从进程工作目录解析。
@@ -43,21 +54,21 @@ npm install --save-exact cortico-world-self-evolution@3.1.0
 }
 ```
 
-重新加载实例后，先用 `workspace_read({"paths":["."]})` 列出文件，再用 `workspace_search` 定位内容。读取目标行后，将返回的 `N:hh|` 行锚点交给 `workspace_edit`。新建文件用 `workspace_write`。支持 13 种扩展名的语法检查，缺少对应解释器或模块时跳过。
+重新加载实例后，先用 `workspace_read({"paths":["."]})` 列出文件，再用 `workspace_search` 定位内容。读取目标行后，将返回的 `N:hh|` 行锚点交给 `workspace_edit`。新建文件用 `workspace_write`。支持 13 种扩展名的语法检查，缺少对应解释器或模块时跳过；默认开启 `invalidUrlGuard` 拦截明显损坏的传输占位符输入（文档扩展名放行）。
 
-用 `workspace_run({"script":"node --version"})` 检查执行环境。`workspace_run` 和 `workspace_search` 默认等待 10 秒（10s），超时自动转后台。用 `workspace_job` 等待结果，或等完成通知。Linux / macOS 默认使用 bash，Windows 使用 PowerShell。Linux 启用用户级 systemd 且 `useScope: true` 时，普通后台命令可跨宿主重载保活。其他平台正常关闭宿主时会取消本地后台作业。搜索和持久会话始终随宿主运行。
+用 `workspace_run({"script":"node --version"})` 检查执行环境。`workspace_run` 和 `workspace_search` 默认等待 10 秒（10s），超时自动转后台。用 `workspace_job` 等待结果，或等完成通知（日志为空且仍在运行时，`tail` 会提示改用 `wait`）。Linux / macOS 默认使用 bash，Windows 使用 PowerShell。Linux 启用用户级 systemd 且 `useScope: true` 时，普通后台命令可跨宿主重载保活。Windows / macOS 上后台与常驻作业会随主实例退出而结束；独立守护进程请改用 Linux `systemd` 或 Windows 计划任务（`schtasks`）。
 
-在 `workspace_run` 中运行 `wse changed --limit 10` 查看前像，使用 `wse diff <id>` 检查差异，确认后运行 `wse undo <id>` 恢复文件。
+在 `workspace_run` 中运行 `wse changed --limit 10` 查看前像，使用 `wse diff <id>` 检查差异，确认后运行 `wse undo <id>` 恢复文件。`wse changed` 支持 `--config <path>`，并可按优先级自动探测 `$WSE_STATE_DIR`、`./preimage`、`./.wse-state`、`./wse-state`、`$CORTICO_COMPANION_DATA`、`$CORTICO_HOME` 及向上最多 5 层 `config.json`（兼容 UTF-8 BOM）。
 
 ### 可选的独立副事件流
 
 在副实例的扩展目录运行以下命令。
 
 ```bash
-npm install --save-exact cortico-world-peer-stream@0.2.7
+npm install --save-exact cortico-world-peer-stream@3.5.3
 ```
 
-按 [副实例配置示例](./packages/cortico-world-peer-stream/deploy/config.worker.example.json) 设置回环监听、回调地址及两端密钥。只绑定回环地址。Linux / macOS 的密钥文件权限为 `0600`，Windows 使用目录继承的 ACL。需要读写文件的副实例也要安装工作区包。用 [工具链](./toolkit/README.md) 中的 `dispatch status all` 检查状态，再派单。部署模板包含 `allowSelfPatch: false` 权限设置。
+按 [副实例配置示例](./packages/cortico-world-peer-stream/deploy/config.worker.example.json) 设置回环监听、回调地址及两端密钥。只绑定回环地址，密钥文件权限设为 `0600`。需要读写文件的副实例也要安装工作区包。用 [工具链](./toolkit/README.md) 中的 `dispatch status all` 检查状态，再派单。部署模板包含 `allowSelfPatch: false` 权限设置；Windows 11 独立保活脚本见 [`deploy/win-peer-keepalive/`](./packages/cortico-world-peer-stream/deploy/win-peer-keepalive/README-WINDOWS.md)。`peer-cli status` / `peers` 支持 `--stale-warn-sec` 与 `--stale-crit-sec` 心跳失联告警（默认 1h 黄警 / 24h 红警）。
 
 ## Step 2 · 按需挂载 World
 
@@ -89,11 +100,12 @@ node toolkit/experience-distiller/distill_experience.mjs --cache ../data/.toolca
 
 ## 源码验证与配套资料
 
-在各包目录用 `npm test` 测试。测试 Python 会话和派单集成需要 Python ≥ 3.10。下列全仓检查包含 Linux 工具链，请在 Linux 干净源码导出目录执行，报告写到目录外。验证脚本依次检查三包、工具链、[端到端流程](./tests/e2e-step2-equalization.test.mjs) 和全仓隐私。发布目录应排除 Git 元数据、依赖目录和临时文件。
+在各包目录用 `npm test` 运行单元测试（`cortico-world-self-evolution`、`cortico-world-peer-stream`、`cortico-world-dynamic-operator`），也可在根目录运行 `node --test tests/e2e-step2-equalization.test.mjs`。测试 Python 会话和派单集成需要 Python ≥ 3.10。仓库隐私自检脚本 `python3 -B scripts/privacy_audit.py` 面向不含 `.git` 与二进制图标的纯文本导出目录（`assets/icon.png` 随 `3.5.x` 引入时会标记为二进制文件）。
 
 ```bash
-node scripts/verify_all.mjs --report ../audit_report.json
-python3 -B scripts/privacy_audit.py
+cd packages/cortico-world-self-evolution && npm test
+cd ../cortico-world-peer-stream && npm test
+cd ../cortico-world-dynamic-operator && npm test
 ```
 
 - [Core 补丁与回滚](./runtime-patches/PATCHES.md) 涵盖长回执折叠、工具输出上限、传输完整性和截断提示。按需应用，三个 World 可直接在原版 Core 上运行。

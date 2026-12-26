@@ -32,21 +32,21 @@ const fmtDur = ms => (ms < 1000 ? `${Math.max(0, Math.round(ms))}ms` : `${(ms / 
 const fmtSize = b => (b < 1024 ? `${b}B` : b < 1048576 ? `${(b / 1024).toFixed(1).replace(/\.0$/, '')}KB` : `${(b / 1048576).toFixed(1).replace(/\.0$/, '')}MB`);
 const NATIVE_MODEL_RE = /^(?:claude|gpt|o[134](?:-|$)|deepseek|qwen|kimi|glm|minimax|mistral|llama)/i;
 
-function detectRobinProvider(ctx, hostRef) {
+function detectFencedWireProvider(ctx, hostRef) {
   const wire = ctx?.wireFormat ?? ctx?.cfg?.wireFormat;
   if (typeof wire === 'string' && wire.trim()) {
     if (/native/i.test(wire)) return false;
-    if (/robin/i.test(wire)) return true;
+    if (/fenced[-_ ]?wire|gateway|relay/i.test(wire)) return true;
   }
   const explicit = ctx?.provider ?? ctx?.cfg?.provider ?? process.env.WSE_PROVIDER ?? process.env.CORTICO_ACTIVE_PROVIDER;
-  if (typeof explicit === 'string' && explicit.trim()) return /robin/i.test(explicit);
+  if (typeof explicit === 'string' && explicit.trim()) return /fenced[-_ ]?wire|gateway|relay/i.test(explicit);
   try {
     const model = hostRef?.modelFacts?.model?.();
     if (typeof model === 'string' && model.trim()) {
-      if (/robin/i.test(model)) return true;
+      if (/fenced[-_ ]?wire|gateway|relay/i.test(model)) return true;
       if (NATIVE_MODEL_RE.test(model)) return false;
     }
-  } catch { /* fallback to default Robin */ }
+  } catch { /* fallback to default fenced-wire mode */ }
   return true;
 }
 
@@ -138,7 +138,7 @@ export function createWorld(ctx = {}, deps = {}) {
     signal.throwIfAborted();
     const impl = await resolveImpl(spec.name);
     const toolCtx = {
-      rootDir: config.rootDir, stateDir: config.stateDir, withHash: config.withHash, strictCritical: config.strictCritical,
+      rootDir: config.rootDir, stateDir: config.stateDir, withHash: config.withHash, strictCritical: config.strictCritical, invalidUrlGuard: config.invalidUrlGuard,
       deploymentDir: ctx.deploymentDir ?? ctx.botDir, criticalPaths: ctx.criticalPaths,
       maxLogBytes: config.maxLogBytes, defaultWaitSec: config.defaultWaitSec, defaultTimeoutSec: config.defaultTimeoutSec,
       loginShell: config.loginShell, useScope: config.useScope,
@@ -168,10 +168,10 @@ export function createWorld(ctx = {}, deps = {}) {
     config,
     envPromptVars() {
       if (!config.permissions.size) return null;
-      const isRobin = detectRobinProvider(ctx, hostRef);
+      const isFencedWire = detectFencedWireProvider(ctx, hostRef);
       return {
         'workspace.root': config.rootDir, 'workspace.shell': shell,
-        'workspace.syntaxHint': isRobin ? '' : '- 写入回执若报 `syntax` 错，立即按行号修复，不要整文件重写。',
+        'workspace.syntaxHint': isFencedWire ? '' : '- 写入回执若报 `syntax` 错，立即按行号修复，不要整文件重写。',
       };
     },
     renderEnvPrompt() {
@@ -192,7 +192,7 @@ export function createWorld(ctx = {}, deps = {}) {
           vars: [
             { name: 'workspace.root', description: zh ? '默认工作区根目录。' : 'Default workspace root directory.' },
             { name: 'workspace.shell', description: zh ? '脚本解释器。' : 'Script interpreter.' },
-            { name: 'workspace.syntaxHint', description: zh ? '按模型通道渲染的语法检查提示（原生非 Robin 通道省略传输损坏归因）。' : 'Provider-aware syntax check hint.' },
+            { name: 'workspace.syntaxHint', description: zh ? '按模型通道渲染的语法检查提示（原生直连通道省略传输损坏归因）。' : 'Provider-aware syntax check hint.' },
           ],
         }],
       };
