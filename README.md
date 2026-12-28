@@ -38,7 +38,7 @@
 npm install --save-exact cortico-world-self-evolution@3.5.5
 ```
 
-将以下配置合并到实例配置中。先创建工作目录和独立状态目录，按实际位置调整路径。相对路径从进程工作目录解析。
+将以下配置合并到实例配置中。先创建工作目录和独立状态目录，按实际位置调整路径。相对路径优先从宿主传入的 `botDir` 解析，其次是 `repoRoot`，两者均未提供时使用进程工作目录。
 
 ```json
 {
@@ -100,7 +100,9 @@ node toolkit/experience-distiller/distill_experience.mjs --cache ../data/.toolca
 
 ## 源码验证与配套资料
 
-在各包目录用 `npm test` 运行单元测试（`cortico-world-self-evolution`、`cortico-world-peer-stream`、`cortico-world-dynamic-operator`），也可在根目录运行 `node --test tests/e2e-step2-equalization.test.mjs`。测试 Python 会话和派单集成需要 Python ≥ 3.10。仓库隐私自检脚本 `python3 -B scripts/privacy_audit.py` 面向不含 `.git` 与二进制图标的纯文本导出目录（`assets/icon.png` 随 `3.5.x` 引入时会标记为二进制文件）。
+在仓库根目录执行 `node scripts/verify_all.mjs`，运行各包测试、打包预演、工具集、端到端测试和源码检查。需要 Node.js 24+、npm 和 Python 3.10+。加上 `--report` 可将 JSON 结果写到仓库外的文件。
+
+`python3 -B scripts/privacy_audit.py --checkout` 检查源码工作区，排除根 Git 元数据并按文件摘要核对两个已审阅图标。省略 `--checkout` 时，按纯文本导出目录检查，不接受 Git 元数据或二进制图标。独立运行各包测试可使用以下命令。
 
 ```bash
 cd packages/cortico-world-self-evolution && npm test

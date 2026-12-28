@@ -49,19 +49,39 @@ function buildRegex(pattern, { literal = false, ignoreCase = false } = {}) {
   catch (err) { throw new Error(`WORKSPACE_SEARCH_INVALID_PATTERN: invalid regex "${pattern}": ${err.message}`, { cause: err }); }
 }
 
-async function loadIgnoreMatchers(rootDir) {
+async function loadIgnoreMatchers(dir, prefix) {
   let raw;
-  try { raw = await readFile(join(rootDir, '.gitignore'), 'utf8'); } catch { return []; }
-  const out = [];
+  try { raw = await readFile(join(dir, '.gitignore'), 'utf8'); } catch { return []; }
+  const rules = [];
   for (const line of raw.split(/\r?\n/)) {
-    const clean = line.trim().replace(/^\//, '').replace(/\/+$/, '');
-    if (!clean || clean.startsWith('#') || clean.startsWith('!')) continue;
+    if (!line || line.startsWith('#')) continue;
+    const include = line.startsWith('!');
+    const body = (include ? line.slice(1) : line).trimEnd();
+    const directoryOnly = body.endsWith('/');
+    const pattern = body.replace(/^\//, '').replace(/\/+$/, '');
+    if (!pattern) continue;
+    const anchoredName = body.startsWith('/') && !pattern.includes('/');
     try {
-      out.push(compileGlob(clean), compileGlob(`${clean}/**`));
-      if (!clean.includes('/')) out.push(compileGlob(`**/${clean}`), compileGlob(`**/${clean}/**`));
+      const match = compileGlob(pattern);
+      rules.push({
+        include,
+        matches(rel, isDirectory) {
+          if (directoryOnly && !isDirectory) return false;
+          const local = prefix ? rel.slice(prefix.length + 1) : rel;
+          return (!anchoredName || !local.includes('/')) && match(local);
+        },
+      });
     } catch { /* ignore unsupported gitignore glob */ }
   }
-  return out;
+  return rules;
+}
+
+function ignoredBy(rules, rel, isDirectory) {
+  // Later rules and deeper directories have priority. A pruned parent stays excluded.
+  for (let i = rules.length - 1; i >= 0; i--) {
+    if (rules[i].matches(rel, isDirectory)) return !rules[i].include;
+  }
+  return false;
 }
 
 async function scanSkipped(rootDir, showHidden, signal) {
@@ -90,29 +110,30 @@ async function collectFiles(rootPath, isDir, { globFn, maxDepth, all, showHidden
     const st = await stat(rootPath), name = basename(rootPath);
     return globFn && !globFn(name) ? [] : [{ fullPath: rootPath, relPath: name, mtimeMs: Number(st.mtimeMs), size: Number(st.size) }];
   }
-  const ignores = all ? [] : await loadIgnoreMatchers(rootPath);
   const rootBase = basename(rootPath), skipGit = !all && rootBase !== '.git', skipNm = !all && rootBase !== 'node_modules', out = [];
-  async function walk(dir, relPrefix, depth) {
+  async function walk(dir, relPrefix, depth, inherited) {
     signal?.throwIfAborted();
     if (out.length >= MAX_COLLECT_FILES) return;
     let list;
     try { list = await readdir(dir, { withFileTypes: true }); } catch { return; }
+    const ignores = !all && list.some(d => d.name === '.gitignore' && d.isFile())
+      ? inherited.concat(await loadIgnoreMatchers(dir, relPrefix)) : inherited;
     list.sort((a, b) => a.name.localeCompare(b.name));
     for (const d of list) {
       signal?.throwIfAborted();
       if (out.length >= MAX_COLLECT_FILES) break;
       if (d.isSymbolicLink() || (skipGit && d.name === '.git') || (skipNm && d.name === 'node_modules') || (!all && !showHidden && d.name.startsWith('.'))) continue;
       const rel = relPrefix ? `${relPrefix}/${d.name}` : d.name;
-      if (ignores.some(fn => fn(rel))) continue;
+      if (ignoredBy(ignores, rel, d.isDirectory())) continue;
       const full = join(dir, d.name);
-      if (d.isDirectory()) { if (maxDepth === undefined || depth < maxDepth) await walk(full, rel, depth + 1); }
+      if (d.isDirectory()) { if (maxDepth === undefined || depth < maxDepth) await walk(full, rel, depth + 1, ignores); }
       else if (d.isFile() && (!globFn || globFn(rel))) {
         const st = await stat(full).catch(() => null);
         if (st?.isFile()) out.push({ fullPath: full, relPath: rel, mtimeMs: Number(st.mtimeMs), size: Number(st.size) });
       }
     }
   }
-  await walk(rootPath, '', 1);
+  await walk(rootPath, '', 1, []);
   if (sort === 'mtime') out.sort((a, b) => b.mtimeMs - a.mtimeMs || a.relPath.localeCompare(b.relPath));
   else out.sort((a, b) => a.relPath.localeCompare(b.relPath));
   return out;
@@ -188,15 +209,16 @@ function formatSearchOutput({ pattern, totalHits, totalFiles, groups, maxBytes, 
 }
 
 async function searchRg(rgBin, rootPath, isDir, opts, signal) {
-  const { pattern, literal, ignoreCase, glob, maxDepth, all, showHidden, context, limit, maxBytes, filesOnly, sort, withHash, skipStr } = opts;
+  const { pattern, literal, ignoreCase, globFn, maxDepth, all, showHidden, context, limit, maxBytes, filesOnly, sort, withHash, skipStr } = opts;
   const rootBase = basename(rootPath);
   const shared = ['--no-config', '--color', 'never', ...(literal ? ['--fixed-strings'] : []), ...(ignoreCase ? ['--ignore-case'] : [])];
   const baseArgs = [...shared, '--max-filesize', '8M', ...(maxDepth !== undefined ? ['--max-depth', String(maxDepth)] : []),
     ...(all || !isDir ? ['--hidden', '--no-ignore'] : [
+      '--no-require-git',
       ...((showHidden || rootBase.startsWith('.')) ? ['--hidden'] : []),
       ...(rootBase !== '.git' ? ['--glob', '!.git', '--glob', '!.git/**'] : []),
       ...(rootBase !== 'node_modules' ? ['--glob', '!node_modules', '--glob', '!node_modules/**'] : []),
-    ]), ...(glob !== undefined ? ['--glob', glob] : [])];
+    ])];
 
   const cRes = await spawnRg(rgBin, [...baseArgs, '--count', '--with-filename', '--no-heading', '--', pattern, rootPath], signal);
   if (cRes.code === 1) return formatSearchOutput({ pattern, totalHits: 0, totalFiles: 0, groups: [], maxBytes, withHash, skipStr, filesOnly });
@@ -208,8 +230,11 @@ async function searchRg(rgBin, rootPath, isDir, opts, signal) {
     if (idx <= 0) continue;
     const fullPath = line.slice(0, idx), count = Number(line.slice(idx + 1));
     if (!Number.isSafeInteger(count) || count < 1) continue;
+    // A positive --glob would cause rg to include files excluded by .gitignore.
+    const relPath = toRel(rootPath, fullPath, isDir);
+    if (globFn && !globFn(relPath)) continue;
     const mtimeMs = sort === 'mtime' ? Number((await stat(fullPath).catch(() => null))?.mtimeMs ?? 0) : 0;
-    fileCounts.push({ fullPath, relPath: toRel(rootPath, fullPath, isDir), count, mtimeMs });
+    fileCounts.push({ fullPath, relPath, count, mtimeMs });
   }
   fileCounts.sort(sort === 'mtime' ? (a, b) => b.mtimeMs - a.mtimeMs || a.relPath.localeCompare(b.relPath) : (a, b) => a.relPath.localeCompare(b.relPath));
 
@@ -330,7 +355,7 @@ export async function workspaceSearch(args = {}, ctx = {}) {
       return [head, rows.length ? rows.join('\n') : '(no files)', ...(skipStr ? [`(skipped: ${skipStr}; pass all:true to include)`] : [])].join('\n');
     }
 
-    const opts = { pattern, literal, ignoreCase, glob, globFn, maxDepth, all, showHidden, context, limit, maxBytes, filesOnly, sort: resolvedSort, withHash: ctx?.withHash ?? true, skipStr };
+    const opts = { pattern, literal, ignoreCase, globFn, maxDepth, all, showHidden, context, limit, maxBytes, filesOnly, sort: resolvedSort, withHash: ctx?.withHash ?? true, skipStr };
     const rgBin = await resolveRg(ctx?.rgBin);
     runSignal?.throwIfAborted();
     if (rgBin) {

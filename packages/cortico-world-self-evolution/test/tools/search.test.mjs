@@ -180,3 +180,30 @@ test('foreground search propagates cancellation through the job manager and Node
     rootDir, signal: ctrl.signal, rgBin: null,
   }), { name: 'AbortError' });
 });
+
+test('negated, anchored and nested gitignore rules work in listings and both search backends', async t => {
+  const rootDir = await makeFixture(t);
+  const marker = 'visibleExample';
+  await writeFile(join(rootDir, '.gitignore'), [
+    '*.log', '!keep.log', '!again.log', 'again.log', '/root.txt',
+    'removed/', '!removed/match.txt', 'file-only/', '\\!literal.txt',
+  ].join('\n') + '\n');
+  await mkdir(join(rootDir, 'removed'));
+  await writeFile(join(rootDir, 'src', '.gitignore'), '!local.log\nkeep.log\n');
+  const visible = ['keep.log', 'src/local.log', 'src/root.txt', 'file-only'];
+  const excluded = ['again.log', 'drop.log', 'root.txt', 'src/keep.log', 'removed/match.txt', '!literal.txt'];
+  for (const path of [...visible, ...excluded]) await writeFile(join(rootDir, path), marker);
+  const listing = (await workspaceSearch({ glob: '*.log' }, { rootDir })).split('\n');
+  for (const name of visible.slice(0, 2)) assert.ok(listing.includes(name), name);
+  for (const name of excluded) assert.ok(!listing.includes(name), name);
+  for (const rgBin of [null, undefined]) {
+    const search = args => workspaceSearch({ pattern: marker, ...args }, { rootDir, rgBin });
+    const found = await search({});
+    assert.match(found, /4 hits in 4 files/);
+    for (const name of visible) assert.ok(found.includes('\n' + name + ' ('), name);
+    for (const name of excluded) assert.ok(!found.includes('\n' + name + ' ('), name);
+    assert.match(await search({ glob: '*.log' }), /2 hits in 2 files/);
+    assert.match(await search({ all: true }), /10 hits in 10 files/);
+    assert.match(await search({ path: 'src/root.txt', glob: '*.ts' }), /0 hits in 0 files/);
+  }
+});

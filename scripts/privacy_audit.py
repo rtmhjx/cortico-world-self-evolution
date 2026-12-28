@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -99,7 +100,22 @@ PRIVACY_RULES: list[tuple[str, str, str, int]] = [
 ]
 
 
-def scan_bundle(bundle_dir: Path) -> dict[str, Any]:
+# Only the two reviewed release icons may be binary in a working checkout.
+CHECKOUT_ICONS = {
+    "packages/cortico-world-peer-stream/assets/icon.png":
+        "a9b7819dec8a71bc5fe7bdf0346698e407285c8d50c5a1a9a36252f5db260e03",
+    "packages/cortico-world-self-evolution/assets/icon.png":
+        "37d914de3c9b2aec19c4fef55c7820a88bcb905c143070ea7bb3567e171e3c93",
+}
+PUBLIC_HOST_EXAMPLES = {
+    "packages/cortico-world-peer-stream/deploy/win-peer-keepalive/" + name for name in (
+        "README-WINDOWS.md", "install-peer-worker-task.ps1",
+        "uninstall-peer-worker-task.ps1", "check-peer-worker-health.ps1",
+    )
+}
+
+
+def scan_bundle(bundle_dir: Path, *, checkout: bool = False) -> dict[str, Any]:
     compiled = [(rid, cat, re.compile(pat, flags)) for rid, cat, pat, flags in PRIVACY_RULES]
     scanned_files = 0
     binary_skipped: list[str] = []
@@ -109,6 +125,9 @@ def scan_bundle(bundle_dir: Path) -> dict[str, Any]:
     def scan_text(text: str, rel: str, first_line: int = 1) -> None:
         for rid, cat, rx in compiled:
             for match in rx.finditer(text):
+                if (rid == "private_codenames" and rel in PUBLIC_HOST_EXAMPLES
+                        and match.group() == _join("Coo", "panion")):
+                    continue
                 hits.append({
                     "rule": rid, "category": cat, "file": rel,
                     "line": first_line + text.count("\n", 0, match.start()),
@@ -120,7 +139,10 @@ def scan_bundle(bundle_dir: Path) -> dict[str, Any]:
     for root, dirs, files in os.walk(bundle_dir, onerror=fail_walk):
         root_path = Path(root)
         for d in sorted(dirs):
-            rel = str((root_path / d).relative_to(bundle_dir))
+            rel = (root_path / d).relative_to(bundle_dir).as_posix()
+            if checkout and rel == ".git" and not (root_path / d).is_symlink():
+                dirs.remove(d)
+                continue
             scan_text(d, rel, 0)
             if d in FORBIDDEN_DIR_NAMES or (root_path / d).is_symlink():
                 dirs.remove(d)
@@ -130,16 +152,22 @@ def scan_bundle(bundle_dir: Path) -> dict[str, Any]:
                 })
         for fname in sorted(files):
             fpath = root_path / fname
-            rel = str(fpath.relative_to(bundle_dir))
+            rel = fpath.relative_to(bundle_dir).as_posix()
             scan_text(fname, rel, 0)
             if fpath.is_symlink() or not fpath.is_file():
                 forbidden_artifacts.append({"kind": "non_regular_file", "path": rel})
+                continue
+            if checkout and rel == ".git" and fpath.read_bytes().startswith(b"gitdir: "):
                 continue
             if (fname in FORBIDDEN_EXACT_NAMES or fname.startswith(".env.")
                     or fname.endswith(FORBIDDEN_FILE_SUFFIXES) or ".bak-" in fname):
                 forbidden_artifacts.append({"kind": "forbidden_file", "path": rel})
             scanned_files += 1
             raw_bytes = fpath.read_bytes()
+            if checkout and rel in CHECKOUT_ICONS:
+                if hashlib.sha256(raw_bytes).hexdigest() != CHECKOUT_ICONS[rel]:
+                    forbidden_artifacts.append({"kind": "unreviewed_icon", "path": rel})
+                continue
             try:
                 text = raw_bytes.decode("utf-8")
             except UnicodeDecodeError:
@@ -171,6 +199,7 @@ def scan_bundle(bundle_dir: Path) -> dict[str, Any]:
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     emit_json = False
+    checkout = False
     report_path: Path | None = None
 
     i = 0
@@ -178,11 +207,13 @@ def main(argv: list[str] | None = None) -> int:
         arg = args[i]
         if arg == "--json":
             emit_json = True
+        elif arg == "--checkout":
+            checkout = True
         elif arg == "--report" and i + 1 < len(args):
             i += 1
             report_path = Path(args[i]).resolve()
         elif arg in ("-h", "--help"):
-            print("Usage: python3 -B privacy_audit.py [--json] [--report <path>]")
+            print("Usage: python3 -B privacy_audit.py [--checkout] [--json] [--report <path>]")
             return 0
         else:
             print(f"Unknown argument: {arg}", file=sys.stderr)
@@ -193,7 +224,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Missing bundle dir: {BUNDLE_DIR}", file=sys.stderr)
         return 2
 
-    scan_res = scan_bundle(BUNDLE_DIR)
+    scan_res = scan_bundle(BUNDLE_DIR, checkout=checkout)
     ok = scan_res["privacyHitCount"] == 0 and scan_res["forbiddenArtifactsCount"] == 0
     payload = {"ok": ok, **scan_res}
 

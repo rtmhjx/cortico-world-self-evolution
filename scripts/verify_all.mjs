@@ -32,15 +32,15 @@ function tailLines(text, maxLines = 12) {
 const REPO = 'https://github.com/rtmhjx/cortico-world-self-evolution';
 const PACKAGES = [
   {
-    id: 'self_evolution', version: '3.1.0', tests: 116, prepack: true,
-    bin: { wse: 'bin/wse.mjs' }, extras: ['assets', 'bin', 'skills'],
+    id: 'self_evolution', minTests: 150, prepack: true,
+    bin: { wse: 'bin/wse.mjs' }, extras: ['assets', 'bin', 'skills', 'CHANGELOG.md'],
   },
   {
-    id: 'peer_stream', version: '0.2.7', tests: 40,
-    bin: { 'peer-cli': 'src/peer-cli.mjs' }, extras: ['deploy'],
+    id: 'peer_stream', minTests: 68,
+    bin: { 'peer-cli': 'src/peer-cli.mjs' }, extras: ['deploy', 'assets', 'CHANGELOG.md'],
   },
   {
-    id: 'dynamic_operator', version: '0.1.1', tests: 19, prepack: true,
+    id: 'dynamic_operator', minTests: 19, prepack: true,
     extras: ['experience-cards', 'examples', 'scripts'],
   },
 ];
@@ -58,7 +58,7 @@ function packageChecks(pkg) {
     add('sync_algos', process.execPath, ['scripts/sync-algos-check.mjs']);
   }
   if (pkg.id === 'dynamic_operator') add('describe_check', 'npm', ['run', 'describe:check']);
-  add('tests', 'npm', ['test'], { expectedTests: pkg.tests });
+  add('tests', 'npm', ['test'], { minTests: pkg.minTests });
   add('pack_dry_run', 'npm', ['pack', '--dry-run', '--json'], { pkg: { ...pkg, name } });
   return commands;
 }
@@ -70,10 +70,10 @@ function verifyPack({ cwd, pkg }, stdout) {
   assert.ok(start >= 0, 'Missing npm pack JSON');
   const [pack, ...other] = JSON.parse(stdout.slice(start));
   assert.equal(other.length, 0);
-  for (const key of ['name', 'version']) {
-    assert.equal(manifest[key], pkg[key]);
-    assert.equal(pack[key], pkg[key]);
-  }
+  assert.equal(manifest.name, pkg.name);
+  assert.equal(pack.name, manifest.name);
+  assert.match(manifest.version, /^\d+\.\d+\.\d+(?:[-+][0-9a-zA-Z.+-]+)?$/);
+  assert.equal(pack.version, manifest.version);
   assert.deepEqual(manifest.os, ['linux', 'darwin', 'win32']);
   assert.equal(manifest.engines.node, '>=24');
   assert.equal(manifest.type, 'module');
@@ -104,8 +104,8 @@ function verifyPack({ cwd, pkg }, stdout) {
     assert.ok(pack.files.find(f => f.path === path)?.mode & 0o111, 'Missing executable ' + path);
     assert.ok(readFileSync(resolve(cwd, path), 'utf8').startsWith('#!/usr/bin/env node'));
   }
-  if (pkg.id === 'self_evolution') {
-    assert.equal(manifest.cortico.icon, 'assets/icon.svg');
+  if (pkg.extras.includes('assets')) {
+    assert.match(manifest.cortico.icon, /^assets\/icon\.(?:svg|png)$/);
     assert.ok(paths.includes(manifest.cortico.icon));
   }
   if (pkg.id === 'dynamic_operator') {
@@ -129,10 +129,11 @@ function checkOutput(chk, stdout, stderr) {
     return { pack, detail: pack.name + '@' + pack.version + ', files=' + pack.entryCount
       + ', packed=' + pack.size + ' B, unpacked=' + pack.unpackedSize + ' B, npm warn=' + pack.warnings };
   }
-  if (chk.expectedTests) {
+  if (chk.minTests) {
     const stats = Object.fromEntries([...stdout.matchAll(/^\s*[ℹ#]\s+(tests|pass|fail|skipped|cancelled|todo)\s+(\d+)\s*$/gm)]
       .map(([, key, count]) => [key, Number(count)]));
-    assert.deepEqual(stats, { tests: chk.expectedTests, pass: chk.expectedTests, fail: 0, skipped: 0, cancelled: 0, todo: 0 });
+    assert.ok(stats.tests >= chk.minTests, `Expected at least ${chk.minTests} tests, saw ${stats.tests}`);
+    assert.deepEqual(stats, { tests: stats.tests, pass: stats.tests, fail: 0, skipped: 0, cancelled: 0, todo: 0 });
     return { stats, detail: 'pass=' + stats.pass + '/' + stats.tests + ', fail=' + stats.fail + ', skipped=' + stats.skipped };
   }
   switch (chk.name) {
@@ -196,7 +197,7 @@ function main() {
     },
     {
       name: 'e2e_step2_equalization',
-      expectedTests: 3,
+      minTests: 3,
       cwd: BUNDLE_DIR,
       cmd: process.execPath,
       args: ['--test', 'tests/e2e-step2-equalization.test.mjs'],
@@ -205,7 +206,7 @@ function main() {
       name: 'privacy_audit',
       cwd: BUNDLE_DIR,
       cmd: pyBin,
-      args: ['-B', 'scripts/privacy_audit.py', '--json'],
+      args: ['-B', 'scripts/privacy_audit.py', '--checkout', '--json'],
     },
   ];
 
