@@ -30,7 +30,7 @@
 
 - **6 core workspace tools** (Node.js ≥ 24 ESM, Cortico World API 6).
 - **`N:hh|` line-hash anchors & `#symbol` slicing** for safe, low-token atomic edits (`workspace_read` + `workspace_edit`).
-- **10s soft-timeout auto-backgrounding** for both `workspace_run` and `workspace_search`, with completion auto-wake. Linux user systemd services can survive host reloads.
+- **10s soft-timeout auto-backgrounding** for both `workspace_run` and `workspace_search`, with completion auto-wake. The configured `defaultWaitSec` caps foreground waits. A smaller `wait` returns sooner. Use `workspace_job` to wait for a running job. Linux user systemd services can survive host reloads.
 - **Persistent stateful REPL sessions** (`shell`, `powershell`, `python`, `node`, or named sessions) via `workspace_run.session` + `workspace_job(action:"input")`.
 - **Syntax checks** across 13 code/config extensions. `wse changed` lists pending operations. `wse undo` checks the current contents before reverting. Use `--force` to discard later edits to a committed file.
 - **Single-point `.env` secret redaction** on tool receipts and background notifications.

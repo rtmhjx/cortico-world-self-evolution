@@ -32,7 +32,7 @@ function tailLines(text, maxLines = 12) {
 const REPO = 'https://github.com/rtmhjx/cortico-world-self-evolution';
 const PACKAGES = [
   {
-    id: 'self_evolution', minTests: 150, prepack: true,
+    id: 'self_evolution', minTests: 153, prepack: true,
     bin: { wse: 'bin/wse.mjs' }, extras: ['assets', 'bin', 'skills', 'CHANGELOG.md'],
   },
   {

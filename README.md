@@ -56,7 +56,7 @@ npm install --save-exact cortico-world-self-evolution@3.5.5
 
 重新加载实例后，先用 `workspace_read({"paths":["."]})` 列出文件，再用 `workspace_search` 定位内容。读取目标行后，将返回的 `N:hh|` 行锚点交给 `workspace_edit`。新建文件用 `workspace_write`。支持 13 种扩展名的语法检查，缺少对应解释器或模块时跳过；默认开启 `invalidUrlGuard` 拦截明显损坏的传输占位符输入（文档扩展名放行）。
 
-用 `workspace_run({"script":"node --version"})` 检查执行环境。`workspace_run` 和 `workspace_search` 默认等待 10 秒（10s），超时自动转后台。用 `workspace_job` 等待结果，或等完成通知（日志为空且仍在运行时，`tail` 会提示改用 `wait`）。Linux / macOS 默认使用 bash，Windows 使用 PowerShell。Linux 启用用户级 systemd 且 `useScope: true` 时，普通后台命令可跨宿主重载保活。Windows / macOS 上后台与常驻作业会随主实例退出而结束；独立守护进程请改用 Linux `systemd` 或 Windows 计划任务（`schtasks`）。
+用 `workspace_run({"script":"node --version"})` 检查执行环境。`workspace_run` 和 `workspace_search` 前台等待上限由 `defaultWaitSec` 配置，默认 10 秒（10s）。显式 `wait` 可缩短等待时间，超过上限时按上限执行并返回后台作业 ID。用 `workspace_job` 等待结果，或等完成通知（日志为空且仍在运行时，`tail` 会提示改用 `wait`）。Linux / macOS 默认使用 bash，Windows 使用 PowerShell。Linux 启用用户级 systemd 且 `useScope: true` 时，普通后台命令可跨宿主重载保活。Windows / macOS 上后台与常驻作业会随主实例退出而结束；独立守护进程请改用 Linux `systemd` 或 Windows 计划任务（`schtasks`）。
 
 在 `workspace_run` 中运行 `wse changed --limit 10` 查看前像，使用 `wse diff <id>` 检查差异，确认后运行 `wse undo <id>` 恢复文件。`wse changed` 支持 `--config <path>`，并可按优先级自动探测 `$WSE_STATE_DIR`、`./preimage`、`./.wse-state`、`./wse-state`、`$CORTICO_COMPANION_DATA`、`$CORTICO_HOME` 及向上最多 5 层 `config.json`（兼容 UTF-8 BOM）。
 
