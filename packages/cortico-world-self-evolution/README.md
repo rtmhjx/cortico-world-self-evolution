@@ -1,4 +1,6 @@
-# 自我进化 · 工具（cortico-world-self-evolution） (v3.5.5)
+# 自我进化 · 工具（cortico-world-self-evolution） (v3.5.6-rc.0)
+
+**cortico-world-self-evolution 3.5.6-rc.0** · [AGPL-3.0-only](./LICENSE) 允许合规商用。权属完整的新增部分可[另签商业许可](./LICENSES/LicenseRef-rtmhjx-Commercial.txt)。3.5.5 及更早已按 [MIT](./LICENSES/MIT.txt) 发布的内容保留原许可。 下文若使用已发布的旧版本号，安装的是对应历史版。
 
 > 以顺手为第一原则的 Cortico 宿主机工作区 World（`workspace_read` / `workspace_edit` / `workspace_write` / `workspace_search` / `workspace_run` / `workspace_job` + `wse` 前像回滚 CLI）。
 >

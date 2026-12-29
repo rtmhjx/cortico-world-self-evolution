@@ -1,0 +1,32 @@
+LicenseRef-rtmhjx-Commercial
+rtmhjx 组件商业许可选项 / Commercial licensing option
+
+Component: cortico-world-self-evolution
+First version under this policy: 3.5.6-rc.0
+Previous MIT baseline: 3.5.5
+Source baseline: https://github.com/rtmhjx/cortico-world-self-evolution/tree/806aa43120a6a93ed23872a1db93665c14944d6c/packages/cortico-world-self-evolution
+
+本选项适用于上述版本起，维护方拥有完整另行授权权利的原创增量。
+历史 MIT 材料的版权和许可声明见同目录 MIT.txt。第三方代码、外部依赖、
+预编译客户端、素材、模型、商标、服务和未获充分授权的贡献不在此选项内。
+
+默认可按随附 LICENSE 中的 GNU AGPL 第 3 版使用，包括合规商用。
+如需在其他条件下使用合格部分，请与维护方另行签署书面协议。仅该协议
+明确列出的组件、版本、文件或提交及使用范围获商业许可。未经签署，本
+文件不授予任何额外权利，也不限制公共许可。此选项不覆盖宿主软件整包。
+
+For the component above, the commercial alternative covers only original changes
+from the stated release onward for which the maintainer holds sufficient rights.
+Prior MIT material retains its license and notices in MIT.txt. Third-party code,
+external dependencies, prebuilt clients, assets, models, marks, services and
+contributions lacking sufficient permission are excluded.
+
+The public license is GNU AGPL version 3 only (LICENSE). Commercial use under
+those terms requires no separate permission. Alternative rights require a
+separate written agreement signed by the relevant parties identifying the
+covered versions, files or commits and permitted uses. This notice grants no
+additional rights, imposes no restrictions on the public license, and offers
+no proprietary license to the entire host distribution.
+
+Contact: https://github.com/rtmhjx
+Project: https://github.com/rtmhjx/cortico-world-self-evolution

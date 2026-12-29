@@ -78,7 +78,7 @@ function verifyPack({ cwd, pkg }, stdout) {
   assert.equal(manifest.engines.node, '>=24');
   assert.equal(manifest.type, 'module');
   assert.deepEqual(Object.keys(manifest.dependencies ?? {}), []);
-  assert.equal(manifest.license, 'MIT');
+  assert.equal(manifest.license, '(AGPL-3.0-only OR LicenseRef-rtmhjx-Commercial)');
   assert.equal(manifest.author, 'rtmhjx (https://github.com/rtmhjx)');
   assert.equal(manifest.homepage, REPO + '#readme');
   assert.equal(manifest.bugs.url, REPO + '/issues');
@@ -86,7 +86,7 @@ function verifyPack({ cwd, pkg }, stdout) {
     type: 'git', url: 'git+' + REPO + '.git', directory: 'packages/' + pkg.name,
   });
   assert.deepEqual(manifest.bin, pkg.bin);
-  const allowed = ['package.json', 'LICENSE', 'README.md', 'ENV_PROMPT.md', 'describe.json', 'src', ...pkg.extras];
+  const allowed = ['package.json', 'LICENSE', 'LICENSES', 'README.md', 'ENV_PROMPT.md', 'describe.json', 'src', ...pkg.extras];
   // npm always includes package.json. Compare every file under the allowed roots.
   assert.deepEqual([...new Set([...manifest.files, 'package.json'])].sort(), allowed.sort());
   const expected = allowed.flatMap(path => {
@@ -182,6 +182,7 @@ function main() {
 
   const pyBin = process.env.PYTHON_BIN || 'python3';
   const checks = [
+    { name: 'component_licenses', cwd: BUNDLE_DIR, cmd: process.execPath, args: ['scripts/check-licensing.mjs'] },
     ...PACKAGES.flatMap(packageChecks),
     {
       name: 'toolkit_unittest',

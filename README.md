@@ -1,7 +1,9 @@
 # Cortico Self Evolution · Step 1 + Step 2
 
-> **English Summary** — MIT-licensed, zero-dependency agent execution and dynamic tool-mounting workbench for **Cortico World API 6** (Node.js ≥ 24, Linux / macOS / Windows).
-> - **Packages**: [`cortico-world-self-evolution@3.5.5`](./packages/cortico-world-self-evolution/) (6 workspace tools, line-hash edits, 10s auto-background jobs, `wse` preimage rollback, invalid-URL input guard), [`cortico-world-peer-stream@3.5.3`](./packages/cortico-world-peer-stream/) (loopback multi-worker delegation, artifact gate, `peer-cli` heartbeat alerts, Windows `schtasks` keepalive), [`cortico-world-dynamic-operator@0.1.1`](./packages/cortico-world-dynamic-operator/) (fixed `world_operator` bridge + 6 bundled ≤350-token experience cards).
+本分支的新版组件使用 [AGPL-3.0-only 或另签商业许可](LICENSING.md)。下文 npm 安装命令固定在已发布的历史 MIT 版本。新版本与旧版的区别见[版本清单](licensing.json)。贡献者请阅读 [rtmhjx CLA](CLA.md)。
+
+> **English Summary** — zero-dependency agent execution and dynamic tool-mounting workbench for **Cortico World API 6** (Node.js ≥ 24, Linux / macOS / Windows).
+> - **Packages**: [`cortico-world-self-evolution@3.5.6-rc.0`](./packages/cortico-world-self-evolution/) (6 workspace tools, line-hash edits, 10s auto-background jobs, `wse` preimage rollback, invalid-URL input guard), [`cortico-world-peer-stream@3.5.4-rc.0`](./packages/cortico-world-peer-stream/) (loopback multi-worker delegation, artifact gate, `peer-cli` heartbeat alerts, Windows `schtasks` keepalive), [`cortico-world-dynamic-operator@0.1.2-rc.0`](./packages/cortico-world-dynamic-operator/) (fixed `world_operator` bridge + 6 bundled ≤350-token experience cards).
 > - **Install**: `npm install --save-exact cortico-world-self-evolution@3.5.5`
 > - **Optional companions**: `npm install --save-exact cortico-world-peer-stream@3.5.3 cortico-world-dynamic-operator@0.1.1`
 > - **Quick start**: Enable `"workspace": { "enabled": true }` in your Cortico instance config, reload, then run `workspace_read({"paths":["."]})` and `wse changed --limit 10` (auto-detects `stateDir` via `--config`, `$CORTICO_HOME`, or ancestor `config.json`).
@@ -9,17 +11,17 @@
 > - **Benchmarks (simulated KV cache)**: In a 5-turn, 2-mount simulation ([RFC](./docs/RFC-DYNAMIC-WORLD-OPERATOR.md)), Prefix KV Cache hit rate was `3.40%` with a dynamic tool table vs. `98.47%` with a fixed single entry; real hit rates depend on server-side caching.
 > - **Offline replay (fixed rules)**: Across 25 fixed episodes with demo cards, rule hit rate rose `12.77% (6/47) → 100% (47/47)` and hard assertions `8.47% (5/59) → 100% (59/59)`; these measure rule coverage, not general model task success.
 > - **Runtime safety**: Core packages have zero external runtime dependencies, no telemetry, and no outbound calls by default; `workspace_run` inherits host account permissions and network access. Optional Core patches live in [`runtime-patches/`](./runtime-patches/PATCHES.md).
-> - **License & docs**: MIT ([`LICENSE`](./LICENSE)) · Test per package with `npm test` · Field notes in [`docs/FIELD-EXPERIENCE.md`](./docs/FIELD-EXPERIENCE.md) · Early-stage active project (sandbox edition moved to [`cortico-world-super-agent`](https://github.com/rtmhjx/cortico-world-super-agent)).
+> - **License & docs**: [AGPL-3.0-only or separate commercial terms](LICENSING.md) · Test per package with `npm test` · Field notes in [`docs/FIELD-EXPERIENCE.md`](./docs/FIELD-EXPERIENCE.md) · Early-stage active project (sandbox edition moved to [`cortico-world-super-agent`](https://github.com/rtmhjx/cortico-world-super-agent)).
 
 先用六个工作区工具读文件、改代码和运行命令。需要并行执行时，把任务交给独立副事件流。需要临时工具时，用一个常驻入口 `world_operator` 挂载 World，在回执里取得对应的操作示例和经验卡。
 
-三个包原生支持 Linux / macOS / Windows，使用 Node.js ≥ 24 和 Cortico World API 6。仓库中的 Python 工具需要 Python ≥ 3.10。三个 npm 包均采用 MIT 许可，无第三方运行时依赖。
+三个包原生支持 Linux / macOS / Windows，使用 Node.js ≥ 24 和 Cortico World API 6。仓库中的 Python 工具需要 Python ≥ 3.10。三个 npm 包的新增部分采用[双授权政策](LICENSING.md)，无第三方运行时依赖。
 
 | 步骤 | 组件 | 安装位置与用途 |
 |---|---|---|
-| Step 1 必装 | [`cortico-world-self-evolution@3.5.5`](./packages/cortico-world-self-evolution/) | 主实例。提供六个工具、`wse` 回滚命令、传输改写守卫和工作区图标。 |
-| Step 1 可选 | [`cortico-world-peer-stream@3.5.3`](./packages/cortico-world-peer-stream/) | 副实例。接收派单、纠偏和取消指令，含结单产物门禁、心跳失联告警、Windows `schtasks` 保活脚本并经 `peer_report` 回报。 |
-| Step 2 可选 | [`cortico-world-dynamic-operator@0.1.1`](./packages/cortico-world-dynamic-operator/) | 需要动态工具的实例。提供一个入口和 [6 张内置经验卡](./packages/cortico-world-dynamic-operator/experience-cards/)。 |
+| Step 1 必装 | [`cortico-world-self-evolution@3.5.6-rc.0`](./packages/cortico-world-self-evolution/) | 主实例。提供六个工具、`wse` 回滚命令、传输改写守卫和工作区图标。 |
+| Step 1 可选 | [`cortico-world-peer-stream@3.5.4-rc.0`](./packages/cortico-world-peer-stream/) | 副实例。接收派单、纠偏和取消指令，含结单产物门禁、心跳失联告警、Windows `schtasks` 保活脚本并经 `peer_report` 回报。 |
+| Step 2 可选 | [`cortico-world-dynamic-operator@0.1.2-rc.0`](./packages/cortico-world-dynamic-operator/) | 需要动态工具的实例。提供一个入口和 [6 张内置经验卡](./packages/cortico-world-dynamic-operator/experience-cards/)。 |
 | Step 2 可选 | [`experience-distiller`](./toolkit/experience-distiller/) | 仓库内的离线脚本。从本地调用统计生成脱敏报告。使用内置卡无需运行它。 |
 
 ## 安装前先确认权限
@@ -115,4 +117,4 @@ cd ../cortico-world-dynamic-operator && npm test
 - [工具链](./toolkit/) 包含 `evo` 统计、`kit` 技能注册和 `dispatch` 派单。
 - 原 v2.x 沙箱分支已迁移至 [cortico-world-super-agent](https://github.com/rtmhjx/cortico-world-super-agent)。
 
-[项目主页](https://github.com/rtmhjx/cortico-world-self-evolution) · [MIT License](./LICENSE)
+[项目主页](https://github.com/rtmhjx/cortico-world-self-evolution) · [许可范围](./LICENSING.md)

@@ -73,7 +73,8 @@ test('3.5.4 market-first default rule lands in both skills, README, CHANGELOG an
     read('../README.md'),
     read('../CHANGELOG.md'),
   ]);
-  assert.match(JSON.parse(pkgRaw).version, /^3\.5\.(4|5)$/ );
+  const { version } = JSON.parse(pkgRaw);
+  assert.equal(version, '3.5.6-rc.0');
   assert.match(skill, /^## 0\.5 默认原则：重工程先找现成 World/m);
   for (const needle of [
     'Pal-AI-Lab/cortico-extensions',
@@ -88,7 +89,7 @@ test('3.5.4 market-first default rule lands in both skills, README, CHANGELOG an
   }
   assert.ok(workspaceSkill.includes('Pal-AI-Lab/cortico-extensions'), 'workspace skill must point at the market-first rule');
   assert.ok(readme.includes('Pal-AI-Lab/cortico-extensions'), 'README must document the market-first rule');
-  assert.match(readme, /\(v3\.5\.(4|5)\)/);
+  assert.ok(readme.includes(`(v${version})`));
   assert.match(changelog, /^## 3\.5\.4$/m);
   assert.match(changelog, /## 3\.5\.4[\s\S]*Pal-AI-Lab\/cortico-extensions/);
 });

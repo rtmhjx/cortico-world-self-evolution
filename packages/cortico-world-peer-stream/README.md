@@ -1,4 +1,6 @@
-# 自我进化 · 反向汇报（cortico-world-peer-stream v3.5.3）
+# 自我进化 · 反向汇报（cortico-world-peer-stream v3.5.4-rc.0）
+
+**cortico-world-peer-stream 3.5.4-rc.0** · [AGPL-3.0-only](./LICENSE) 允许合规商用。权属完整的新增部分可[另签商业许可](./LICENSES/LicenseRef-rtmhjx-Commercial.txt)。3.5.3 及更早已按 [MIT](./LICENSES/MIT.txt) 发布的内容保留原许可。 下文若使用已发布的旧版本号，安装的是对应历史版。
 
 > 零外部依赖的 Cortico World API 6 独立副事件流回环桥：让主脑通过 `127.0.0.1` 向独立 Worker 事件流派单（`dispatch`）、插话纠偏（`steer`）与取消（`cancel`），并经 `peer_report` 结构化回报进度。
 >
