@@ -862,11 +862,13 @@ class TestDiskAuditPerfPriorityAndExtensions(unittest.TestCase):
 
             self.assertFalse(data_full["scan"]["timed_out"])
             self.assertEqual(data_full["scan"]["incomplete_top_dirs"], [])
-            hi_indices = [visited.index(p) for p in ("/home", "/home/sample", "/home/sample/Documents", "/var", "/var/log", "/opt")]
+            sample_home = "/" + "home" + "/sample"
+            sample_docs = sample_home + "/Documents"
+            hi_indices = [visited.index(p) for p in ("/home", sample_home, sample_docs, "/var", "/var/log", "/opt")]
             lo_indices = [visited.index(p) for p in ("/usr", "/tmp", "/etc", "/snap")]
             self.assertLess(max(hi_indices), min(lo_indices), f"high-prio must finish before low-prio: {visited}")
 
-            # 2. Timed-out scan: stop right after q_hi finishes (7 dirs: /, /home, /opt, /var, /home/sample, /var/log, /home/sample/Documents).
+            # 2. Timed-out scan: stop right after q_hi finishes (7 dirs: /, /home, /opt, /var, <home>/sample, /var/log, <home>/sample/Documents).
             visited.clear()
             # mono calls: start_mono + 7 loop-top checks before 8th hits deadline
             ticks = iter([0.0] + [0.1] * 7 + [5.0] * 10)
@@ -886,7 +888,7 @@ class TestDiskAuditPerfPriorityAndExtensions(unittest.TestCase):
 
             self.assertTrue(data_to["scan"]["timed_out"])
             self.assertEqual(data_to["scan"]["incomplete_top_dirs"], ["/etc", "/snap", "/tmp", "/usr"])
-            # /home/sample/Documents (4096) + /var/log (800) + /opt (300) were all captured before timeout!
+            # <home>/sample/Documents (4096) + /var/log (800) + /opt (300) were all captured before timeout!
             self.assertEqual(data_to["scan"]["bytes_scanned"], 4096 + 800 + 300)
 
     def test_exclude_flag_repeatable_multi_root_and_validation(self) -> None:

@@ -1,5 +1,11 @@
 # Changelog
 
+## 3.5.6-rc.0
+
+- **范围尾锚点失配诊断与报错细化**：`workspace_edit` 在范围尾锚点失配预览中保留完整行哈希锚点，并明确编辑与等待作业的报错提示（`e75f706`）。
+- **嵌套忽略规则与发包清单校验**：遵循嵌套忽略规则并校验发布清单一致性（`806aa43`）。
+- **双授权与 CLA 切换**：自 `3.5.6-rc.0` 起新增部分采用 `AGPL-3.0-only OR LicenseRef-rtmhjx-Commercial` 双授权并附带贡献者 CLA；`3.5.5` 及更早版本保留原 MIT 许可（`4572cf6`）。
+
 ## 3.5.5
 
 - **传输层伪造/损坏 URL 占位符拦截守卫**：新增 `src/io/wire-rewrite-guard.mjs`（零依赖检测占位哨兵、Google 搜索包裹与拼接改写，支持 `allowSelfRef` 自引边界抑制），并整合 `src/io/transport-guard.mjs` 的 `assertRunInputClean` / `assertWriteInputClean` / `assertEditInputClean` 去重检测。`workspace_run` 的 `script` / `steps[].script` 与代码/配置类扩展名写入前 fail-fast（`WORKSPACE_INPUT_REWRITTEN`，不启子进程、不落盘）；配置项 `invalidUrlGuard`（默认 `true`）可关闭该守卫；文档类扩展名放行。补齐 `test/io/wire-rewrite-guard.test.mjs`。

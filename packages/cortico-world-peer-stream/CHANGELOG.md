@@ -1,5 +1,9 @@
 # Changelog
 
+## 3.5.4-rc.0
+
+- **双授权与 CLA 切换**：自 `3.5.4-rc.0` 起新增部分采用 `AGPL-3.0-only OR LicenseRef-rtmhjx-Commercial` 双授权并附带 `LICENSE` / `LICENSES/` 许可声明与贡献者 CLA；`3.5.3` 及更早版本保留原 MIT 许可（`4572cf6`）。
+
 ## 3.5.3
 
 - **结单产物落盘核验门禁**: 新增 `verifyReportArtifacts`，在 `peer_report(status="done")`（及 `POST /report`）时核验声明的本地绝对路径产物存在且非空（文件 `size > 0`、目录非空），否则拒绝并返回 `ARTIFACT_VERIFICATION_FAILED`（HTTP 400），忽略 URL 与 `note:`/`src:` 等非本地引用；在 `prepareReport` 分配 `reportSeq` 与写入 `pendingReportRetry` 之前执行，确保失败拦截时不发回调、不改任务状态、不推进或占用 `reportSeq`。

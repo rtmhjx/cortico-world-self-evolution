@@ -114,7 +114,7 @@ cd ../cortico-world-dynamic-operator && npm test
 
 - [Core 补丁与回滚](./runtime-patches/PATCHES.md) 涵盖长回执折叠、工具输出上限、传输完整性和截断提示。按需应用，三个 World 可直接在原版 Core 上运行。
 - [工程经验](./docs/FIELD-EXPERIENCE.md) 记录传输保真、行锚点编辑、后台作业与派单的实测结果。
-- [工具链](./toolkit/) 包含 `evo` 统计、`kit` 技能注册和 `dispatch` 派单。
+- [工具链](./toolkit/) 包含 `evo` 统计、`kit` 技能注册、`dispatch` 派单和 `disk-audit` 只读磁盘巡检。
 - 原 v2.x 沙箱分支已迁移至 [cortico-world-super-agent](https://github.com/rtmhjx/cortico-world-super-agent)。
 
 [项目主页](https://github.com/rtmhjx/cortico-world-self-evolution) · [许可范围](./LICENSING.md)

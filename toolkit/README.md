@@ -15,13 +15,13 @@ A lightweight, dependency-free Python 3 toolkit implementing the closed-loop tel
 
 All paths default under `~/.local/share/cortico-self-evo` (or `./kit/`), with zero hardcoded machine paths:
 
-- `EVO_DATA_DIR`: base directory for `ledger.jsonl`, `episodes.jsonl`, `.toolcalls-cache.json`, and `runs/`
+- `EVO_DATA_DIR` / `EVO_LEDGER` / `EVO_EPISODES` / `EVO_CACHE_FILE`: base directory and file overrides for `ledger.jsonl`, `episodes.jsonl`, `.toolcalls-cache.json`, and `runs/`
 - `EVO_STREAMS_JSON`: JSON object (or path to JSON file) mapping stream names to one or more `runs/` directories — each value may be a path string, a `os.pathsep`-delimited string, or a JSON array of path strings, with real-path deduplication across roots and cache keys (e.g. `{"main": ["/var/lib/cortico/main/data/runs", "/var/lib/cortico/archive/runs"]}`)
-- `KIT_HOME` / `KIT_REGISTRY` / `KIT_SCRIPTS_DIR`: override skill registry location
-- `DISPATCH_TARGETS_FILE`: path to your active `dispatch-targets.json` (copy from `kit/dispatch-targets.example.json`)
+- `KIT_HOME` / `KIT_REGISTRY` / `KIT_SCRIPTS_DIR` / `EVO_BIN`: override skill registry location and `evo` binary path
+- `DISPATCH_TARGETS_FILE` / `DISPATCH_RUNS_ROOT`: path to your active `dispatch-targets.json` (copy from `kit/dispatch-targets.example.json`) and default runs root
 - `DISPATCH_CODEX_NO_SYSTEMD`: set to `1`/`true`/`yes`/`on` to bypass `systemd-run --user` detachment for `codex` launches (falls back to `Popen` outside `wse-*.service`; fails closed without starting a child inside `wse-*.service`)
-- `PEER_CLI_BIN`: path to `peer-cli.mjs` from `cortico-world-peer-stream`
-- `DISK_AUDIT_MOUNT` / `DISK_AUDIT_ROOTS` / `DISK_AUDIT_ROOT` / `DISK_AUDIT_PROTECTED_DIRS` / `DISK_AUDIT_ARCHIVE_DIRS`: optional overrides for `disk-audit` mountpoint, scan roots (defaults to existing `$HOME`, `/tmp`, `/var/log`, `/var/cache`), and `os.pathsep`-delimited protected/archive classification paths
+- `PEER_CLI_BIN` / `CODEX_BIN`: path overrides for `peer-cli.mjs` (from `cortico-world-peer-stream`) and the `codex` CLI binary
+- `DISK_AUDIT_MOUNT` / `DISK_AUDIT_ROOTS` / `DISK_AUDIT_ROOT` / `DISK_AUDIT_PATH` / `DISK_AUDIT_PROTECTED_DIRS` / `DISK_AUDIT_ARCHIVE_DIRS`: optional overrides for `disk-audit` mountpoint, scan roots (defaults to existing `$HOME`, `/tmp`, `/var/log`, `/var/cache`), and `os.pathsep`-delimited protected/archive classification paths
 
 ## Offline diagnostics
 
@@ -82,7 +82,9 @@ without aborting, and never creates, modifies, moves, truncates, or deletes file
 
 - Default scan roots are existing directories among `$HOME`, `/tmp`, `/var/log`, and
   `/var/cache` (overridable via repeatable `--root` / `--path` or `DISK_AUDIT_ROOTS` /
-  `DISK_AUDIT_ROOT`). Nested roots are deduplicated to avoid double-counting.
+  `DISK_AUDIT_ROOT` / `DISK_AUDIT_PATH`). Nested roots are deduplicated to avoid double-counting.
+  Mountpoint, usage ratio mode, and listing depth can be tuned via `--mount`,
+  `--pct-mode {df,total}` (default `df`), and `--max-depth` (default `3`).
 - Traversal caches directory-level classifications once per directory, detects `.git`
   in memory from `os.scandir` entries (no extra `os.path.lexists` calls), and supports
   repeatable `--exclude PATH` (relative paths apply per scan root; recorded under
