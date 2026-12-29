@@ -12,6 +12,7 @@ import datetime as dt
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -35,6 +36,9 @@ DEFAULT_PEER_CLI = os.environ.get("PEER_CLI_BIN") or "peer-cli"
 DEFAULT_CODEX_BIN = os.environ.get("CODEX_BIN") or "codex"
 DEFAULT_CODEX_AUTH_FILE = "~/.codex/auth.json"
 PROXY_ENV_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "NO_PROXY", "no_proxy")
+DEFAULT_CODEX_SYSTEMD_UNIT_PREFIX = "cortico-codex"
+DEFAULT_CODEX_SYSTEMD_TIMEOUT_SEC = 10.0
+CODEX_SYSTEMD_ENV_KEYS = (*PROXY_ENV_KEYS, "CODEX_HOME", "PATH")
 
 KV_RE = re.compile(r"([A-Za-z0-9_]+)=([^\s]+)")
 
@@ -556,6 +560,243 @@ def build_codex_env(tcfg: dict[str, Any]) -> tuple[dict[str, str], dict[str, str
     return env, proxy_applied
 
 
+def _is_codex_systemd_disabled() -> bool:
+    return os.environ.get("DISPATCH_CODEX_NO_SYSTEMD", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def sanitize_codex_systemd_unit(
+    task_id: str,
+    *,
+    suffix: str | None = None,
+    prefix: str = DEFAULT_CODEX_SYSTEMD_UNIT_PREFIX,
+) -> str:
+    clean_prefix = re.sub(r"[^a-z0-9-]+", "-", str(prefix or "").lower()).strip("-") or DEFAULT_CODEX_SYSTEMD_UNIT_PREFIX
+    clean_slug = re.sub(r"[^a-z0-9-]+", "-", str(task_id or "").lower()).strip("-") or "task"
+    if suffix is None:
+        clean_suffix = f"{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%d%H%M%S')}-{secrets.token_hex(3)}"
+    else:
+        raw_suffix = str(suffix).strip().lower()
+        if raw_suffix.endswith(".service"):
+            raw_suffix = raw_suffix[: -len(".service")]
+        clean_suffix = re.sub(r"[^a-z0-9-]+", "-", raw_suffix).strip("-")
+    clean_prefix = clean_prefix[:64].rstrip("-")
+    clean_suffix = clean_suffix[:64].strip("-")
+    ext = ".service"
+    max_total = 200
+    tail = f"-{clean_suffix}{ext}" if clean_suffix else ext
+    # Ensure room for prefix + "-" + at least 1 char slug + tail
+    max_slug = max(1, max_total - len(clean_prefix) - 1 - len(tail))
+    if len(clean_slug) > max_slug:
+        clean_slug = clean_slug[:max_slug].rstrip("-") or "task"
+    return f"{clean_prefix}-{clean_slug}{tail}"
+
+
+def _check_codex_systemd_available(
+    *,
+    env: dict[str, str] | None = None,
+    timeout: float = DEFAULT_CODEX_SYSTEMD_TIMEOUT_SEC,
+) -> tuple[str | None, str | None, str | None]:
+    if _is_codex_systemd_disabled():
+        return None, None, "disabled_by_env"
+    systemd_run_bin = shutil.which("systemd-run")
+    if not systemd_run_bin:
+        return None, None, "systemd_run_not_found"
+    systemctl_bin = shutil.which("systemctl")
+    if not systemctl_bin:
+        return None, None, "systemctl_not_found"
+    try:
+        probe = subprocess.run(
+            [systemctl_bin, "--user", "show", "--property=Version", "--value"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=env,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, None, f"user_systemd_probe_error:{type(exc).__name__}"
+    if probe.returncode != 0:
+        return None, None, f"user_systemd_unreachable:exit={probe.returncode}"
+    return systemd_run_bin, systemctl_bin, None
+
+
+def build_codex_systemd_cmd(
+    *,
+    systemd_run_bin: str,
+    unit_name: str,
+    task_id: str,
+    workdir: str,
+    cmd: list[str],
+    log_path: Path,
+    prompt_stdin_path: Path | None,
+    codex_env: dict[str, str] | None,
+) -> list[str]:
+    del task_id
+    abs_workdir = os.path.abspath(workdir)
+    abs_log = os.path.abspath(str(log_path))
+    stdin_prop = (
+        f"StandardInput=file:{os.path.abspath(str(prompt_stdin_path))}"
+        if prompt_stdin_path is not None
+        else "StandardInput=null"
+    )
+    sd_cmd = [
+        systemd_run_bin,
+        "--user",
+        f"--unit={unit_name}",
+        "--collect",
+        "--service-type=exec",
+        "--expand-environment=no",
+        "--quiet",
+        "--description=kit dispatch codex",
+        "--property=UMask=0077",
+        f"--working-directory={abs_workdir}",
+        "-p",
+        stdin_prop,
+        "-p",
+        f"StandardOutput=append:{abs_log}",
+        "-p",
+        f"StandardError=append:{abs_log}",
+    ]
+    if codex_env:
+        for key in CODEX_SYSTEMD_ENV_KEYS:
+            val = codex_env.get(key)
+            if val:
+                # Inherit by name, never put proxy values in the process arguments.
+                sd_cmd.append(f"--setenv={key}")
+    sd_cmd.append("--")
+    sd_cmd.extend(cmd)
+    return sd_cmd
+
+
+def _query_systemd_unit_pid(
+    systemctl_bin: str,
+    unit_name: str,
+    *,
+    env: dict[str, str] | None = None,
+    timeout: float = DEFAULT_CODEX_SYSTEMD_TIMEOUT_SEC,
+) -> int | None:
+    try:
+        res = subprocess.run(
+            [systemctl_bin, "--user", "show", "--property=MainPID,ExecMainPID", "--value", unit_name],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=env,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if res.returncode != 0:
+        return None
+    for line in res.stdout.splitlines():
+        raw = line.strip()
+        if raw.isdigit():
+            pid = int(raw)
+            if pid > 0:
+                return pid
+    return None
+
+
+def _workspace_service() -> bool:
+    try:
+        groups = Path("/proc/self/cgroup").read_text(encoding="utf-8")
+    except OSError:
+        return False
+    return bool(re.search(r"/wse-[^/\n]+\.service(?:/|$)", groups, re.M))
+
+
+def _launch_codex_detached(
+    *,
+    task_id: str,
+    cmd: list[str],
+    workdir: str,
+    log_path: Path,
+    prompt_stdin_path: Path | None,
+    codex_env: dict[str, str] | None,
+    ts_now: str,
+) -> tuple[int | None, str | None]:
+    """Launch codex detached via systemd-run --user when reachable; fall back to Popen."""
+    with log_path.open("ab") as log_fh:
+        header = f"=== dispatch codex task={task_id} ts={ts_now} workdir={workdir} ===\n".encode("utf-8")
+        log_fh.write(header)
+        log_fh.flush()
+
+    systemd_run_bin, systemctl_bin, unavailable_reason = _check_codex_systemd_available(env=codex_env)
+    fallback_reason = unavailable_reason
+    if systemd_run_bin is not None and systemctl_bin is not None:
+        unit_name = sanitize_codex_systemd_unit(task_id)
+        sd_cmd = build_codex_systemd_cmd(
+            systemd_run_bin=systemd_run_bin,
+            unit_name=unit_name,
+            task_id=task_id,
+            workdir=workdir,
+            cmd=cmd,
+            log_path=log_path,
+            prompt_stdin_path=prompt_stdin_path,
+            codex_env=codex_env,
+        )
+        uncertain = False
+        try:
+            res = subprocess.run(
+                sd_cmd,
+                capture_output=True,
+                timeout=DEFAULT_CODEX_SYSTEMD_TIMEOUT_SEC,
+                env=codex_env,
+            )
+        except OSError as exc:
+            fallback_reason = f"systemd_run_error:{type(exc).__name__}"
+        except subprocess.SubprocessError:
+            # A missing acknowledgement can arrive after the job was started.
+            uncertain = True
+        else:
+            if res.returncode == 0:
+                return _query_systemd_unit_pid(systemctl_bin, unit_name, env=codex_env), unit_name
+            detail = res.stderr or res.stdout or b""
+            if isinstance(detail, bytes):
+                detail = detail.decode("utf-8", "replace")
+            uncertain = res.returncode < 0 or not re.search(
+                r"(?im)^(?:Failed to start transient unit(?:$|[: ](?!.*(?:timed out|timeout|disconnect|no reply)))"
+                r"|Failed to connect to bus:|.*unrecognized option|.*unknown option)",
+                detail,
+            )
+            fallback_reason = f"systemd_run_failed:exit={res.returncode}"
+        if uncertain:
+            pid = _query_systemd_unit_pid(systemctl_bin, unit_name, env=codex_env)
+            if pid:
+                return pid, unit_name
+            raise RuntimeError(
+                f"codex launch unconfirmed for {unit_name}. Check the unit and codex-run.log before retrying."
+            )
+
+    # A transient workspace service collects all its children on exit.
+    if fallback_reason and _workspace_service():
+        raise RuntimeError(f"codex detachment unavailable inside workspace_run ({fallback_reason}). No child started.")
+    if fallback_reason and fallback_reason != "disabled_by_env":
+        print(
+            f"[dispatch warning] codex systemd-run unavailable/failed ({fallback_reason}); "
+            "falling back to subprocess.Popen",
+            file=sys.stderr,
+        )
+
+    stdin_fh = None
+    with log_path.open("ab") as log_fh:
+        try:
+            if prompt_stdin_path is not None:
+                stdin_fh = prompt_stdin_path.open("rb")
+            proc = subprocess.Popen(
+                cmd,
+                cwd=workdir,
+                stdin=stdin_fh if stdin_fh is not None else subprocess.DEVNULL,
+                stdout=log_fh,
+                stderr=subprocess.STDOUT,
+                env=codex_env,
+                start_new_session=True,
+                close_fds=True,
+            )
+        finally:
+            if stdin_fh is not None:
+                stdin_fh.close()
+    return proc.pid, None
+
+
 def cmd_send(args: argparse.Namespace) -> int:
     cfg = load_targets(Path(args.targets_file))
     peer_cli = str(cfg.get("peerCli") or DEFAULT_PEER_CLI)
@@ -707,27 +948,15 @@ def cmd_send(args: argparse.Namespace) -> int:
                 prompt_stdin_path = brief_path
 
         ts_now = now_iso()
-        stdin_fh = None
-        with codex_log_path.open("ab") as log_fh:
-            header = f"=== dispatch codex task={args.task} ts={ts_now} workdir={workdir} ===\n".encode("utf-8")
-            log_fh.write(header)
-            log_fh.flush()
-            try:
-                if prompt_stdin_path is not None:
-                    stdin_fh = prompt_stdin_path.open("rb")
-                proc = subprocess.Popen(
-                    cmd,
-                    cwd=workdir,
-                    stdin=stdin_fh if stdin_fh is not None else subprocess.DEVNULL,
-                    stdout=log_fh,
-                    stderr=subprocess.STDOUT,
-                    env=codex_env,
-                    start_new_session=True,
-                    close_fds=True,
-                )
-            finally:
-                if stdin_fh is not None:
-                    stdin_fh.close()
+        codex_pid, systemd_unit = _launch_codex_detached(
+            task_id=args.task,
+            cmd=cmd,
+            workdir=workdir,
+            log_path=codex_log_path,
+            prompt_stdin_path=prompt_stdin_path,
+            codex_env=codex_env,
+            ts_now=ts_now,
+        )
 
         ev = {
             "event": "dispatch",
@@ -739,22 +968,30 @@ def cmd_send(args: argparse.Namespace) -> int:
             "briefPath": str(brief_path) if brief_path else None,
             "epoch": None,
             "status": "running",
-            "pid": proc.pid,
+            "pid": codex_pid,
             "logPath": str(codex_log_path),
         }
+        if systemd_unit is not None:
+            ev["systemdUnit"] = systemd_unit
         append_episode_event(Path(args.episodes_file), ev)
         out = {
             "ok": True,
             "event": ev,
-            "pid": proc.pid,
+            "pid": codex_pid,
             "logPath": str(codex_log_path),
             "lastMessagePath": str(codex_last_msg_path),
             "command": cmd,
         }
+        if systemd_unit is not None:
+            out["systemdUnit"] = systemd_unit
         if args.json:
             print(json.dumps(out, ensure_ascii=False, indent=2))
         else:
-            print(f"DISPATCHED {args.task} -> {args.to} (pid={proc.pid}, log={codex_log_path})")
+            if systemd_unit is not None:
+                pid_part = f"pid={codex_pid}, " if codex_pid is not None else ""
+                print(f"DISPATCHED {args.task} -> {args.to} ({pid_part}unit={systemd_unit}, log={codex_log_path})")
+            else:
+                print(f"DISPATCHED {args.task} -> {args.to} (pid={codex_pid}, log={codex_log_path})")
         return 0
 
     preflight_res: dict[str, Any] | None = None

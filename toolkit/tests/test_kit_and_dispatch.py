@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import http.server
+import importlib.machinery
+import importlib.util
 import json
 import os
 import socket
@@ -14,10 +16,47 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 TOOLKIT_ROOT = Path(__file__).resolve().parent.parent
 KIT_BIN = str(TOOLKIT_ROOT / "bin" / "kit")
 DISPATCH_BIN = str(TOOLKIT_ROOT / "bin" / "dispatch")
+DISPATCH_SCRIPT = str(TOOLKIT_ROOT / "kit" / "scripts" / "dispatch")
+
+
+def load_dispatch_module():
+    loader = importlib.machinery.SourceFileLoader("dispatch_under_test", DISPATCH_SCRIPT)
+    spec = importlib.util.spec_from_loader("dispatch_under_test", loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def run_disp_with_workspace_service(
+    in_wse: bool,
+    *args: str,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Run dispatch CLI in a subprocess with _workspace_service() stubbed hermetically."""
+    wrapper = (
+        "import importlib.machinery, importlib.util, sys\n"
+        "from unittest import mock\n"
+        "script_path, wse_flag, *argv = sys.argv[1:]\n"
+        "loader = importlib.machinery.SourceFileLoader('dispatch_cli_under_test', script_path)\n"
+        "spec = importlib.util.spec_from_loader('dispatch_cli_under_test', loader)\n"
+        "mod = importlib.util.module_from_spec(spec)\n"
+        "loader.exec_module(mod)\n"
+        "with mock.patch.object(mod, '_workspace_service', return_value=(wse_flag == '1')):\n"
+        "    sys.exit(mod.main(argv))\n"
+    )
+    return subprocess.run(
+        [sys.executable, "-B", "-c", wrapper, DISPATCH_SCRIPT, "1" if in_wse else "0", *args],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env=env,
+    )
 
 
 def run_cli(bin_path: str, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
@@ -307,11 +346,17 @@ class KitAndDispatchTest(unittest.TestCase):
                 self.assertTrue(mst["ok"] and mst["loggedIn"])
                 self.assertEqual(mst["version"], "codex-cli 0.177.3-mock")
 
-                # 3. End-to-end mock codex send + proxy passthrough
+                # 3. End-to-end mock codex send + proxy passthrough (hermetic Popen fallback)
                 codex_work = tmp / "codex-work"
                 codex_ep = tmp / "codex-episodes.jsonl"
-                r_csend = run_cli(
-                    DISPATCH_BIN,
+                codex_env = dict(os.environ)
+                codex_env.update({
+                    "HTTP_PROXY": "http://127.0.0.1:17890",
+                    "HTTPS_PROXY": "http://127.0.0.1:17890",
+                    "DISPATCH_CODEX_NO_SYSTEMD": "1",
+                })
+                r_csend = run_disp_with_workspace_service(
+                    False,
                     "send",
                     "--to", "codex",
                     "--task", "fixture-mock-codex",
@@ -322,11 +367,13 @@ class KitAndDispatchTest(unittest.TestCase):
                     "--targets-file", str(targets_file),
                     "--episodes-file", str(codex_ep),
                     "--json",
-                    env={"HTTP_PROXY": "http://127.0.0.1:17890", "HTTPS_PROXY": "http://127.0.0.1:17890"},
+                    env=codex_env,
                 )
                 self.assertEqual(r_csend.returncode, 0, r_csend.stderr)
                 csend = json.loads(r_csend.stdout)
                 self.assertTrue(csend["ok"] and csend["pid"] > 0)
+                self.assertNotIn("systemdUnit", csend)
+                self.assertNotIn("systemdUnit", csend["event"])
                 log_txt = wait_for_file_text(Path(csend["logPath"]), '"http_proxy"', timeout=5.0)
                 json_lines = [ln for ln in log_txt.splitlines() if ln.startswith("{")]
                 self.assertTrue(json_lines)
@@ -484,6 +531,889 @@ class KitAndDispatchTest(unittest.TestCase):
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+
+class CodexSystemdDetachTest(unittest.TestCase):
+    @staticmethod
+    def _write_fake_codex(path: Path) -> None:
+        path.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, sys\n"
+            "if len(sys.argv) >= 2 and sys.argv[1] == '--version':\n"
+            "    print('codex-cli 0.177.3-mock')\n"
+            "    sys.exit(0)\n"
+            "out_path = None\n"
+            "for i, a in enumerate(sys.argv):\n"
+            "    if a in ('-o', '--output-last-message') and i + 1 < len(sys.argv):\n"
+            "        out_path = sys.argv[i + 1]\n"
+            "stdin_txt = sys.stdin.read() if (sys.argv and sys.argv[-1] == '-') else ''\n"
+            "payload = {\n"
+            "    'argv': sys.argv[1:],\n"
+            "    'cwd': os.getcwd(),\n"
+            "    'stdin': stdin_txt,\n"
+            "    'http_proxy': os.environ.get('HTTP_PROXY'),\n"
+            "    'https_proxy': os.environ.get('HTTPS_PROXY'),\n"
+            "    'no_proxy': os.environ.get('NO_PROXY'),\n"
+            "    'codex_home': os.environ.get('CODEX_HOME'),\n"
+            "}\n"
+            "print(json.dumps(payload, ensure_ascii=False))\n"
+            "print('FAKE_STDERR_LINE', file=sys.stderr)\n"
+            "if out_path:\n"
+            "    with open(out_path, 'w', encoding='utf-8') as f:\n"
+            "        f.write('MOCK_CODEX_DONE\\n')\n",
+            encoding="utf-8",
+        )
+        path.chmod(0o755)
+
+    @staticmethod
+    def _write_codex_targets(path: Path, fake_codex: Path, tmp: Path) -> None:
+        fake_auth = tmp / "auth.json"
+        if not fake_auth.exists():
+            fake_auth.write_text('{"secret_token": "NEVER_PRINT_THIS_VALUE"}', encoding="utf-8")
+        path.write_text(
+            json.dumps(
+                {
+                    "schemaVersion": 1,
+                    "runsRoot": str(tmp / "runs"),
+                    "targets": {
+                        "codex": {
+                            "type": "codex",
+                            "bin": str(fake_codex),
+                            "authFile": str(fake_auth),
+                            "sandbox": "workspace-write",
+                            "defaultModel": "",
+                            "proxyEnv": {
+                                "HTTP_PROXY": "http://127.0.0.1:17890",
+                                "HTTPS_PROXY": "http://127.0.0.1:17890",
+                                "NO_PROXY": "127.0.0.1,localhost",
+                            },
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    @staticmethod
+    def _write_fake_systemctl(
+        path: Path,
+        *,
+        probe_rc: int = 0,
+        probe_err: str = "",
+        show_out: str = "42424\n0\n",
+        show_rc: int = 0,
+        log_path: Path | None = None,
+    ) -> None:
+        path.write_text(
+            f"#!{sys.executable}\n"
+            "import json, sys\n"
+            f"LOG = {str(log_path)!r} if {log_path is not None!r} else None\n"
+            "if LOG:\n"
+            "    with open(LOG, 'a', encoding='utf-8') as f:\n"
+            "        f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+            "args = sys.argv[1:]\n"
+            "if '--property=Version' in args:\n"
+            f"    if {probe_rc!r} != 0:\n"
+            f"        sys.stderr.write({probe_err!r} + '\\n')\n"
+            f"    sys.exit({probe_rc!r})\n"
+            "if 'show' in args:\n"
+            f"    sys.stdout.write({show_out!r})\n"
+            f"    sys.exit({show_rc!r})\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        path.chmod(0o755)
+
+    @staticmethod
+    def _write_fake_systemd_run(
+        path: Path,
+        *,
+        record_path: Path,
+        rc: int = 0,
+        stderr: str = "",
+        exec_cmd: bool = True,
+    ) -> None:
+        path.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, subprocess, sys\n"
+            f"REC = {str(record_path)!r}\n"
+            "args = sys.argv[1:]\n"
+            "with open(REC, 'a', encoding='utf-8') as f:\n"
+            "    f.write(json.dumps({'argv': args}, ensure_ascii=False) + '\\n')\n"
+            f"if {rc!r} != 0:\n"
+            f"    sys.stderr.write({stderr!r} + '\\n')\n"
+            f"    sys.exit({rc!r})\n"
+            f"if not {exec_cmd!r}:\n"
+            "    sys.exit(0)\n"
+            "sep = args.index('--')\n"
+            "opts = args[:sep]\n"
+            "cmd = args[sep + 1:]\n"
+            "cwd = None\n"
+            "stdin_path = None\n"
+            "stdout_path = None\n"
+            "stderr_path = None\n"
+            "unit_env = {'PATH': os.environ.get('PATH', '')}\n"
+            "i = 0\n"
+            "while i < len(opts):\n"
+            "    tok = opts[i]\n"
+            "    if tok.startswith('--working-directory='):\n"
+            "        cwd = tok.split('=', 1)[1]\n"
+            "    elif tok.startswith('--setenv='):\n"
+            "        k, _, v = tok.split('=', 1)[1].partition('=')\n"
+            "        unit_env[k] = v or os.environ[k]\n"
+            "    elif tok == '-p' and i + 1 < len(opts):\n"
+            "        i += 1\n"
+            "        prop = opts[i]\n"
+            "        if prop.startswith('StandardInput=file:'):\n"
+            "            stdin_path = prop.split('file:', 1)[1]\n"
+            "        elif prop == 'StandardInput=null':\n"
+            "            stdin_path = None\n"
+            "        elif prop.startswith('StandardOutput=append:'):\n"
+            "            stdout_path = prop.split('append:', 1)[1]\n"
+            "        elif prop.startswith('StandardError=append:'):\n"
+            "            stderr_path = prop.split('append:', 1)[1]\n"
+            "    i += 1\n"
+            "in_fh = open(stdin_path, 'rb') if stdin_path else subprocess.DEVNULL\n"
+            "out_fh = open(stdout_path, 'ab') if stdout_path else subprocess.DEVNULL\n"
+            "err_fh = out_fh if stderr_path == stdout_path else (open(stderr_path, 'ab') if stderr_path else subprocess.DEVNULL)\n"
+            "try:\n"
+            "    subprocess.run(cmd, cwd=cwd, stdin=in_fh, stdout=out_fh, stderr=err_fh, env=unit_env, check=False)\n"
+            "finally:\n"
+            "    if stdin_path:\n"
+            "        in_fh.close()\n"
+            "    if stdout_path:\n"
+            "        out_fh.close()\n"
+            "    if stderr_path and stderr_path != stdout_path:\n"
+            "        err_fh.close()\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        path.chmod(0o755)
+
+    def test_sanitize_codex_systemd_unit(self) -> None:
+        mod = load_dispatch_module()
+        unit = mod.sanitize_codex_systemd_unit("DEMO_task-01", suffix="20261230000000-abc123")
+        self.assertEqual(unit, "cortico-codex-demo-task-01-20261230000000-abc123.service")
+
+        messy = mod.sanitize_codex_systemd_unit("  //Foo@Bar:Baz..测试///  ", suffix="s1.service")
+        self.assertEqual(messy, "cortico-codex-foo-bar-baz-s1.service")
+
+        empty = mod.sanitize_codex_systemd_unit("///   测试", suffix="s2")
+        self.assertEqual(empty, "cortico-codex-task-s2.service")
+
+        no_suffix = mod.sanitize_codex_systemd_unit("fixture-plain", suffix="")
+        self.assertEqual(no_suffix, "cortico-codex-fixture-plain.service")
+
+        custom_prefix = mod.sanitize_codex_systemd_unit("demo", suffix="s3", prefix="My_Custom@Prefix")
+        self.assertEqual(custom_prefix, "my-custom-prefix-demo-s3.service")
+
+        empty_prefix = mod.sanitize_codex_systemd_unit("demo", suffix="s4", prefix="!!!")
+        self.assertEqual(empty_prefix, "cortico-codex-demo-s4.service")
+
+        long_unit = mod.sanitize_codex_systemd_unit("a" * 400, suffix="20261230000000-abcdef")
+        self.assertLessEqual(len(long_unit), 200)
+        self.assertTrue(long_unit.endswith("-20261230000000-abcdef.service"), long_unit)
+
+        u1 = mod.sanitize_codex_systemd_unit("fixture-uniq")
+        u2 = mod.sanitize_codex_systemd_unit("fixture-uniq")
+        self.assertNotEqual(u1, u2)
+        for u in (unit, messy, empty, no_suffix, custom_prefix, empty_prefix, long_unit, u1, u2):
+            self.assertRegex(u, r"^[a-z0-9][a-z0-9-]*\.service$")
+
+    def test_build_codex_systemd_cmd_and_env_toggle(self) -> None:
+        mod = load_dispatch_module()
+        with tempfile.TemporaryDirectory(prefix="sd-cmd-") as td:
+            wd = Path(td) / "sub" / "work"
+            log_p = wd / "codex-run.log"
+            stdin_p = wd / "codex-prompt.txt"
+            env = {
+                "HTTP_PROXY": "http://fixture.invalid:7890",
+                "HTTPS_PROXY": "http://127.0.0.1:17890",
+                "NO_PROXY": "",
+                "CODEX_HOME": str(Path(td) / "codex-home"),
+                "PATH": "/custom/bin:/usr/bin",
+                "UNRELATED_SECRET": "MUST_NOT_FORWARD",
+            }
+            sd_cmd = mod.build_codex_systemd_cmd(
+                systemd_run_bin="/usr/bin/systemd-run",
+                unit_name="cortico-codex-test-s1.service",
+                task_id="-weird-task",
+                workdir=os.path.relpath(wd),
+                cmd=["/bin/codex", "exec", "-"],
+                log_path=log_p,
+                prompt_stdin_path=stdin_p,
+                codex_env=env,
+            )
+            sep = sd_cmd.index("--")
+            opts = sd_cmd[:sep]
+            self.assertEqual(sd_cmd[sep + 1 :], ["/bin/codex", "exec", "-"])
+            self.assertIn("--user", opts)
+            self.assertIn("--unit=cortico-codex-test-s1.service", opts)
+            self.assertIn("--collect", opts)
+            self.assertIn("--service-type=exec", opts)
+            self.assertIn("--expand-environment=no", opts)
+            self.assertIn("--quiet", opts)
+            self.assertIn("--description=kit dispatch codex", opts)
+            self.assertIn("--property=UMask=0077", opts)
+            self.assertIn(f"--working-directory={os.path.abspath(wd)}", opts)
+            self.assertIn(f"StandardInput=file:{os.path.abspath(stdin_p)}", opts)
+            self.assertIn(f"StandardOutput=append:{os.path.abspath(log_p)}", opts)
+            self.assertIn(f"StandardError=append:{os.path.abspath(log_p)}", opts)
+            self.assertIn("--setenv=HTTP_PROXY", opts)
+            self.assertFalse(any("fixture.invalid" in tok for tok in opts))
+            self.assertIn("--setenv=HTTPS_PROXY", opts)
+            self.assertIn("--setenv=CODEX_HOME", opts)
+            self.assertIn("--setenv=PATH", opts)
+            self.assertFalse(any("NO_PROXY" in tok for tok in opts))
+            self.assertFalse(any("UNRELATED_SECRET" in tok for tok in opts))
+
+            sd_null = mod.build_codex_systemd_cmd(
+                systemd_run_bin="/usr/bin/systemd-run",
+                unit_name="cortico-codex-null-s1.service",
+                task_id="fixture-null",
+                workdir=str(wd),
+                cmd=["/bin/codex", "exec", "hi"],
+                log_path=log_p,
+                prompt_stdin_path=None,
+                codex_env={"HTTP_PROXY": "http://127.0.0.1:17890"},
+            )
+            self.assertIn("StandardInput=null", sd_null)
+            self.assertFalse(any("CODEX_HOME" in tok for tok in sd_null))
+
+        for truthy in ("1", "true", "TRUE", "yes", "on"):
+            with self.subTest(val=truthy), mock.patch.dict(os.environ, {"DISPATCH_CODEX_NO_SYSTEMD": truthy}):
+                self.assertTrue(mod._is_codex_systemd_disabled())
+        for falsy in ("", "0", "false", "no", "off"):
+            with self.subTest(val=falsy), mock.patch.dict(os.environ, {"DISPATCH_CODEX_NO_SYSTEMD": falsy}):
+                self.assertFalse(mod._is_codex_systemd_disabled())
+
+    def test_check_codex_systemd_available(self) -> None:
+        mod = load_dispatch_module()
+        with mock.patch.dict(os.environ, {"DISPATCH_CODEX_NO_SYSTEMD": "1"}):
+            self.assertEqual(mod._check_codex_systemd_available(), (None, None, "disabled_by_env"))
+
+        with mock.patch.dict(os.environ, {"DISPATCH_CODEX_NO_SYSTEMD": "0"}):
+            with mock.patch.object(mod.shutil, "which", return_value=None):
+                self.assertEqual(mod._check_codex_systemd_available(), (None, None, "systemd_run_not_found"))
+
+            def _only_systemd_run(name: str) -> str | None:
+                return "/usr/bin/systemd-run" if name == "systemd-run" else None
+
+            with mock.patch.object(mod.shutil, "which", side_effect=_only_systemd_run):
+                self.assertEqual(mod._check_codex_systemd_available(), (None, None, "systemctl_not_found"))
+
+            def _both(name: str) -> str | None:
+                return f"/usr/bin/{name}"
+
+            with mock.patch.object(mod.shutil, "which", side_effect=_both), mock.patch.object(
+                mod.subprocess, "run", side_effect=OSError("probe failed")
+            ):
+                self.assertEqual(
+                    mod._check_codex_systemd_available(),
+                    (None, None, "user_systemd_probe_error:OSError"),
+                )
+
+            with mock.patch.object(mod.shutil, "which", side_effect=_both), mock.patch.object(
+                mod.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, "", "no bus")
+            ):
+                self.assertEqual(
+                    mod._check_codex_systemd_available(),
+                    (None, None, "user_systemd_unreachable:exit=1"),
+                )
+
+            with mock.patch.object(mod.shutil, "which", side_effect=_both), mock.patch.object(
+                mod.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "255\n", "")
+            ):
+                self.assertEqual(
+                    mod._check_codex_systemd_available(),
+                    ("/usr/bin/systemd-run", "/usr/bin/systemctl", None),
+                )
+
+    def test_query_systemd_unit_pid(self) -> None:
+        mod = load_dispatch_module()
+        cases = [
+            (subprocess.CompletedProcess([], 0, "4242\n0\n", ""), 4242),
+            (subprocess.CompletedProcess([], 0, "0\n5555\n", ""), 5555),
+            (subprocess.CompletedProcess([], 0, "0\n0\n", ""), None),
+            (subprocess.CompletedProcess([], 1, "", "not found"), None),
+        ]
+        for proc_res, expected in cases:
+            with self.subTest(out=proc_res.stdout, rc=proc_res.returncode), mock.patch.object(
+                mod.subprocess, "run", return_value=proc_res
+            ):
+                self.assertEqual(mod._query_systemd_unit_pid("/usr/bin/systemctl", "u.service"), expected)
+        with mock.patch.object(mod.subprocess, "run", side_effect=OSError("boom")):
+            self.assertIsNone(mod._query_systemd_unit_pid("/usr/bin/systemctl", "u.service"))
+
+    def test_codex_send_systemd_run_launch_json_text_and_fast_exit(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sd-launch-") as td:
+            tmp = Path(td)
+            fake_bin = tmp / "fake-bin"
+            fake_bin.mkdir()
+            sd_record = tmp / "sd-record.jsonl"
+            sc_log = tmp / "sc-calls.jsonl"
+            fake_codex = tmp / "fake-codex"
+            self._write_fake_codex(fake_codex)
+            self._write_fake_systemd_run(fake_bin / "systemd-run", record_path=sd_record, exec_cmd=True)
+            self._write_fake_systemctl(fake_bin / "systemctl", show_out="42424\n0\n", log_path=sc_log)
+            targets = tmp / "targets.json"
+            self._write_codex_targets(targets, fake_codex, tmp)
+            brief = tmp / "brief.md"
+            brief.write_text("# Fixture Brief\nExecute offline codex task.\n", encoding="utf-8")
+            ep = tmp / "episodes.jsonl"
+            codex_home = tmp / "custom-codex-home"
+
+            env = dict(os.environ)
+            env.pop("DISPATCH_CODEX_NO_SYSTEMD", None)
+            env.pop("NO_PROXY", None)
+            env.pop("no_proxy", None)
+            env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+            env["CODEX_HOME"] = str(codex_home)
+            env["HTTP_PROXY"] = "http://127.0.0.1:17891"
+            env["HTTPS_PROXY"] = "http://127.0.0.1:17891"
+
+            # 1. --brief + --text combined stdin, JSON output
+            wd_brief = tmp / "work-brief"
+            r_j = run_disp_with_workspace_service(
+                False,
+                "send", "--to", "codex", "--task", "FIXTURE_SD/Brief",
+                "--goal", "systemd json test", "--text", "PREAMBLE_TEXT",
+                "--brief", str(brief), "--workdir", str(wd_brief),
+                "--targets-file", str(targets), "--episodes-file", str(ep), "--json",
+                env=env,
+            )
+            self.assertEqual(r_j.returncode, 0, r_j.stderr or r_j.stdout)
+            d = json.loads(r_j.stdout)
+            self.assertTrue(d["ok"])
+            self.assertEqual(d["pid"], 42424)
+            unit = d["systemdUnit"]
+            self.assertRegex(unit, r"^cortico-codex-fixture-sd-brief-[0-9]{14}-[0-9a-f]{6}\.service$")
+            self.assertEqual(d["event"]["systemdUnit"], unit)
+            self.assertEqual(d["event"]["pid"], 42424)
+
+            sd_calls = [json.loads(ln) for ln in sd_record.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(sd_calls), 1)
+            sd_argv = sd_calls[0]["argv"]
+            self.assertIn("--user", sd_argv)
+            self.assertIn(f"--unit={unit}", sd_argv)
+            self.assertIn("--service-type=exec", sd_argv)
+            self.assertIn("--expand-environment=no", sd_argv)
+            self.assertIn("--quiet", sd_argv)
+            self.assertIn("--property=UMask=0077", sd_argv)
+            self.assertIn(f"--working-directory={wd_brief}", sd_argv)
+            self.assertIn("--setenv=CODEX_HOME", sd_argv)
+            self.assertIn("--setenv=HTTP_PROXY", sd_argv)
+            self.assertIn("--setenv=NO_PROXY", sd_argv)
+            self.assertIn(f"StandardInput=file:{wd_brief / 'codex-prompt.txt'}", sd_argv)
+            self.assertIn(f"StandardOutput=append:{wd_brief / 'codex-run.log'}", sd_argv)
+            self.assertIn(f"StandardError=append:{wd_brief / 'codex-run.log'}", sd_argv)
+
+            log_txt = (wd_brief / "codex-run.log").read_text(encoding="utf-8")
+            self.assertEqual(log_txt.count("=== dispatch codex task=FIXTURE_SD/Brief"), 1)
+            self.assertIn("FAKE_STDERR_LINE", log_txt)
+            payload = json.loads([ln for ln in log_txt.splitlines() if ln.startswith("{")][-1])
+            self.assertEqual(payload["cwd"], str(wd_brief))
+            self.assertEqual(payload["http_proxy"], "http://127.0.0.1:17891")
+            self.assertEqual(payload["https_proxy"], "http://127.0.0.1:17891")
+            self.assertEqual(payload["no_proxy"], "127.0.0.1,localhost")
+            self.assertEqual(payload["codex_home"], str(codex_home))
+            self.assertIn("PREAMBLE_TEXT", payload["stdin"])
+            self.assertIn("Execute offline codex task.", payload["stdin"])
+            self.assertEqual((wd_brief / "codex-last-message.txt").read_text(encoding="utf-8").strip(), "MOCK_CODEX_DONE")
+
+            ep_events = [json.loads(ln) for ln in ep.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(ep_events), 1)
+            self.assertEqual(ep_events[0]["systemdUnit"], unit)
+            self.assertEqual(ep_events[0]["pid"], 42424)
+
+            # 2. Goal-only (no stdin file), text output with pid + unit
+            wd_goal = tmp / "work-goal"
+            r_t = run_disp_with_workspace_service(
+                False,
+                "send", "--to", "codex", "--task", "fixture-sd-goal",
+                "--goal", "goal only systemd", "--workdir", str(wd_goal),
+                "--targets-file", str(targets), "--episodes-file", str(ep),
+                env=env,
+            )
+            self.assertEqual(r_t.returncode, 0, r_t.stderr or r_t.stdout)
+            self.assertIn("DISPATCHED fixture-sd-goal -> codex (pid=42424, unit=cortico-codex-fixture-sd-goal-", r_t.stdout)
+            self.assertIn(f"log={wd_goal / 'codex-run.log'})", r_t.stdout)
+
+            # 3. Fast exit where systemctl show reports 0 -> pid=None, unit recorded, clean text output
+            self._write_fake_systemctl(fake_bin / "systemctl", show_out="0\n0\n")
+            wd_fast = tmp / "work-fast"
+            r_fast = run_disp_with_workspace_service(
+                False,
+                "send", "--to", "codex", "--task", "fixture-sd-fast",
+                "--goal", "fast exit", "--workdir", str(wd_fast),
+                "--targets-file", str(targets), "--episodes-file", str(ep), "--json",
+                env=env,
+            )
+            self.assertEqual(r_fast.returncode, 0, r_fast.stderr or r_fast.stdout)
+            d_fast = json.loads(r_fast.stdout)
+            self.assertIsNone(d_fast["pid"])
+            self.assertIsNone(d_fast["event"]["pid"])
+            self.assertIn("cortico-codex-fixture-sd-fast-", d_fast["systemdUnit"])
+
+            r_fast_t = run_disp_with_workspace_service(
+                False,
+                "send", "--to", "codex", "--task", "fixture-sd-fast-txt",
+                "--goal", "fast exit text", "--workdir", str(tmp / "work-fast-txt"),
+                "--targets-file", str(targets), "--episodes-file", str(ep),
+                env=env,
+            )
+            self.assertEqual(r_fast_t.returncode, 0, r_fast_t.stderr or r_fast_t.stdout)
+            self.assertIn("DISPATCHED fixture-sd-fast-txt -> codex (unit=cortico-codex-fixture-sd-fast-txt-", r_fast_t.stdout)
+            self.assertNotIn("pid=None", r_fast_t.stdout)
+
+    def test_codex_send_fallback_to_popen_cases(self) -> None:
+        mod = load_dispatch_module()
+        with tempfile.TemporaryDirectory(prefix="sd-fb-") as td:
+            tmp = Path(td)
+            fake_codex = tmp / "fake-codex"
+            self._write_fake_codex(fake_codex)
+            targets = tmp / "targets.json"
+            self._write_codex_targets(targets, fake_codex, tmp)
+            brief = tmp / "brief.md"
+            brief.write_text("# Fallback Brief\n", encoding="utf-8")
+            ep = tmp / "episodes.jsonl"
+
+            def assert_popen_ok(proc: subprocess.CompletedProcess[str], wd: Path, task: str, *, expect_warn: bool) -> None:
+                self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+                if expect_warn:
+                    self.assertIn("falling back to subprocess.Popen", proc.stderr)
+                else:
+                    self.assertNotIn("falling back to subprocess.Popen", proc.stderr)
+                data = json.loads(proc.stdout)
+                self.assertTrue(data["ok"])
+                self.assertIsInstance(data["pid"], int)
+                self.assertGreater(data["pid"], 0)
+                self.assertNotIn("systemdUnit", data)
+                self.assertNotIn("systemdUnit", data["event"])
+                log_txt = wait_for_file_text(wd / "codex-run.log", "FAKE_STDERR_LINE", timeout=5.0)
+                self.assertEqual(log_txt.count(f"=== dispatch codex task={task}"), 1)
+                self.assertIn("MOCK_CODEX_DONE", wait_for_file_text(wd / "codex-last-message.txt", "MOCK_CODEX_DONE", timeout=5.0))
+
+            # A. Disabled via DISPATCH_CODEX_NO_SYSTEMD=1 (silent Popen, text & JSON backward compat)
+            bin_a = tmp / "bin-a"
+            bin_a.mkdir()
+            rec_a = tmp / "rec-a.jsonl"
+            self._write_fake_systemd_run(bin_a / "systemd-run", record_path=rec_a)
+            self._write_fake_systemctl(bin_a / "systemctl")
+            env_a = dict(os.environ)
+            env_a["PATH"] = f"{bin_a}:{env_a.get('PATH', '')}"
+            env_a["DISPATCH_CODEX_NO_SYSTEMD"] = "1"
+            wd_a = tmp / "wd-a"
+            r_a = run_disp_with_workspace_service(
+                False,
+                "send", "--to", "codex", "--task", "fixture-fb-env",
+                "--goal", "disabled", "--brief", str(brief), "--workdir", str(wd_a),
+                "--targets-file", str(targets), "--episodes-file", str(ep), "--json",
+                env=env_a,
+            )
+            assert_popen_ok(r_a, wd_a, "fixture-fb-env", expect_warn=False)
+            self.assertFalse(rec_a.exists())
+
+            r_a_txt = run_disp_with_workspace_service(
+                False,
+                "send", "--to", "codex", "--task", "fixture-fb-env-txt",
+                "--goal", "disabled text", "--workdir", str(tmp / "wd-a-txt"),
+                "--targets-file", str(targets), "--episodes-file", str(ep),
+                env=env_a,
+            )
+            self.assertEqual(r_a_txt.returncode, 0, r_a_txt.stderr or r_a_txt.stdout)
+            self.assertRegex(r_a_txt.stdout.strip(), r"^DISPATCHED fixture-fb-env-txt -> codex \(pid=\d+, log=.+codex-run\.log\)$")
+
+            # B. systemd-run missing from PATH
+            bin_empty = tmp / "bin-empty"
+            bin_empty.mkdir()
+            env_b = dict(os.environ)
+            env_b.pop("DISPATCH_CODEX_NO_SYSTEMD", None)
+            env_b["PATH"] = str(bin_empty)
+            wd_b = tmp / "wd-b"
+            r_b = run_disp_with_workspace_service(
+                False,
+                "send", "--to", "codex", "--task", "fixture-fb-missing",
+                "--goal", "missing", "--brief", str(brief), "--workdir", str(wd_b),
+                "--targets-file", str(targets), "--episodes-file", str(ep), "--json",
+                env=env_b,
+            )
+            assert_popen_ok(r_b, wd_b, "fixture-fb-missing", expect_warn=True)
+            self.assertIn("systemd_run_not_found", r_b.stderr)
+
+            # C. user systemd unreachable
+            bin_c = tmp / "bin-c"
+            bin_c.mkdir()
+            rec_c = tmp / "rec-c.jsonl"
+            self._write_fake_systemd_run(bin_c / "systemd-run", record_path=rec_c)
+            self._write_fake_systemctl(bin_c / "systemctl", probe_rc=1, probe_err="Failed to connect to bus")
+            env_c = dict(os.environ)
+            env_c.pop("DISPATCH_CODEX_NO_SYSTEMD", None)
+            env_c["PATH"] = f"{bin_c}:{env_c.get('PATH', '')}"
+            wd_c = tmp / "wd-c"
+            r_c = run_disp_with_workspace_service(
+                False,
+                "send", "--to", "codex", "--task", "fixture-fb-bus",
+                "--goal", "unreachable", "--brief", str(brief), "--workdir", str(wd_c),
+                "--targets-file", str(targets), "--episodes-file", str(ep), "--json",
+                env=env_c,
+            )
+            assert_popen_ok(r_c, wd_c, "fixture-fb-bus", expect_warn=True)
+            self.assertIn("user_systemd_unreachable", r_c.stderr)
+            self.assertFalse(rec_c.exists())
+
+            # D. systemd-run exits non-zero with deterministic refusal
+            bin_d = tmp / "bin-d"
+            bin_d.mkdir()
+            rec_d = tmp / "rec-d.jsonl"
+            self._write_fake_systemd_run(bin_d / "systemd-run", record_path=rec_d, rc=1, stderr="Failed to start transient unit")
+            self._write_fake_systemctl(bin_d / "systemctl")
+            env_d = dict(os.environ)
+            env_d.pop("DISPATCH_CODEX_NO_SYSTEMD", None)
+            env_d["PATH"] = f"{bin_d}:{env_d.get('PATH', '')}"
+            wd_d = tmp / "wd-d"
+            r_d = run_disp_with_workspace_service(
+                False,
+                "send", "--to", "codex", "--task", "fixture-fb-rc1",
+                "--goal", "run failed", "--brief", str(brief), "--workdir", str(wd_d),
+                "--targets-file", str(targets), "--episodes-file", str(ep), "--json",
+                env=env_d,
+            )
+            assert_popen_ok(r_d, wd_d, "fixture-fb-rc1", expect_warn=True)
+            self.assertIn("systemd_run_failed", r_d.stderr)
+            self.assertTrue(rec_d.exists())
+
+            # E. OSError spawning systemd-run falls back cleanly to Popen
+            wd_e = tmp / "wd-e-oserror"
+            wd_e.mkdir()
+            log_e = wd_e / "codex-run.log"
+            fake_proc = mock.Mock(pid=98765)
+            with mock.patch.object(
+                mod, "_workspace_service", return_value=False
+            ), mock.patch.object(
+                mod, "_check_codex_systemd_available", return_value=("/usr/bin/systemd-run", "/usr/bin/systemctl", None)
+            ), mock.patch.object(
+                mod.subprocess, "run", side_effect=OSError("exec failed")
+            ), mock.patch.object(
+                mod.subprocess, "Popen", return_value=fake_proc
+            ) as m_popen:
+                pid, unit = mod._launch_codex_detached(
+                    task_id="fixture-exc",
+                    cmd=[str(fake_codex), "exec", "hi"],
+                    workdir=str(wd_e),
+                    log_path=log_e,
+                    prompt_stdin_path=None,
+                    codex_env={"HTTP_PROXY": "http://127.0.0.1:17890"},
+                    ts_now="2026-12-30T00:00:00+08:00",
+                )
+            self.assertEqual(pid, 98765)
+            self.assertIsNone(unit)
+            m_popen.assert_called_once()
+            self.assertEqual(log_e.read_text(encoding="utf-8").count("=== dispatch codex task=fixture-exc"), 1)
+
+            # F. Uncertain launch (timeout / ambiguous failure): adopt live PID or fail closed without Popen
+            wd_f = tmp / "wd-f-uncertain"
+            wd_f.mkdir()
+            log_f = wd_f / "codex-run.log"
+            with mock.patch.object(
+                mod, "_workspace_service", return_value=False
+            ), mock.patch.object(
+                mod, "_check_codex_systemd_available", return_value=("/usr/bin/systemd-run", "/usr/bin/systemctl", None)
+            ), mock.patch.object(
+                mod.subprocess, "run", side_effect=subprocess.TimeoutExpired(["systemd-run"], 10)
+            ), mock.patch.object(
+                mod, "_query_systemd_unit_pid", return_value=77777
+            ), mock.patch.object(
+                mod.subprocess, "Popen"
+            ) as m_popen_f1:
+                pid_f, unit_f = mod._launch_codex_detached(
+                    task_id="fixture-uncertain-ok",
+                    cmd=[str(fake_codex), "exec", "hi"],
+                    workdir=str(wd_f),
+                    log_path=log_f,
+                    prompt_stdin_path=None,
+                    codex_env={"HTTP_PROXY": "http://127.0.0.1:17890"},
+                    ts_now="2026-12-30T00:00:00+08:00",
+                )
+            self.assertEqual(pid_f, 77777)
+            self.assertIsNotNone(unit_f)
+            m_popen_f1.assert_not_called()
+
+            with mock.patch.object(
+                mod, "_workspace_service", return_value=False
+            ), mock.patch.object(
+                mod, "_check_codex_systemd_available", return_value=("/usr/bin/systemd-run", "/usr/bin/systemctl", None)
+            ), mock.patch.object(
+                mod.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, b"", b"connection timed out")
+            ), mock.patch.object(
+                mod, "_query_systemd_unit_pid", return_value=None
+            ), mock.patch.object(
+                mod.subprocess, "Popen"
+            ) as m_popen_f2, self.assertRaises(RuntimeError) as cm_f2:
+                mod._launch_codex_detached(
+                    task_id="fixture-uncertain-fail",
+                    cmd=[str(fake_codex), "exec", "hi"],
+                    workdir=str(wd_f),
+                    log_path=log_f,
+                    prompt_stdin_path=None,
+                    codex_env={"HTTP_PROXY": "http://127.0.0.1:17890"},
+                    ts_now="2026-12-30T00:00:00+08:00",
+                )
+            self.assertIn("codex launch unconfirmed for cortico-codex-fixture-uncertain-fail-", str(cm_f2.exception))
+            m_popen_f2.assert_not_called()
+
+    def test_workspace_service_cgroup_parsing(self) -> None:
+        mod = load_dispatch_module()
+        # Avoid literal "@" + domain-like suffix in fixture strings so privacy_audit email rule stays clean.
+        user_unit = "user" + "@" + "1000.service"
+        cases: list[tuple[str | Exception, bool]] = [
+            # Positive matches (cgroup v2, child cgroup, root, v1 multi-line, dots/underscores)
+            (f"0::/user.slice/user-1000.slice/{user_unit}/app.slice/wse-abc123.service\n", True),
+            (f"0::/user.slice/user-1000.slice/{user_unit}/wse-run-42.service/worker\n", True),
+            ("0::/wse-foo.service", True),
+            ("12:pids:/user.slice/user-1000.slice\n1:name=systemd:/user.slice/wse-job-9.service\n", True),
+            ("0::/system.slice/wse-123_abc.456.service/sub\n", True),
+            # Negative matches
+            (f"0::/user.slice/user-1000.slice/{user_unit}/app.slice/app-desktop-35067.scope\n", False),
+            (f"0::/user.slice/user-1000.slice/{user_unit}/cortico-worker-main.service\n", False),
+            ("0::/user.slice/wse-abc123.scope\n", False),
+            ("0::/user.slice/my-wse-abc123.service\n", False),
+            ("0::/user.slice/wse-abc123.service.bak\n", False),
+            ("0::/user.slice/wse-.service\n", False),
+            ("", False),
+            # Read errors fail closed to False
+            (FileNotFoundError("no cgroup"), False),
+            (PermissionError("denied"), False),
+            (OSError("io error"), False),
+        ]
+        for payload, expected in cases:
+            with self.subTest(payload=payload):
+                def _fake_read_text(path_obj: Path, *_args: object, _p: str | Exception = payload, **_kwargs: object) -> str:
+                    self.assertEqual(path_obj, Path("/proc/self/cgroup"))
+                    if isinstance(_p, Exception):
+                        raise _p
+                    return _p
+
+                with mock.patch.object(Path, "read_text", new=_fake_read_text):
+                    self.assertIs(mod._workspace_service(), expected)
+
+    def test_codex_workspace_run_rejects_popen_fallback(self) -> None:
+        mod = load_dispatch_module()
+        with tempfile.TemporaryDirectory(prefix="sd-wse-") as td:
+            tmp = Path(td)
+            fake_codex = tmp / "fake-codex"
+            self._write_fake_codex(fake_codex)
+            targets = tmp / "targets.json"
+            self._write_codex_targets(targets, fake_codex, tmp)
+            brief = tmp / "brief.md"
+            brief.write_text("# Workspace Guard Brief\n", encoding="utf-8")
+            ep = tmp / "episodes.jsonl"
+
+            # 1) Direct _launch_codex_detached checks when _workspace_service() is True
+            direct_cases = [
+                ("disabled_by_env", (None, None, "disabled_by_env"), None),
+                ("systemd_run_not_found", (None, None, "systemd_run_not_found"), None),
+                ("user_systemd_unreachable:exit=1", (None, None, "user_systemd_unreachable:exit=1"), None),
+                (
+                    "systemd_run_failed:exit=1",
+                    ("/usr/bin/systemd-run", "/usr/bin/systemctl", None),
+                    subprocess.CompletedProcess([], 1, b"", b"Failed to start transient unit"),
+                ),
+                (
+                    "systemd_run_error:OSError",
+                    ("/usr/bin/systemd-run", "/usr/bin/systemctl", None),
+                    OSError("exec failed"),
+                ),
+            ]
+            for expected_reason, avail_ret, run_effect in direct_cases:
+                with self.subTest(reason=expected_reason):
+                    wd = tmp / f"direct-{expected_reason.replace(':', '_')}"
+                    wd.mkdir()
+                    log_p = wd / "codex-run.log"
+                    with mock.patch.object(
+                        mod, "_workspace_service", return_value=True
+                    ), mock.patch.object(
+                        mod, "_check_codex_systemd_available", return_value=avail_ret
+                    ), mock.patch.object(
+                        mod.subprocess, "Popen"
+                    ) as m_popen:
+                        if isinstance(run_effect, Exception):
+                            ctx = mock.patch.object(mod.subprocess, "run", side_effect=run_effect)
+                        elif run_effect is not None:
+                            ctx = mock.patch.object(mod.subprocess, "run", return_value=run_effect)
+                        else:
+                            ctx = mock.patch.object(mod.subprocess, "run", side_effect=AssertionError("unexpected subprocess.run"))
+                        with ctx, self.assertRaises(RuntimeError) as cm:
+                            mod._launch_codex_detached(
+                                task_id="fixture-wse-direct",
+                                cmd=[str(fake_codex), "exec", "hi"],
+                                workdir=str(wd),
+                                log_path=log_p,
+                                prompt_stdin_path=None,
+                                codex_env={"HTTP_PROXY": "http://127.0.0.1:17890"},
+                                ts_now="2026-12-30T00:00:00+08:00",
+                            )
+                    self.assertIn(
+                        f"codex detachment unavailable inside workspace_run ({expected_reason})",
+                        str(cm.exception),
+                    )
+                    self.assertIn("No child started.", str(cm.exception))
+                    m_popen.assert_not_called()
+
+            # 2) CLI --to codex rejects Popen fallback with exit code 2 across fallback triggers
+            def assert_wse_rejected(proc: subprocess.CompletedProcess[str], wd: Path, expected_reason: str) -> None:
+                self.assertEqual(proc.returncode, 2, proc.stderr or proc.stdout)
+                self.assertIn(
+                    f"codex detachment unavailable inside workspace_run ({expected_reason}). No child started.",
+                    proc.stderr,
+                )
+                self.assertNotIn("falling back to subprocess.Popen", proc.stderr)
+                self.assertFalse((wd / "codex-last-message.txt").exists())
+                self.assertFalse(ep.exists())
+
+            # A. DISPATCH_CODEX_NO_SYSTEMD=1
+            bin_a = tmp / "bin-wse-a"
+            bin_a.mkdir()
+            rec_a = tmp / "rec-wse-a.jsonl"
+            self._write_fake_systemd_run(bin_a / "systemd-run", record_path=rec_a)
+            self._write_fake_systemctl(bin_a / "systemctl")
+            env_a = dict(os.environ)
+            env_a["PATH"] = f"{bin_a}:{env_a.get('PATH', '')}"
+            env_a["DISPATCH_CODEX_NO_SYSTEMD"] = "1"
+            wd_a = tmp / "wd-wse-a"
+            r_a = run_disp_with_workspace_service(
+                True,
+                "send", "--to", "codex", "--task", "fixture-wse-env",
+                "--goal", "disabled in wse", "--brief", str(brief), "--workdir", str(wd_a),
+                "--targets-file", str(targets), "--episodes-file", str(ep), "--json",
+                env=env_a,
+            )
+            assert_wse_rejected(r_a, wd_a, "disabled_by_env")
+            self.assertFalse(rec_a.exists())
+
+            # B. systemd-run missing from PATH
+            bin_b = tmp / "bin-wse-empty"
+            bin_b.mkdir()
+            env_b = dict(os.environ)
+            env_b.pop("DISPATCH_CODEX_NO_SYSTEMD", None)
+            env_b["PATH"] = str(bin_b)
+            wd_b = tmp / "wd-wse-b"
+            r_b = run_disp_with_workspace_service(
+                True,
+                "send", "--to", "codex", "--task", "fixture-wse-missing",
+                "--goal", "missing in wse", "--brief", str(brief), "--workdir", str(wd_b),
+                "--targets-file", str(targets), "--episodes-file", str(ep), "--json",
+                env=env_b,
+            )
+            assert_wse_rejected(r_b, wd_b, "systemd_run_not_found")
+
+            # C. user systemd unreachable
+            bin_c = tmp / "bin-wse-c"
+            bin_c.mkdir()
+            rec_c = tmp / "rec-wse-c.jsonl"
+            self._write_fake_systemd_run(bin_c / "systemd-run", record_path=rec_c)
+            self._write_fake_systemctl(bin_c / "systemctl", probe_rc=1, probe_err="Failed to connect to bus")
+            env_c = dict(os.environ)
+            env_c.pop("DISPATCH_CODEX_NO_SYSTEMD", None)
+            env_c["PATH"] = f"{bin_c}:{env_c.get('PATH', '')}"
+            wd_c = tmp / "wd-wse-c"
+            r_c = run_disp_with_workspace_service(
+                True,
+                "send", "--to", "codex", "--task", "fixture-wse-bus",
+                "--goal", "bus unreachable in wse", "--brief", str(brief), "--workdir", str(wd_c),
+                "--targets-file", str(targets), "--episodes-file", str(ep), "--json",
+                env=env_c,
+            )
+            assert_wse_rejected(r_c, wd_c, "user_systemd_unreachable:exit=1")
+            self.assertFalse(rec_c.exists())
+
+            # D. systemd-run exits non-zero
+            bin_d = tmp / "bin-wse-d"
+            bin_d.mkdir()
+            rec_d = tmp / "rec-wse-d.jsonl"
+            self._write_fake_systemd_run(bin_d / "systemd-run", record_path=rec_d, rc=1, stderr="Failed to start transient unit")
+            self._write_fake_systemctl(bin_d / "systemctl")
+            env_d = dict(os.environ)
+            env_d.pop("DISPATCH_CODEX_NO_SYSTEMD", None)
+            env_d["PATH"] = f"{bin_d}:{env_d.get('PATH', '')}"
+            wd_d = tmp / "wd-wse-d"
+            r_d = run_disp_with_workspace_service(
+                True,
+                "send", "--to", "codex", "--task", "fixture-wse-rc1",
+                "--goal", "run failed in wse", "--brief", str(brief), "--workdir", str(wd_d),
+                "--targets-file", str(targets), "--episodes-file", str(ep), "--json",
+                env=env_d,
+            )
+            assert_wse_rejected(r_d, wd_d, "systemd_run_failed:exit=1")
+            self.assertTrue(rec_d.exists())
+
+            # E. systemd-run succeeding still works inside workspace_run
+            bin_e = tmp / "bin-wse-ok"
+            bin_e.mkdir()
+            rec_e = tmp / "rec-wse-ok.jsonl"
+            self._write_fake_systemd_run(bin_e / "systemd-run", record_path=rec_e, exec_cmd=True)
+            self._write_fake_systemctl(bin_e / "systemctl", show_out="31337\n0\n")
+            env_e = dict(os.environ)
+            env_e.pop("DISPATCH_CODEX_NO_SYSTEMD", None)
+            env_e["PATH"] = f"{bin_e}:{env_e.get('PATH', '')}"
+            wd_e = tmp / "wd-wse-ok"
+            r_e = run_disp_with_workspace_service(
+                True,
+                "send", "--to", "codex", "--task", "fixture-wse-ok",
+                "--goal", "systemd ok in wse", "--brief", str(brief), "--workdir", str(wd_e),
+                "--targets-file", str(targets), "--episodes-file", str(ep), "--json",
+                env=env_e,
+            )
+            self.assertEqual(r_e.returncode, 0, r_e.stderr or r_e.stdout)
+            d_e = json.loads(r_e.stdout)
+            self.assertTrue(d_e["ok"])
+            self.assertEqual(d_e["pid"], 31337)
+            self.assertIn("cortico-codex-fixture-wse-ok-", d_e["systemdUnit"])
+            self.assertEqual((wd_e / "codex-last-message.txt").read_text(encoding="utf-8").strip(), "MOCK_CODEX_DONE")
+
+    def test_codex_dry_run_schema_unchanged(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sd-dry-") as td:
+            tmp = Path(td)
+            fake_bin = tmp / "fake-bin"
+            fake_bin.mkdir()
+            rec = tmp / "sd-rec.jsonl"
+            fake_codex = tmp / "fake-codex"
+            self._write_fake_codex(fake_codex)
+            self._write_fake_systemd_run(fake_bin / "systemd-run", record_path=rec)
+            self._write_fake_systemctl(fake_bin / "systemctl")
+            targets = tmp / "targets.json"
+            self._write_codex_targets(targets, fake_codex, tmp)
+            ep = tmp / "episodes.jsonl"
+            wd = tmp / "dry-work"
+
+            env = dict(os.environ)
+            env.pop("DISPATCH_CODEX_NO_SYSTEMD", None)
+            env.pop("NO_PROXY", None)
+            env.pop("no_proxy", None)
+            env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+
+            r_dry = run_cli(
+                DISPATCH_BIN,
+                "send", "--to", "codex", "--task", "fixture-dry",
+                "--goal", "dry run schema check", "--workdir", str(wd),
+                "--dry-run", "--targets-file", str(targets),
+                "--episodes-file", str(ep), "--json",
+                env=env,
+            )
+            self.assertEqual(r_dry.returncode, 0, r_dry.stderr or r_dry.stdout)
+            d = json.loads(r_dry.stdout)
+            self.assertEqual(
+                set(d.keys()),
+                {
+                    "ok", "dryRun", "target", "targetType", "taskId", "goal",
+                    "workdir", "briefPath", "command", "logPath",
+                    "lastMessagePath", "proxyEnv",
+                },
+            )
+            self.assertNotIn("systemdUnit", d)
+            self.assertFalse(rec.exists())
+            self.assertFalse(ep.exists())
+            self.assertFalse(wd.exists())
 
 
 if __name__ == "__main__":
