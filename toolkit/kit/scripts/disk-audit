@@ -1,0 +1,1129 @@
+#!/usr/bin/env python3
+"""kit disk-audit — Read-only single-filesystem disk auditor & safe cleanup planner.
+
+Pure Python 3 standard library. Strictly read-only: inspects filesystem usage
+and directory consumers without crossing mountpoints (st_dev check) or following
+symlinks (follow_symlinks=False), classifies known buckets by safety tag, and
+emits conservative dry-run/inspection plans. Never creates, modifies, moves,
+truncates, or deletes files.
+"""
+from __future__ import annotations
+
+import argparse
+import collections
+import errno
+import json
+import math
+import os
+import shlex
+import shutil
+import sys
+import time
+from typing import Any, Callable, Sequence
+
+SCHEMA_VERSION = 1
+DEFAULT_MOUNT = os.path.abspath(os.sep)
+DEFAULT_WARN_PCT = 75.0
+DEFAULT_CRIT_PCT = 85.0
+DEFAULT_PCT_MODE = "df"
+VALID_PCT_MODES = ("df", "total")
+DEFAULT_TOP = 15
+DEFAULT_MAX_DEPTH = 3
+DEFAULT_MIN_MB = 50.0
+DEFAULT_TIMEOUT_SEC = 20.0
+_BUDGET_CHECK_INTERVAL = 128
+_MAX_ERROR_SAMPLES = 25
+_MAX_SAMPLE_PATHS = 5
+_MAX_CROSS_FS_SAMPLES = 25
+_MIB = float(1024 ** 2)
+_GIB = float(1024 ** 3)
+_GB = float(1000 ** 3)
+
+SAFETY_PROTECTED = "PROTECTED"
+SAFETY_SAFE_ARCHIVE = "SAFE_ARCHIVE"
+SAFETY_SAFE_CACHE = "SAFE_CACHE"
+SAFETY_REVIEW_ONLY = "REVIEW_ONLY"
+SAFETY_UNCLASSIFIED = "UNCLASSIFIED"
+SAFETY_ORDER = (
+    SAFETY_SAFE_ARCHIVE,
+    SAFETY_SAFE_CACHE,
+    SAFETY_REVIEW_ONLY,
+    SAFETY_PROTECTED,
+    SAFETY_UNCLASSIFIED,
+)
+
+# SQLite / DB files and credential filenames are always PROTECTED anywhere.
+_PROTECTED_DB_SUFFIXES = (
+    ".sqlite",
+    ".sqlite3",
+    ".sqlite-wal",
+    ".sqlite-shm",
+    ".sqlite3-wal",
+    ".sqlite3-shm",
+    ".db",
+    ".db-wal",
+    ".db-shm",
+)
+_PROTECTED_CRED_NAMES = frozenset({
+    "credentials.json",
+    "auth.json",
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+    "authorized_keys",
+    "known_hosts",
+    ".netrc",
+    ".npmrc",
+    ".pypirc",
+    ".env",
+    ".env.local",
+    ".env.production",
+})
+_PROTECTED_CRED_SUFFIXES = (".pem", ".key", ".p12", ".pfx")
+
+_CACHE_SUBDIR_RULES: dict[str, tuple[str, str, str, str]] = {
+    "pip": ("cache_pip", "~/.cache/pip", SAFETY_SAFE_CACHE, "pip wheel/http cache"),
+    "uv": ("cache_uv", "~/.cache/uv", SAFETY_SAFE_CACHE, "uv Python package cache"),
+    "huggingface": ("cache_huggingface", "~/.cache/huggingface", SAFETY_SAFE_CACHE, "Hugging Face model/dataset cache"),
+    "ms-playwright": ("cache_playwright", "~/.cache/ms-playwright", SAFETY_SAFE_CACHE, "Playwright browser cache"),
+    "playwright": ("cache_playwright", "~/.cache/playwright", SAFETY_SAFE_CACHE, "Playwright browser cache"),
+    "npm": ("cache_npm", "~/.cache/npm", SAFETY_SAFE_CACHE, "npm download cache"),
+    "pnpm": ("cache_pnpm", "~/.cache/pnpm", SAFETY_SAFE_CACHE, "pnpm package cache"),
+    "yarn": ("cache_yarn", "~/.cache/yarn", SAFETY_SAFE_CACHE, "Yarn package cache"),
+    "electron": ("cache_electron", "~/.cache/electron", SAFETY_SAFE_CACHE, "Electron binary cache"),
+    "electron-builder": ("cache_electron_builder", "~/.cache/electron-builder", SAFETY_SAFE_CACHE, "Electron Builder cache"),
+    "torch": ("cache_torch", "~/.cache/torch", SAFETY_SAFE_CACHE, "PyTorch download cache"),
+    "nvidia": ("cache_nvidia", "~/.cache/nvidia", SAFETY_SAFE_CACHE, "NVIDIA shader/compute cache"),
+    "thumbnails": ("cache_thumbnails", "~/.cache/thumbnails", SAFETY_SAFE_CACHE, "Desktop thumbnail cache"),
+    "fontconfig": ("cache_fontconfig", "~/.cache/fontconfig", SAFETY_SAFE_CACHE, "Fontconfig cache"),
+    "google-chrome-headless": ("cache_chrome_headless", "~/.cache/google-chrome-headless", SAFETY_SAFE_CACHE, "Headless Chrome cache"),
+    "google-chrome": ("cache_chrome", "~/.cache/google-chrome", SAFETY_REVIEW_ONLY, "Chrome browser cache (review active browser profiles first)"),
+    "gh": ("cache_gh", "~/.cache/gh", SAFETY_REVIEW_ONLY, "GitHub CLI cache (review before touching)"),
+}
+
+_SYSTEM_DIR_RULES: tuple[tuple[tuple[str, ...], str, str, str], ...] = (
+    (("tmp",), "tmp_dirs", "/tmp", "Temporary directory; inspect stale entries (do not disturb active sockets/PID files)"),
+    (("var", "tmp"), "tmp_dirs", "/var/tmp", "Persistent temp directory; inspect old entries before cleanup"),
+    (("var", "log"), "var_log", "/var/log", "System logs; inspect journald/logrotate usage before any rotation"),
+    (("var", "cache"), "var_cache", "/var/cache", "System package/service cache; inspect via read-only tools first"),
+    (("var", "backups"), "var_backups", "/var/backups", "System backup snapshots; review retention before cleanup"),
+    (("var", "lib", "docker"), "var_lib_containers", "/var/lib/docker", "Container storage; inspect with docker system df"),
+    (("var", "lib", "containerd"), "var_lib_containers", "/var/lib/containerd", "Container storage; inspect with native container tools"),
+    (("var", "lib", "snapd"), "var_lib_containers", "/var/lib/snapd", "Snap storage; inspect with snap list --all"),
+)
+
+
+def format_bytes(num_bytes: int) -> str:
+    value = float(max(0, num_bytes))
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if value < 1024.0 or unit == "TiB":
+            if unit == "B":
+                return f"{int(value)} B"
+            return f"{value:.2f} {unit}"
+        value /= 1024.0
+    return f"{value:.2f} TiB"
+
+
+def _validate_nonneg_finite_float(name: str, value: Any) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite number >= 0 (got {value!r})")
+    fval = float(value)
+    if not math.isfinite(fval) or fval < 0.0:
+        raise ValueError(f"{name} must be a finite number >= 0 (got {value!r})")
+    return fval
+
+
+def _validate_nonneg_int(name: str, value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{name} must be an integer >= 0 (got {value!r})")
+    return value
+
+
+def _validate_positive_int(name: str, value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be an integer >= 1 (got {value!r})")
+    return value
+
+
+def _split_parts(path_str: str) -> tuple[str, ...]:
+    norm = path_str.replace("\\", "/")
+    return tuple(p for p in norm.split("/") if p and p != ".")
+
+
+def _find_subseq(parts: tuple[str, ...], seq: tuple[str, ...]) -> int:
+    n = len(seq)
+    if n == 0 or n > len(parts):
+        return -1
+    limit = len(parts) - n + 1
+    for idx in range(limit):
+        if parts[idx:idx + n] == seq:
+            return idx
+    return -1
+
+
+def _join_root_parts(scan_root: str, parts: tuple[str, ...]) -> str:
+    if not parts:
+        return scan_root
+    return os.path.join(scan_root, *parts)
+
+
+def _canonical_path(path: str) -> str:
+    try:
+        return os.path.realpath(path)
+    except OSError:
+        return os.path.abspath(path)
+
+
+def _is_within(path: str, base: str) -> bool:
+    norm_path = os.path.abspath(path)
+    norm_base = os.path.abspath(base)
+    if norm_path == norm_base:
+        return True
+    prefix = norm_base if norm_base.endswith(os.sep) else (norm_base + os.sep)
+    return norm_path.startswith(prefix)
+
+
+def _parse_env_paths(var_name: str) -> list[str]:
+    raw = os.environ.get(var_name, "").strip()
+    if not raw:
+        return []
+    out: list[str] = []
+    for item in raw.split(os.pathsep):
+        cleaned = item.strip()
+        if cleaned:
+            out.append(os.path.abspath(os.path.expanduser(cleaned)))
+    return out
+
+
+def default_scan_roots(fallback: str = DEFAULT_MOUNT) -> list[str]:
+    """Return existing generic scan roots ($HOME, /tmp, /var/log, /var/cache), deduplicated."""
+    candidates: list[str] = []
+    env_home = os.environ.get("HOME", "").strip()
+    home_dir = env_home if env_home else os.path.expanduser("~")
+    if home_dir and home_dir != "~":
+        candidates.append(home_dir)
+    candidates.extend(("/tmp", "/var/log", "/var/cache"))
+
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in candidates:
+        abs_path = os.path.abspath(raw)
+        if not os.path.isdir(abs_path):
+            continue
+        canon = _canonical_path(abs_path)
+        if canon in seen:
+            continue
+        seen.add(canon)
+        out.append(abs_path)
+    return out if out else [os.path.abspath(fallback)]
+
+
+def _normalize_scan_roots(raw_roots: Sequence[str]) -> list[str]:
+    """Deduplicate scan roots and drop nested roots already covered by a parent root."""
+    unique: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for raw in raw_roots:
+        abs_path = os.path.abspath(os.path.expanduser(raw))
+        if not os.path.exists(abs_path):
+            raise FileNotFoundError(f"scan root does not exist: {abs_path}")
+        if not os.path.isdir(abs_path):
+            raise NotADirectoryError(f"scan root is not a directory: {abs_path}")
+        canon = _canonical_path(abs_path)
+        if canon in seen:
+            continue
+        seen.add(canon)
+        unique.append((abs_path, canon))
+
+    # Process shorter canonical paths first so nested roots are skipped without double counting.
+    ordered = sorted(unique, key=lambda pair: (len(_split_parts(pair[1])), pair[1], pair[0]))
+    accepted: list[tuple[str, str]] = []
+    for abs_path, canon in ordered:
+        if any(_is_within(canon, parent_canon) for _, parent_canon in accepted):
+            continue
+        accepted.append((abs_path, canon))
+    return [abs_path for abs_path, _ in accepted]
+
+
+def _is_protected_filename(name: str) -> tuple[str, str, str] | None:
+    lower = name.lower()
+    if lower.endswith(_PROTECTED_DB_SUFFIXES):
+        return (
+            "sqlite_databases",
+            "SQLite/DB files",
+            "Live or archival database files; never delete directly",
+        )
+    if (
+        lower in _PROTECTED_CRED_NAMES
+        or lower.endswith(_PROTECTED_CRED_SUFFIXES)
+        or lower.startswith(("id_rsa.", "id_ed25519.", "id_ecdsa."))
+    ):
+        return (
+            "credentials_auth",
+            "SSH/auth credentials",
+            "Credentials or private keys; never delete",
+        )
+    return None
+
+
+def classify_path(
+    entry_path: str,
+    scan_root: str,
+    is_file: bool = False,
+    git_repo_roots: frozenset[str] | set[str] | None = None,
+    protected_dirs: Sequence[str] | None = None,
+    archive_dirs: Sequence[str] | None = None,
+) -> tuple[str, str, str, str, str] | None:
+    """Classify a path into (bucket_id, label, safety, bucket_root_path, note).
+
+    Precedence: PROTECTED > SAFE_ARCHIVE > SAFE_CACHE > REVIEW_ONLY.
+    Returns None when unclassified.
+    """
+    norm_root = os.path.abspath(scan_root)
+    norm_path = os.path.abspath(entry_path)
+    try:
+        rel = os.path.relpath(norm_path, norm_root)
+    except ValueError:
+        rel = norm_path
+    rel_parts: tuple[str, ...] = () if rel == "." else _split_parts(rel)
+    abs_parts = _split_parts(norm_path)
+    root_parts = _split_parts(norm_root)
+
+    # 1. File-level PROTECTED checks (apply anywhere, including inside cache/tmp).
+    if is_file and abs_parts:
+        prot_file = _is_protected_filename(abs_parts[-1])
+        if prot_file is not None:
+            bid, label, note = prot_file
+            return (bid, label, SAFETY_PROTECTED, os.path.dirname(norm_path), note)
+
+    # 2. Path-level PROTECTED checks (always win over archive/cache/review rules).
+    for pdir in protected_dirs or ():
+        if _is_within(norm_path, pdir):
+            return (
+                "configured_protected",
+                "Configured protected dirs",
+                SAFETY_PROTECTED,
+                os.path.abspath(pdir),
+                "Protected via DISK_AUDIT_PROTECTED_DIRS; never delete",
+            )
+
+    for cred_dir, label in (
+        (".ssh", "SSH credentials (.ssh)"),
+        (".gnupg", "GPG keyring (.gnupg)"),
+        (".aws", "AWS credentials (.aws)"),
+        (".kube", "Kubernetes config (.kube)"),
+    ):
+        idx = _find_subseq(rel_parts, (cred_dir,))
+        if idx != -1:
+            broot = _join_root_parts(norm_root, rel_parts[:idx + 1])
+            return (
+                "credentials_auth",
+                label,
+                SAFETY_PROTECTED,
+                broot,
+                "Protected auth/credential directory; never delete",
+            )
+
+    idx = _find_subseq(rel_parts, (".config", "gh"))
+    if idx != -1:
+        broot = _join_root_parts(norm_root, rel_parts[:idx + 2])
+        return (
+            "credentials_auth",
+            "GitHub CLI auth (.config/gh)",
+            SAFETY_PROTECTED,
+            broot,
+            "Protected CLI authentication directory; never delete",
+        )
+
+    for db_seq in (("deployment", "data"), ("deployments", "data")):
+        idx = _find_subseq(rel_parts, db_seq)
+        if idx != -1:
+            broot = _join_root_parts(norm_root, rel_parts[:idx + len(db_seq)])
+            return (
+                "sqlite_databases",
+                "deployment/data",
+                SAFETY_PROTECTED,
+                broot,
+                "Protected live deployment data directory; never delete",
+            )
+
+    idx = _find_subseq(rel_parts, (".git",))
+    if idx != -1:
+        repo_root = _join_root_parts(norm_root, rel_parts[:idx])
+        return (
+            "git_worktrees",
+            "Git working trees",
+            SAFETY_PROTECTED,
+            repo_root,
+            "Protected git repository metadata/worktree; inspect with git status before changes",
+        )
+
+    if git_repo_roots:
+        cur = norm_path if not is_file else os.path.dirname(norm_path)
+        while _is_within(cur, norm_root):
+            if cur in git_repo_roots:
+                return (
+                    "git_worktrees",
+                    "Git working trees",
+                    SAFETY_PROTECTED,
+                    cur,
+                    "Contains .git directory; inspect with git status --short before changes",
+                )
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                break
+            cur = parent
+
+    # 3. SAFE_ARCHIVE checks (explicitly configured via DISK_AUDIT_ARCHIVE_DIRS).
+    for adir in archive_dirs or ():
+        if _is_within(norm_path, adir):
+            return (
+                "configured_archive",
+                "Configured archive dirs",
+                SAFETY_SAFE_ARCHIVE,
+                os.path.abspath(adir),
+                "Historical archive directory (DISK_AUDIT_ARCHIVE_DIRS); verify checksums before offloading",
+            )
+
+    # 4. SAFE_CACHE checks (specific ~/.cache/<tool> and ~/.npm before generic .cache).
+    idx = _find_subseq(rel_parts, (".cache",))
+    if idx != -1:
+        if idx + 1 < len(rel_parts):
+            sub = rel_parts[idx + 1]
+            rule = _CACHE_SUBDIR_RULES.get(sub)
+            broot = _join_root_parts(norm_root, rel_parts[:idx + 2])
+            if rule is not None:
+                bid, label, safety, note = rule
+                return (bid, label, safety, broot, note)
+        broot = _join_root_parts(norm_root, rel_parts[:idx + 1])
+        return (
+            "cache_other",
+            "~/.cache (other)",
+            SAFETY_SAFE_CACHE,
+            broot,
+            "User cache directory; inspect subdirectories before clearing",
+        )
+
+    idx = _find_subseq(rel_parts, (".npm",))
+    if idx != -1:
+        broot = _join_root_parts(norm_root, rel_parts[:idx + 1])
+        return (
+            "cache_npm",
+            "~/.npm",
+            SAFETY_SAFE_CACHE,
+            broot,
+            "npm cache directory; verify with npm cache verify",
+        )
+
+    # 5. REVIEW_ONLY checks.
+    idx = _find_subseq(rel_parts, ("node_modules",))
+    if idx != -1:
+        broot = _join_root_parts(norm_root, rel_parts[:idx + 1])
+        return (
+            "node_modules",
+            "node_modules",
+            SAFETY_REVIEW_ONLY,
+            broot,
+            "Dependency install tree; confirm project inactive and lockfile present before cleanup",
+        )
+
+    # Match standard system directories against relative parts (covers / and synthetic trees)
+    # and against absolute parts when scanning that system directory directly.
+    for seq, bid, label, note in _SYSTEM_DIR_RULES:
+        if len(rel_parts) >= len(seq) and rel_parts[:len(seq)] == seq:
+            broot = _join_root_parts(norm_root, seq)
+            return (bid, label, SAFETY_REVIEW_ONLY, broot, note)
+        if root_parts == seq or (len(seq) >= 2 and root_parts[:len(seq)] == seq):
+            broot = os.path.join(DEFAULT_MOUNT, *seq)
+            return (bid, label, SAFETY_REVIEW_ONLY, broot, note)
+
+    return None
+
+
+def _compute_disk_info(
+    mount: str,
+    warn_pct: float,
+    crit_pct: float,
+    pct_mode: str,
+) -> tuple[dict[str, Any], str]:
+    usage = shutil.disk_usage(mount)
+    used_pct = (usage.used / usage.total * 100.0) if usage.total > 0 else 0.0
+    non_priv_total = usage.used + usage.free
+    df_used_pct = (usage.used / non_priv_total * 100.0) if non_priv_total > 0 else 0.0
+    effective_pct = df_used_pct if pct_mode == "df" else used_pct
+
+    if effective_pct >= crit_pct:
+        status = "CRIT"
+    elif effective_pct >= warn_pct:
+        status = "WARN"
+    else:
+        status = "OK"
+
+    disk = {
+        "total_bytes": usage.total,
+        "used_bytes": usage.used,
+        "free_bytes": usage.free,
+        "total_gb": round(usage.total / _GB, 2),
+        "used_gb": round(usage.used / _GB, 2),
+        "free_gb": round(usage.free / _GB, 2),
+        "total_gib": round(usage.total / _GIB, 2),
+        "used_gib": round(usage.used / _GIB, 2),
+        "free_gib": round(usage.free / _GIB, 2),
+        "used_pct": round(effective_pct, 2),
+        "df_used_pct": round(df_used_pct, 2),
+        "total_used_pct": round(used_pct, 2),
+        "pct_mode": pct_mode,
+        "warn_pct": warn_pct,
+        "crit_pct": crit_pct,
+    }
+    return disk, status
+
+
+def _build_commands_for_bucket(bucket: dict[str, Any], scan_roots: Sequence[str]) -> tuple[str, list[str]]:
+    bid = bucket["id"]
+    safety = bucket["safety"]
+    path = bucket["path"]
+    qpath = shlex.quote(path)
+    qroots = " ".join(shlex.quote(r) for r in scan_roots)
+
+    if safety == SAFETY_PROTECTED:
+        return (
+            f"Do NOT delete {bucket['label']}; protected live/state/credential/database/git path.",
+            [],
+        )
+    if bid == "configured_archive":
+        return (
+            "Inspect archive subdirectories and verify checksums before offloading older bundles.",
+            [f"du -sh {qpath}/* 2>/dev/null | sort -hr | sed -n '1,20p'"],
+        )
+    if bid == "cache_pip":
+        return (
+            "Inspect pip cache metadata and size (read-only).",
+            [
+                "pip cache info",
+                f"du -sh {qpath} 2>/dev/null",
+            ],
+        )
+    if bid == "cache_npm":
+        return (
+            "Verify npm cache integrity and inspect cache size (non-destructive).",
+            [
+                "npm cache verify",
+                f"du -sh {qpath} 2>/dev/null",
+            ],
+        )
+    if bid == "cache_uv":
+        return (
+            "Inspect uv cache location and top entries (read-only).",
+            [
+                "uv cache dir 2>/dev/null || true",
+                f"du -sh {qpath}/* 2>/dev/null | sort -hr | sed -n '1,20p'",
+            ],
+        )
+    if bid == "cache_pnpm":
+        return (
+            "Inspect pnpm store path and largest entries (read-only).",
+            [
+                "pnpm store path 2>/dev/null || true",
+                f"du -sh {qpath}/* 2>/dev/null | sort -hr | sed -n '1,20p'",
+            ],
+        )
+    if bid == "cache_yarn":
+        return (
+            "Inspect Yarn cache directory and top entries (read-only).",
+            [
+                "yarn cache dir 2>/dev/null || true",
+                f"du -sh {qpath}/* 2>/dev/null | sort -hr | sed -n '1,20p'",
+            ],
+        )
+    if bid in (
+        "cache_huggingface",
+        "cache_playwright",
+        "cache_electron",
+        "cache_electron_builder",
+        "cache_torch",
+        "cache_nvidia",
+        "cache_thumbnails",
+        "cache_fontconfig",
+        "cache_chrome_headless",
+        "cache_chrome",
+        "cache_gh",
+        "cache_other",
+    ):
+        return (
+            f"Inspect {bucket['label']} entries before deciding to prune regenerable caches.",
+            [f"du -sh {qpath}/* 2>/dev/null | sort -hr | sed -n '1,20p'"],
+        )
+    if bid == "node_modules":
+        return (
+            "List largest node_modules directories outside protected paths (confirm project idle & lockfile exists).",
+            [
+                f"find {qroots} -xdev -name node_modules -type d -prune -exec du -sh {{}} + 2>/dev/null | sort -hr | sed -n '1,20p'",
+            ],
+        )
+    if bid == "tmp_dirs":
+        return (
+            f"List stale top-level entries in {bucket['label']} older than 7 days (inspection only).",
+            [f"find {qpath} -maxdepth 1 -mindepth 1 -mtime +7 -ls 2>/dev/null | sed -n '1,40p'"],
+        )
+    if bid == "var_log":
+        return (
+            "Check journald and /var/log usage (read-only).",
+            [
+                "journalctl --disk-usage 2>/dev/null || true",
+                f"du -sh {qpath}/* 2>/dev/null | sort -hr | sed -n '1,20p'",
+            ],
+        )
+    if bid == "var_cache":
+        return (
+            "Inspect /var/cache subdirectories and simulate apt cache cleanup (read-only).",
+            [
+                f"du -sh {qpath}/* 2>/dev/null | sort -hr | sed -n '1,20p'",
+                "apt-get -s clean 2>/dev/null || true",
+            ],
+        )
+    if bid == "var_lib_containers":
+        return (
+            "Inspect container/snap disk usage with native read-only commands.",
+            [
+                "docker system df 2>/dev/null || true",
+                "snap list --all 2>/dev/null || true",
+            ],
+        )
+    return (
+        f"Inspect {bucket['label']} usage before taking manual action.",
+        [f"du -sh {qpath}/* 2>/dev/null | sort -hr | sed -n '1,20p'"],
+    )
+
+
+def _record_error(
+    exc: OSError,
+    path: str,
+    perm_errors: list[str],
+    other_errors: list[str],
+    counts: dict[str, int],
+) -> None:
+    if isinstance(exc, PermissionError) or exc.errno in (errno.EACCES, errno.EPERM):
+        counts["permission_errors"] += 1
+        if len(perm_errors) < _MAX_ERROR_SAMPLES:
+            perm_errors.append(f"{path}: {exc.strerror or type(exc).__name__}")
+    else:
+        counts["other_errors"] += 1
+        if len(other_errors) < _MAX_ERROR_SAMPLES:
+            other_errors.append(f"{path}: {type(exc).__name__}: {exc.strerror or exc}")
+
+
+_AGGREGATED_BUCKET_IDS = frozenset({
+    "sqlite_databases",
+    "credentials_auth",
+    "git_worktrees",
+    "node_modules",
+    "configured_protected",
+    "configured_archive",
+})
+
+
+def _add_bucket_usage(
+    buckets: dict[str, dict[str, Any]],
+    classification: tuple[str, str, str, str, str],
+    size_bytes: int,
+    file_count: int,
+    sample_path: str,
+) -> None:
+    bid, label, safety, broot, note = classification
+    rec = buckets.get(bid)
+    if rec is None:
+        rec = {
+            "id": bid,
+            "label": label,
+            "safety": safety,
+            "path": broot,
+            "bytes": 0,
+            "files": 0,
+            "sample_paths": [],
+            "note": note,
+            "_root_bytes": {},
+        }
+        buckets[bid] = rec
+    rec["bytes"] += size_bytes
+    rec["files"] += file_count
+    root_bytes: dict[str, int] = rec["_root_bytes"]
+    root_bytes[broot] = root_bytes.get(broot, 0) + size_bytes
+    if bid not in _AGGREGATED_BUCKET_IDS:
+        if len(broot) < len(rec["path"]):
+            rec["path"] = broot
+        samples = rec["sample_paths"]
+        if len(samples) < _MAX_SAMPLE_PATHS and sample_path not in samples:
+            samples.append(sample_path)
+
+
+def audit_disk_usage(
+    mount: str | None = None,
+    root: str | None = None,
+    roots: Sequence[str] | None = None,
+    warn_pct: float = DEFAULT_WARN_PCT,
+    crit_pct: float = DEFAULT_CRIT_PCT,
+    pct_mode: str = DEFAULT_PCT_MODE,
+    top: int = DEFAULT_TOP,
+    max_depth: int = DEFAULT_MAX_DEPTH,
+    min_mb: float = DEFAULT_MIN_MB,
+    timeout_sec: float = DEFAULT_TIMEOUT_SEC,
+    include_plan: bool = False,
+    protected_dirs: Sequence[str] | None = None,
+    archive_dirs: Sequence[str] | None = None,
+    monotonic_fn: Callable[[], float] | None = None,
+) -> dict[str, Any]:
+    warn_val = _validate_nonneg_finite_float("warn_pct", warn_pct)
+    crit_val = _validate_nonneg_finite_float("crit_pct", crit_pct)
+    if not (0.0 <= warn_val <= crit_val <= 100.0):
+        raise ValueError(
+            f"invalid thresholds: require 0 <= warn_pct ({warn_val}) <= crit_pct ({crit_val}) <= 100"
+        )
+    if pct_mode not in VALID_PCT_MODES:
+        raise ValueError(f"invalid pct_mode: {pct_mode!r} (expected one of {VALID_PCT_MODES})")
+    top_val = _validate_nonneg_int("top", top)
+    max_depth_val = _validate_positive_int("max_depth", max_depth)
+    min_mb_val = _validate_nonneg_finite_float("min_mb", min_mb)
+    timeout_val = _validate_nonneg_finite_float("timeout_sec", timeout_sec)
+    if monotonic_fn is not None and not callable(monotonic_fn):
+        raise ValueError(f"monotonic_fn must be callable or None (got {monotonic_fn!r})")
+    mono = time.monotonic if monotonic_fn is None else monotonic_fn
+
+    explicit_roots: list[str] = []
+    if root is not None:
+        explicit_roots.append(root)
+    if roots:
+        explicit_roots.extend(roots)
+
+    env_mount = os.environ.get("DISK_AUDIT_MOUNT", "").strip() or None
+    env_roots = _parse_env_paths("DISK_AUDIT_ROOTS")
+    if not env_roots:
+        env_single = os.environ.get("DISK_AUDIT_ROOT", "").strip() or os.environ.get("DISK_AUDIT_PATH", "").strip()
+        if env_single:
+            env_roots = [os.path.abspath(os.path.expanduser(env_single))]
+
+    if mount is not None:
+        effective_mount = os.path.abspath(os.path.expanduser(mount))
+    elif env_mount is not None:
+        effective_mount = os.path.abspath(os.path.expanduser(env_mount))
+    elif len(explicit_roots) == 1:
+        effective_mount = os.path.abspath(os.path.expanduser(explicit_roots[0]))
+    elif not explicit_roots and len(env_roots) == 1:
+        effective_mount = env_roots[0]
+    else:
+        effective_mount = DEFAULT_MOUNT
+
+    if explicit_roots:
+        raw_scan_roots = explicit_roots
+    elif env_roots:
+        raw_scan_roots = env_roots
+    elif mount is not None or env_mount is not None:
+        raw_scan_roots = [effective_mount]
+    else:
+        raw_scan_roots = default_scan_roots(fallback=effective_mount)
+
+    scan_roots = _normalize_scan_roots(raw_scan_roots)
+    if not os.path.exists(effective_mount):
+        raise FileNotFoundError(f"mount does not exist: {effective_mount}")
+
+    eff_protected = (
+        [os.path.abspath(os.path.expanduser(p)) for p in protected_dirs]
+        if protected_dirs is not None
+        else _parse_env_paths("DISK_AUDIT_PROTECTED_DIRS")
+    )
+    eff_archive = (
+        [os.path.abspath(os.path.expanduser(p)) for p in archive_dirs]
+        if archive_dirs is not None
+        else _parse_env_paths("DISK_AUDIT_ARCHIVE_DIRS")
+    )
+
+    start_mono = float(mono())
+    deadline = (start_mono + timeout_val) if timeout_val > 0.0 else None
+
+    disk_info, status = _compute_disk_info(effective_mount, warn_val, crit_val, pct_mode)
+
+    min_bytes = int(min_mb_val * _MIB)
+    counts = {
+        "dirs_scanned": 0,
+        "files_scanned": 0,
+        "bytes_scanned": 0,
+        "symlinks_skipped": 0,
+        "cross_fs_skipped": 0,
+        "hardlinks_deduped": 0,
+        "permission_errors": 0,
+        "other_errors": 0,
+    }
+    perm_error_samples: list[str] = []
+    other_error_samples: list[str] = []
+    cross_fs_mounts: list[str] = []
+    seen_inodes: set[tuple[int, int]] = set()
+    # dir_path -> [depth, bytes, files, owning_root]
+    dir_stats: dict[str, list[Any]] = {}
+    buckets_map: dict[str, dict[str, Any]] = {}
+    git_repo_roots: set[str] = set()
+    timed_out = False
+    pending_dirs = 0
+
+    # BFS keeps top-level directories balanced if the soft deadline triggers.
+    queue: collections.deque[tuple[str, str, int, tuple[str, ...], int]] = collections.deque()
+    for sr in scan_roots:
+        try:
+            root_dev = os.stat(sr).st_dev
+        except OSError as exc:
+            _record_error(exc, sr, perm_error_samples, other_error_samples, counts)
+            continue
+        queue.append((sr, sr, 0, (), root_dev))
+
+    while queue:
+        if deadline is not None and float(mono()) >= deadline:
+            timed_out = True
+            pending_dirs = len(queue)
+            break
+        sr, current, depth, ancestors, root_dev = queue.popleft()
+        counts["dirs_scanned"] += 1
+        entries_seen = 0
+        # Detect .git before iterating siblings so scandir order cannot miss worktree files.
+        if os.path.lexists(os.path.join(current, ".git")):
+            git_repo_roots.add(current)
+        try:
+            with os.scandir(current) as it:
+                for entry in it:
+                    entries_seen += 1
+                    if (
+                        deadline is not None
+                        and (entries_seen % _BUDGET_CHECK_INTERVAL) == 0
+                        and float(mono()) >= deadline
+                    ):
+                        timed_out = True
+                        pending_dirs = len(queue) + 1
+                        break
+                    try:
+                        if entry.is_symlink():
+                            counts["symlinks_skipped"] += 1
+                            continue
+                        if entry.name == ".git":
+                            git_repo_roots.add(current)
+                        if entry.is_dir(follow_symlinks=False):
+                            st = entry.stat(follow_symlinks=False)
+                            if st.st_dev != root_dev:
+                                counts["cross_fs_skipped"] += 1
+                                if len(cross_fs_mounts) < _MAX_CROSS_FS_SAMPLES:
+                                    cross_fs_mounts.append(entry.path)
+                                continue
+                            child_depth = depth + 1
+                            child_path = entry.path
+                            if child_depth <= max_depth_val:
+                                dir_stats[child_path] = [child_depth, 0, 0, sr]
+                                child_ancestors = ancestors + (child_path,)
+                            else:
+                                child_ancestors = ancestors
+                            queue.append((sr, child_path, child_depth, child_ancestors, root_dev))
+                        elif entry.is_file(follow_symlinks=False):
+                            st = entry.stat(follow_symlinks=False)
+                            if st.st_dev != root_dev:
+                                counts["cross_fs_skipped"] += 1
+                                if len(cross_fs_mounts) < _MAX_CROSS_FS_SAMPLES:
+                                    cross_fs_mounts.append(entry.path)
+                                continue
+                            if st.st_nlink > 1:
+                                inode_key = (st.st_dev, st.st_ino)
+                                if inode_key in seen_inodes:
+                                    counts["hardlinks_deduped"] += 1
+                                    continue
+                                seen_inodes.add(inode_key)
+                            sz = st.st_size
+                            counts["files_scanned"] += 1
+                            counts["bytes_scanned"] += sz
+                            for anc_path in ancestors:
+                                acc = dir_stats[anc_path]
+                                acc[1] += sz
+                                acc[2] += 1
+                            cls = classify_path(
+                                entry.path,
+                                sr,
+                                is_file=True,
+                                git_repo_roots=git_repo_roots,
+                                protected_dirs=eff_protected,
+                                archive_dirs=eff_archive,
+                            )
+                            if cls is not None:
+                                _add_bucket_usage(buckets_map, cls, sz, 1, entry.path)
+                    except OSError as exc:
+                        _record_error(exc, entry.path, perm_error_samples, other_error_samples, counts)
+        except OSError as exc:
+            _record_error(exc, current, perm_error_samples, other_error_samples, counts)
+        if timed_out:
+            break
+
+    # Finalize buckets sorted by descending bytes, then safety tag order, then id.
+    buckets_list: list[dict[str, Any]] = []
+    bucket_totals: dict[str, int] = {k: 0 for k in SAFETY_ORDER}
+    classified_bytes = 0
+    for rec in buckets_map.values():
+        root_bytes: dict[str, int] = rec.pop("_root_bytes", {})
+        if rec["bytes"] <= 0 and rec["files"] <= 0:
+            continue
+        if rec["id"] in _AGGREGATED_BUCKET_IDS and root_bytes:
+            ranked_roots = sorted(root_bytes.items(), key=lambda kv: (-kv[1], kv[0]))
+            rec["path"] = ranked_roots[0][0]
+            rec["sample_paths"] = [p for p, _ in ranked_roots[:_MAX_SAMPLE_PATHS]]
+        rec["mb"] = round(rec["bytes"] / _MIB, 2)
+        buckets_list.append(rec)
+        bucket_totals[rec["safety"]] += rec["bytes"]
+        classified_bytes += rec["bytes"]
+    buckets_list.sort(key=lambda b: (-b["bytes"], b["safety"], b["id"]))
+    unclassified = max(0, counts["bytes_scanned"] - classified_bytes)
+    bucket_totals[SAFETY_UNCLASSIFIED] = unclassified
+
+    # Build top_dirs filtered by --min-mb and capped at --top.
+    top_dir_rows: list[dict[str, Any]] = []
+    for dpath, (ddepth, dbytes, dfiles, sr) in dir_stats.items():
+        if dbytes < min_bytes:
+            continue
+        cls = classify_path(
+            dpath,
+            sr,
+            is_file=False,
+            git_repo_roots=git_repo_roots,
+            protected_dirs=eff_protected,
+            archive_dirs=eff_archive,
+        )
+        if cls is not None:
+            bid = cls[0]
+            safety = cls[2]
+        else:
+            bid = None
+            safety = SAFETY_UNCLASSIFIED
+        top_dir_rows.append({
+            "path": dpath,
+            "depth": ddepth,
+            "bytes": dbytes,
+            "mb": round(dbytes / _MIB, 2),
+            "files": dfiles,
+            "safety": safety,
+            "bucket_id": bid,
+        })
+    top_dir_rows.sort(key=lambda d: (-d["bytes"], d["path"]))
+    top_dirs = top_dir_rows[:top_val]
+
+    # Build recommendations (never emit destructive commands; empty commands for PROTECTED).
+    recommendations: list[dict[str, Any]] = []
+    plan_lines: list[str] = []
+    for b in buckets_list:
+        summary, commands = _build_commands_for_bucket(b, scan_roots)
+        recommendations.append({
+            "bucket_id": b["id"],
+            "label": b["label"],
+            "safety": b["safety"],
+            "path": b["path"],
+            "bytes": b["bytes"],
+            "mb": b["mb"],
+            "summary": summary,
+            "commands": commands,
+        })
+        plan_lines.append(f"# [{b['safety']}] {b['label']} ({format_bytes(b['bytes'])}) — {summary}")
+        for cmd in commands:
+            plan_lines.append(cmd)
+
+    elapsed_ms = int(round(max(0.0, float(mono()) - start_mono) * 1000.0))
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "read_only": True,
+        "mount": effective_mount,
+        "scan_root": scan_roots[0] if len(scan_roots) == 1 else None,
+        "scan_roots": scan_roots,
+        "disk": disk_info,
+        "status": status,
+        "limits": {
+            "top": top_val,
+            "max_depth": max_depth_val,
+            "min_mb": min_mb_val,
+            "timeout_sec": timeout_val,
+        },
+        "scan": {
+            "timed_out": timed_out,
+            "pending_dirs": pending_dirs,
+            "dirs_scanned": counts["dirs_scanned"],
+            "files_scanned": counts["files_scanned"],
+            "bytes_scanned": counts["bytes_scanned"],
+            "symlinks_skipped": counts["symlinks_skipped"],
+            "cross_fs_skipped": counts["cross_fs_skipped"],
+            "cross_fs_mounts": cross_fs_mounts,
+            "hardlinks_deduped": counts["hardlinks_deduped"],
+        },
+        "buckets": buckets_list,
+        "bucket_totals": bucket_totals,
+        "top_dirs": top_dirs,
+        "recommendations": recommendations,
+        "plan_requested": bool(include_plan),
+        "plan": plan_lines,
+        "permission_errors": counts["permission_errors"],
+        "permission_error_samples": perm_error_samples,
+        "other_errors": counts["other_errors"],
+        "other_error_samples": other_error_samples,
+        "elapsed_ms": elapsed_ms,
+    }
+
+
+def _exit_code_for_status(status: str) -> int:
+    if status == "OK":
+        return 0
+    if status == "WARN":
+        return 1
+    return 2
+
+
+def _print_text(data: dict[str, Any], show_plan: bool) -> None:
+    d = data["disk"]
+    s = data["scan"]
+    roots_disp = data["scan_root"] if data["scan_root"] is not None else ",".join(data["scan_roots"])
+    print(
+        f"disk-audit [{data['status']}] mount={data['mount']} scan_root={roots_disp} "
+        f"(read-only, elapsed={data['elapsed_ms']}ms)"
+    )
+    pct_note = f"used={d['used_pct']:.2f}%"
+    if d["pct_mode"] == "df" and abs(d["df_used_pct"] - d["total_used_pct"]) >= 0.01:
+        pct_note = f"df_used={d['df_used_pct']:.2f}% (raw_total={d['total_used_pct']:.2f}%)"
+    print(
+        f"  disk: total={format_bytes(d['total_bytes'])} used={format_bytes(d['used_bytes'])} "
+        f"free={format_bytes(d['free_bytes'])} {pct_note} "
+        f"warn={d['warn_pct']:g}% crit={d['crit_pct']:g}% mode={d['pct_mode']}"
+    )
+    print(
+        f"  scan: dirs={s['dirs_scanned']} files={s['files_scanned']} "
+        f"bytes={format_bytes(s['bytes_scanned'])} symlinks_skipped={s['symlinks_skipped']} "
+        f"cross_fs_skipped={s['cross_fs_skipped']} hardlinks_deduped={s['hardlinks_deduped']} "
+        f"permission_errors={data['permission_errors']} timed_out={s['timed_out']}"
+    )
+    if s["timed_out"]:
+        print(f"  note: soft deadline reached (pending_dirs={s['pending_dirs']}); results are partial")
+
+    print("\nBuckets:")
+    if not data["buckets"]:
+        print("  (none matched)")
+    else:
+        for b in data["buckets"]:
+            print(
+                f"  [{b['safety']:<12}] {b['label']:<28} {format_bytes(b['bytes']):>11} "
+                f"({b['files']} files)  {b['path']}"
+            )
+
+    print(
+        f"\nTop Directories (depth<={data['limits']['max_depth']}, "
+        f"min>={data['limits']['min_mb']:g} MiB, top={data['limits']['top']}):"
+    )
+    if not data["top_dirs"]:
+        print("  (none above threshold)")
+    else:
+        for row in data["top_dirs"]:
+            print(
+                f"  {format_bytes(row['bytes']):>11}  d={row['depth']}  "
+                f"[{row['safety']:<12}]  {row['path']}"
+            )
+
+    if show_plan:
+        print("\nSafe Cleanup & Inspection Plan (read-only / dry-run commands only):")
+        if not data["plan"]:
+            print("  (no bucket recommendations)")
+        else:
+            for line in data["plan"]:
+                print(f"  {line}")
+    elif data["recommendations"]:
+        print("\nRecommendations (use --plan for copy-pasteable dry-run/inspection commands):")
+        for rec in data["recommendations"][:10]:
+            first_cmd = rec["commands"][0] if rec["commands"] else "(protected — do not delete)"
+            print(f"  [{rec['safety']:<12}] {rec['label']}: {first_cmd}")
+
+    if data["permission_error_samples"]:
+        print(f"\nPermission errors ({data['permission_errors']} total, showing up to {len(data['permission_error_samples'])}):")
+        for item in data["permission_error_samples"][:5]:
+            print(f"  - {item}")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        prog="disk-audit",
+        description=(
+            "Read-only single-filesystem disk usage auditor and conservative cleanup planner. "
+            "Never modifies, moves, truncates, or deletes files."
+        ),
+        allow_abbrev=False,
+    )
+    ap.add_argument(
+        "--mount",
+        default=None,
+        help="Target mountpoint for disk_usage (env: DISK_AUDIT_MOUNT; default: single --root or /)",
+    )
+    ap.add_argument(
+        "--root",
+        "--path",
+        dest="roots",
+        action="append",
+        default=None,
+        help=(
+            "Directory tree root to traverse; repeatable "
+            "(env: DISK_AUDIT_ROOTS or DISK_AUDIT_ROOT; default: existing $HOME, /tmp, /var/log, /var/cache)"
+        ),
+    )
+    ap.add_argument("--warn-pct", type=float, default=DEFAULT_WARN_PCT, help="WARN threshold percent (default: 75)")
+    ap.add_argument("--crit-pct", type=float, default=DEFAULT_CRIT_PCT, help="CRIT threshold percent (default: 85)")
+    ap.add_argument(
+        "--pct-mode",
+        choices=VALID_PCT_MODES,
+        default=DEFAULT_PCT_MODE,
+        help="Percentage mode: df (used/(used+free)) or total (used/total) (default: df)",
+    )
+    ap.add_argument("--top", type=int, default=DEFAULT_TOP, help="Max top directories to list (default: 15)")
+    ap.add_argument("--max-depth", type=int, default=DEFAULT_MAX_DEPTH, help="Max depth relative to root for top_dirs (default: 3)")
+    ap.add_argument("--min-mb", type=float, default=DEFAULT_MIN_MB, help="Minimum MiB threshold for top_dirs (default: 50)")
+    ap.add_argument("--timeout-sec", type=float, default=DEFAULT_TIMEOUT_SEC, help="Soft traversal deadline in seconds, 0=none (default: 20)")
+    ap.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+    ap.add_argument("--plan", action="store_true", help="Emit conservative copy-pasteable dry-run/inspection commands")
+    ap.add_argument("--strict-exit", action="store_true", help="Exit 0 on OK, 1 on WARN, 2 on CRIT")
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        data = audit_disk_usage(
+            mount=args.mount,
+            roots=args.roots,
+            warn_pct=args.warn_pct,
+            crit_pct=args.crit_pct,
+            pct_mode=args.pct_mode,
+            top=args.top,
+            max_depth=args.max_depth,
+            min_mb=args.min_mb,
+            timeout_sec=args.timeout_sec,
+            include_plan=args.plan,
+        )
+    except (ValueError, FileNotFoundError, NotADirectoryError, OSError) as exc:
+        print(f"disk-audit error: {exc}", file=sys.stderr)
+        return 2
+
+    if args.as_json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+    else:
+        _print_text(data, show_plan=args.plan)
+    return _exit_code_for_status(data["status"]) if args.strict_exit else 0
+
+
+if __name__ == "__main__":
+    _rc = 0
+    try:
+        try:
+            _rc = main()
+        except SystemExit as _exc:
+            _rc = _exc.code
+        sys.stdout.flush()
+    except BrokenPipeError:
+        _devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(_devnull, sys.stdout.fileno())
+        finally:
+            os.close(_devnull)
+        if _rc in (None, 0):
+            _rc = 0
+    sys.exit(_rc)

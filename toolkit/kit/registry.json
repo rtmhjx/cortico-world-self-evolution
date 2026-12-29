@@ -7,6 +7,13 @@
       "sourceRun": "self-evo-step1",
       "createdAt": "2026-12-12T17:30:00+08:00",
       "smokeTest": "tests/test_kit_and_dispatch.py"
+    },
+    {
+      "name": "disk-audit",
+      "summary": "Read-only single-filesystem disk usage auditor and conservative cleanup planner (--json, --plan, --root/--path, --strict-exit)",
+      "sourceRun": "oss-backport",
+      "createdAt": "2026-12-30T02:00:00+08:00",
+      "smokeTest": "tests/test_disk_audit.py"
     }
   ]
 }

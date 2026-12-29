@@ -1,0 +1,730 @@
+#!/usr/bin/env python3
+"""Offline unit tests for toolkit/kit/scripts/disk-audit (read-only, isolated fixtures)."""
+from __future__ import annotations
+
+import ast
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from collections import namedtuple
+from pathlib import Path
+from unittest import mock
+
+_HERE = Path(__file__).resolve().parent
+TOOLKIT_ROOT = _HERE.parent
+SCRIPT_PATH = TOOLKIT_ROOT / "kit" / "scripts" / "disk-audit"
+KIT_BIN = TOOLKIT_ROOT / "bin" / "kit"
+_FakeUsage = namedtuple("_FakeUsage", ["total", "used", "free"])
+
+
+def _load_mod():
+    loader = importlib.machinery.SourceFileLoader("disk_audit_under_test", str(SCRIPT_PATH))
+    spec = importlib.util.spec_from_loader("disk_audit_under_test", loader)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def _write_sized(path: Path, size: int) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"a" * size)
+
+
+def _clean_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith("DISK_AUDIT_")
+    }
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    if extra:
+        env.update(extra)
+    return env
+
+
+class TestDiskAuditStaticSafety(unittest.TestCase):
+    def test_executable_and_strictly_read_only_ast(self) -> None:
+        self.assertTrue(SCRIPT_PATH.is_file())
+        mode = SCRIPT_PATH.stat().st_mode
+        self.assertTrue(mode & stat.S_IXUSR, "kit/scripts/disk-audit must be executable")
+
+        src = SCRIPT_PATH.read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=str(SCRIPT_PATH))
+
+        forbidden_attrs = frozenset({
+            "write_text",
+            "write_bytes",
+            "unlink",
+            "rmdir",
+            "removedirs",
+            "rename",
+            "replace",
+            "rmtree",
+            "remove",
+            "move",
+            "copy",
+            "copy2",
+            "makedirs",
+            "mkdir",
+            "chmod",
+            "utime",
+            "truncate",
+        })
+        write_modes = ("w", "wb", "a", "ab", "x", "xb", "r+")
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    self.assertNotEqual(alias.name, "subprocess", "disk-audit must not spawn subprocesses")
+            if isinstance(node, ast.ImportFrom):
+                self.assertNotEqual(node.module, "subprocess", "disk-audit must not import subprocess")
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            if isinstance(func, ast.Name) and func.id == "open":
+                if len(node.args) >= 2 and isinstance(node.args[1], ast.Constant):
+                    self.assertNotIn(str(node.args[1].value), write_modes)
+            if isinstance(func, ast.Attribute):
+                if func.attr == "replace" and isinstance(func.value, ast.Name) and func.value.id in ("os", "shutil"):
+                    self.fail(f"forbidden mutating call {func.value.id}.replace")
+                elif func.attr != "replace":
+                    self.assertNotIn(func.attr, forbidden_attrs, f"mutating call found: {func.attr}")
+
+        tail = src.split('if __name__ == "__main__":', 1)[1]
+        self.assertIn("BrokenPipeError", tail)
+        self.assertIn("os.devnull", tail)
+
+
+class TestDiskAuditTraversalAndBuckets(unittest.TestCase):
+    def test_synthetic_tree_limits_and_bucket_classification(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="disk-audit-tree-") as td:
+            root = Path(td)
+            user_dir = root / "users" / "sample"
+            archive_dir = user_dir / "archives"
+            protected_dir = user_dir / "live-runtime"
+
+            # SAFE_ARCHIVE (configured via DISK_AUDIT_ARCHIVE_DIRS)
+            _write_sized(archive_dir / "old-run" / "bundle.tar", 3000)
+            # SAFE_CACHE
+            _write_sized(user_dir / ".cache" / "pip" / "wheel.whl", 1200)
+            _write_sized(user_dir / ".cache" / "uv" / "archive.bin", 800)
+            _write_sized(user_dir / ".cache" / "huggingface" / "weights.bin", 900)
+            _write_sized(user_dir / ".cache" / "ms-playwright" / "chrome.bin", 700)
+            _write_sized(user_dir / ".cache" / "npm" / "index.bin", 600)
+            _write_sized(user_dir / ".cache" / "yarn" / "pkg.bin", 350)
+            _write_sized(user_dir / ".cache" / "custom-tool" / "blob.bin", 250)
+            _write_sized(user_dir / ".npm" / "cacache.bin", 150)
+            # REVIEW_ONLY
+            _write_sized(root / "tmp" / "scratch.bin", 1500)
+            _write_sized(root / "var" / "log" / "app.log", 1100)
+            _write_sized(root / "var" / "cache" / "pkg.bin", 650)
+            _write_sized(root / "var" / "backups" / "snap.bak", 450)
+            _write_sized(root / "var" / "lib" / "docker" / "layer.bin", 550)
+            _write_sized(user_dir / ".cache" / "google-chrome" / "cache.bin", 300)
+            _write_sized(user_dir / "app" / "node_modules" / "pkg" / "index.js", 1400)
+            _write_sized(user_dir / "other-app" / "node_modules" / "pkg" / "bundle.js", 400)
+            # PROTECTED (must win precedence even over nested cache/archive/node_modules)
+            _write_sized(protected_dir / ".cache" / "pip" / "live.bin", 2000)
+            _write_sized(user_dir / ".ssh" / "id_ed25519", 300)
+            _write_sized(user_dir / ".config" / "gh" / "hosts.yml", 120)
+            _write_sized(user_dir / "deployment" / "data" / "app.sqlite", 1000)
+            _write_sized(user_dir / "deployment" / "data" / "app.sqlite-wal", 200)
+            _write_sized(root / "tmp" / "stray.db", 250)
+            _write_sized(archive_dir / "credentials.json", 180)
+            # Git worktree (sibling files before/after .git must both be PROTECTED)
+            _write_sized(user_dir / "my-repo" / "aaa_dirty.bin", 1300)
+            _write_sized(user_dir / "my-repo" / ".git" / "HEAD", 20)
+            _write_sized(user_dir / "my-repo" / "zzz_src" / "main.py", 100)
+            # Unclassified small dir
+            _write_sized(root / "misc" / "tiny.txt", 10)
+
+            env = _clean_env({
+                "DISK_AUDIT_PROTECTED_DIRS": str(protected_dir),
+                "DISK_AUDIT_ARCHIVE_DIRS": str(archive_dir),
+            })
+
+            # Symlink pointing outside must never be followed
+            with tempfile.TemporaryDirectory(prefix="disk-audit-outside-") as outside_td:
+                outside = Path(outside_td)
+                _write_sized(outside / "huge.bin", 200_000)
+                os.symlink(outside, user_dir / "link_outside")
+                os.symlink(outside / "huge.bin", root / "tmp" / "link_huge.bin")
+
+                res = subprocess.run(
+                    [
+                        sys.executable,
+                        "-B",
+                        str(SCRIPT_PATH),
+                        "--root",
+                        str(root),
+                        "--min-mb",
+                        "0",
+                        "--top",
+                        "5",
+                        "--max-depth",
+                        "3",
+                        "--json",
+                        "--plan",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=15,
+                )
+
+            self.assertEqual(res.returncode, 0, res.stderr)
+            data = json.loads(res.stdout)
+
+            for key in (
+                "schema_version",
+                "read_only",
+                "mount",
+                "scan_root",
+                "scan_roots",
+                "disk",
+                "status",
+                "limits",
+                "scan",
+                "buckets",
+                "bucket_totals",
+                "top_dirs",
+                "recommendations",
+                "plan_requested",
+                "plan",
+                "permission_errors",
+                "permission_error_samples",
+                "other_errors",
+                "other_error_samples",
+                "elapsed_ms",
+            ):
+                self.assertIn(key, data)
+
+            self.assertEqual(data["schema_version"], 1)
+            self.assertTrue(data["read_only"])
+            self.assertTrue(data["plan_requested"])
+            self.assertEqual(data["mount"], str(root))
+            self.assertEqual(data["scan_root"], str(root))
+            self.assertEqual(data["scan_roots"], [str(root)])
+            self.assertIn(data["status"], ("OK", "WARN", "CRIT"))
+            self.assertEqual(data["permission_errors"], 0)
+            self.assertEqual(data["other_errors"], 0)
+            self.assertIsInstance(data["elapsed_ms"], int)
+            self.assertGreaterEqual(data["elapsed_ms"], 0)
+            self.assertEqual(data["scan"]["symlinks_skipped"], 2)
+            self.assertLess(data["scan"]["bytes_scanned"], 100_000, "symlinks must not leak outside bytes")
+
+            self.assertEqual(len(data["top_dirs"]), 5)
+            for row in data["top_dirs"]:
+                self.assertLessEqual(row["depth"], 3)
+
+            by_id = {b["id"]: b for b in data["buckets"]}
+            self.assertEqual(by_id["configured_archive"]["safety"], "SAFE_ARCHIVE")
+            self.assertEqual(by_id["configured_archive"]["bytes"], 3000)
+
+            for cid, expected_bytes in (
+                ("cache_pip", 1200),
+                ("cache_uv", 800),
+                ("cache_huggingface", 900),
+                ("cache_playwright", 700),
+                ("cache_npm", 750),
+                ("cache_yarn", 350),
+                ("cache_other", 250),
+            ):
+                self.assertEqual(by_id[cid]["safety"], "SAFE_CACHE")
+                self.assertEqual(by_id[cid]["bytes"], expected_bytes)
+
+            self.assertEqual(by_id["tmp_dirs"]["safety"], "REVIEW_ONLY")
+            self.assertEqual(by_id["tmp_dirs"]["bytes"], 1500)
+            self.assertEqual(by_id["var_log"]["safety"], "REVIEW_ONLY")
+            self.assertEqual(by_id["var_log"]["bytes"], 1100)
+            self.assertEqual(by_id["var_cache"]["safety"], "REVIEW_ONLY")
+            self.assertEqual(by_id["var_cache"]["bytes"], 650)
+            self.assertEqual(by_id["var_backups"]["safety"], "REVIEW_ONLY")
+            self.assertEqual(by_id["var_backups"]["bytes"], 450)
+            self.assertEqual(by_id["var_lib_containers"]["safety"], "REVIEW_ONLY")
+            self.assertEqual(by_id["var_lib_containers"]["bytes"], 550)
+            self.assertEqual(by_id["cache_chrome"]["safety"], "REVIEW_ONLY")
+            self.assertEqual(by_id["cache_chrome"]["bytes"], 300)
+            self.assertEqual(by_id["node_modules"]["safety"], "REVIEW_ONLY")
+            self.assertEqual(by_id["node_modules"]["bytes"], 1800)
+            self.assertTrue(by_id["node_modules"]["path"].endswith("/app/node_modules"))
+
+            self.assertEqual(by_id["configured_protected"]["safety"], "PROTECTED")
+            self.assertEqual(by_id["configured_protected"]["bytes"], 2000)
+            self.assertEqual(by_id["credentials_auth"]["safety"], "PROTECTED")
+            self.assertEqual(by_id["credentials_auth"]["bytes"], 600)
+            self.assertEqual(by_id["sqlite_databases"]["safety"], "PROTECTED")
+            self.assertEqual(by_id["sqlite_databases"]["bytes"], 1450)
+            self.assertTrue(by_id["sqlite_databases"]["path"].endswith("/deployment/data"))
+            self.assertEqual(by_id["git_worktrees"]["safety"], "PROTECTED")
+            self.assertEqual(by_id["git_worktrees"]["bytes"], 1420)
+            self.assertTrue(by_id["git_worktrees"]["path"].endswith("/my-repo"))
+
+            # tiny.txt must stay unclassified even though tmpdir resides under /tmp
+            self.assertEqual(data["bucket_totals"]["UNCLASSIFIED"], 10)
+
+            rec_by_id = {r["bucket_id"]: r for r in data["recommendations"]}
+            self.assertIn("pip cache info", rec_by_id["cache_pip"]["commands"])
+            self.assertIn("npm cache verify", rec_by_id["cache_npm"]["commands"])
+            self.assertIn("journalctl --disk-usage 2>/dev/null || true", rec_by_id["var_log"]["commands"])
+            self.assertIn("apt-get -s clean 2>/dev/null || true", rec_by_id["var_cache"]["commands"])
+
+            for rec in data["recommendations"]:
+                if rec["safety"] == "PROTECTED":
+                    self.assertEqual(rec["commands"], [], f"protected bucket must have no commands: {rec}")
+                for cmd in rec["commands"]:
+                    self.assertIsNone(re.search(r"\brm\s+-[a-zA-Z]*r", cmd), f"forbidden rm -r in command: {cmd}")
+                    self.assertNotIn(" -delete", cmd)
+                    self.assertNotIn("truncate ", cmd)
+
+            plan_text = "\n".join(data["plan"])
+            self.assertIsNone(re.search(r"\brm\s+-rf\b", plan_text))
+
+            # Check --min-mb filters out tiny dirs in top_dirs
+            res_min = subprocess.run(
+                [sys.executable, "-B", str(SCRIPT_PATH), "--root", str(root), "--min-mb", "1", "--json"],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=15,
+            )
+            self.assertEqual(res_min.returncode, 0, res_min.stderr)
+            self.assertEqual(json.loads(res_min.stdout)["top_dirs"], [])
+
+            # Check --max-depth 1 only returns depth-1 dirs
+            res_d1 = subprocess.run(
+                [sys.executable, "-B", str(SCRIPT_PATH), "--root", str(root), "--min-mb", "0", "--max-depth", "1", "--json"],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=15,
+            )
+            self.assertEqual(res_d1.returncode, 0, res_d1.stderr)
+            d1_rows = json.loads(res_d1.stdout)["top_dirs"]
+            self.assertTrue(d1_rows)
+            self.assertTrue(all(r["depth"] == 1 for r in d1_rows))
+
+    def test_direct_system_root_and_sibling_prefix_classification(self) -> None:
+        mod = _load_mod()
+        self.assertEqual(mod.classify_path("/var/log/syslog", "/var/log", is_file=True)[0], "var_log")
+        self.assertEqual(mod.classify_path("/var/log/nginx/access.log", "/var/log/nginx", is_file=True)[0], "var_log")
+        self.assertEqual(mod.classify_path("/var/cache/apt/pkg.bin", "/var/cache", is_file=True)[0], "var_cache")
+        self.assertEqual(mod.classify_path("/tmp/stale.bin", "/tmp", is_file=True)[0], "tmp_dirs")
+        self.assertIsNone(mod.classify_path("/tmp/custom-fixture-root/notes.txt", "/tmp/custom-fixture-root", is_file=True))
+        # Sibling directory prefix must not falsely inherit git_repo_roots protection
+        self.assertIsNone(
+            mod.classify_path(
+                "/tmp/custom-fixture-root/repo-other/notes.txt",
+                "/tmp/custom-fixture-root",
+                is_file=True,
+                git_repo_roots={"/tmp/custom-fixture-root/repo"},
+            )
+        )
+
+    def test_path_flag_multi_root_dedup_and_env_overrides(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="disk-audit-multi-") as td:
+            base = Path(td)
+            dir_a = base / "root-a"
+            nested_a = dir_a / "sub"
+            dir_b = base / "root-b"
+            _write_sized(dir_a / ".cache" / "pip" / "a.whl", 500)
+            _write_sized(nested_a / "file.bin", 300)
+            _write_sized(dir_b / "var" / "log" / "b.log", 700)
+
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(SCRIPT_PATH),
+                    "--path",
+                    str(dir_a),
+                    "--path",
+                    str(nested_a),
+                    "--path",
+                    str(dir_b),
+                    "--min-mb",
+                    "0",
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                env=_clean_env(),
+                timeout=15,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            data = json.loads(res.stdout)
+            self.assertIsNone(data["scan_root"])
+            self.assertEqual(sorted(data["scan_roots"]), sorted([str(dir_a), str(dir_b)]))
+            self.assertEqual(data["scan"]["bytes_scanned"], 1500)
+            by_id = {b["id"]: b for b in data["buckets"]}
+            self.assertEqual(by_id["cache_pip"]["bytes"], 500)
+            self.assertEqual(by_id["var_log"]["bytes"], 700)
+
+            env = _clean_env({
+                "DISK_AUDIT_ROOTS": os.pathsep.join([str(dir_a), str(dir_b)]),
+                "DISK_AUDIT_MOUNT": str(base),
+            })
+            res_env = subprocess.run(
+                [sys.executable, "-B", str(SCRIPT_PATH), "--min-mb", "0", "--json"],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=15,
+            )
+            self.assertEqual(res_env.returncode, 0, res_env.stderr)
+            env_data = json.loads(res_env.stdout)
+            self.assertEqual(env_data["mount"], str(base))
+            self.assertEqual(env_data["scan"]["bytes_scanned"], 1500)
+
+    def test_default_scan_roots_portable(self) -> None:
+        mod = _load_mod()
+        with tempfile.TemporaryDirectory(prefix="disk-audit-home-") as td:
+            fake_home = str(Path(td))
+            with mock.patch.dict(os.environ, {"HOME": fake_home}, clear=False):
+                roots = mod.default_scan_roots(fallback=fake_home)
+            self.assertIn(os.path.abspath(fake_home), roots)
+            self.assertEqual(len(roots), len(set(os.path.realpath(r) for r in roots)))
+
+    def test_text_output_and_plan_flag(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="disk-audit-text-") as td:
+            root = Path(td)
+            archive_dir = root / "archives"
+            protected_dir = root / "live-state"
+            _write_sized(archive_dir / "r1" / "data.bin", 2048)
+            _write_sized(protected_dir / "keep.bin", 1024)
+            _write_sized(root / ".cache" / "npm" / "c.bin", 512)
+            env = _clean_env({
+                "DISK_AUDIT_ARCHIVE_DIRS": str(archive_dir),
+                "DISK_AUDIT_PROTECTED_DIRS": str(protected_dir),
+            })
+
+            res_plain = subprocess.run(
+                [sys.executable, "-B", str(SCRIPT_PATH), "--root", str(root), "--min-mb", "0"],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=15,
+            )
+            self.assertEqual(res_plain.returncode, 0, res_plain.stderr)
+            self.assertIn("disk-audit [", res_plain.stdout)
+            self.assertIn("SAFE_ARCHIVE", res_plain.stdout)
+            self.assertIn("SAFE_CACHE", res_plain.stdout)
+            self.assertIn("PROTECTED", res_plain.stdout)
+            self.assertNotIn("Safe Cleanup & Inspection Plan", res_plain.stdout)
+
+            res_plan = subprocess.run(
+                [sys.executable, "-B", str(SCRIPT_PATH), "--root", str(root), "--min-mb", "0", "--plan"],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=15,
+            )
+            self.assertEqual(res_plan.returncode, 0, res_plan.stderr)
+            self.assertIn("Safe Cleanup & Inspection Plan", res_plan.stdout)
+            self.assertIn("npm cache verify", res_plan.stdout)
+            self.assertNotIn("rm -rf", res_plan.stdout)
+
+    def test_cross_fs_boundary_not_traversed(self) -> None:
+        mod = _load_mod()
+        with tempfile.TemporaryDirectory(prefix="disk-audit-xfs-") as td:
+            root = Path(td)
+            _write_sized(root / "keep" / "a.bin", 100)
+            _write_sized(root / "external_mount" / "volume" / "huge.bin", 99999)
+            root_dev = os.stat(root).st_dev
+            orig_scandir = os.scandir
+
+            class _FakeEntry:
+                def __init__(self, real_entry: os.DirEntry[str], fake_dev: int | None):
+                    self._e = real_entry
+                    self._fake_dev = fake_dev
+                    self.name = real_entry.name
+                    self.path = real_entry.path
+
+                def is_symlink(self) -> bool:
+                    return self._e.is_symlink()
+
+                def is_dir(self, follow_symlinks: bool = False) -> bool:
+                    return self._e.is_dir(follow_symlinks=follow_symlinks)
+
+                def is_file(self, follow_symlinks: bool = False) -> bool:
+                    return self._e.is_file(follow_symlinks=follow_symlinks)
+
+                def stat(self, follow_symlinks: bool = False):
+                    st = self._e.stat(follow_symlinks=follow_symlinks)
+                    if self._fake_dev is None:
+                        return st
+                    return type("_FakeStat", (), {
+                        "st_dev": self._fake_dev,
+                        "st_ino": st.st_ino,
+                        "st_nlink": st.st_nlink,
+                        "st_size": st.st_size,
+                    })()
+
+            class _FakeScanCtx:
+                def __init__(self, path: str):
+                    self._ctx = orig_scandir(path)
+
+                def __enter__(self):
+                    it = self._ctx.__enter__()
+                    out = []
+                    for e in it:
+                        fdev = (root_dev + 999) if e.path.endswith("/external_mount/volume") else None
+                        out.append(_FakeEntry(e, fdev))
+                    return iter(out)
+
+                def __exit__(self, exc_type, exc, tb):
+                    return self._ctx.__exit__(exc_type, exc, tb)
+
+            with mock.patch.dict(os.environ, {}, clear=False):
+                with mock.patch.object(mod.os, "scandir", side_effect=lambda p: _FakeScanCtx(str(p))):
+                    data = mod.audit_disk_usage(root=str(root), min_mb=0)
+
+            self.assertEqual(data["scan"]["bytes_scanned"], 100)
+            self.assertEqual(data["scan"]["cross_fs_skipped"], 1)
+            self.assertTrue(any(p.endswith("/external_mount/volume") for p in data["scan"]["cross_fs_mounts"]))
+
+    def test_hardlink_deduplication(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="disk-audit-hlink-") as td:
+            root = Path(td)
+            src = root / "file_a.bin"
+            _write_sized(src, 4096)
+            os.link(src, root / "file_b.bin")
+            res = subprocess.run(
+                [sys.executable, "-B", str(SCRIPT_PATH), "--root", str(root), "--min-mb", "0", "--json"],
+                capture_output=True,
+                text=True,
+                env=_clean_env(),
+                timeout=15,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            data = json.loads(res.stdout)
+            self.assertEqual(data["scan"]["bytes_scanned"], 4096)
+            self.assertEqual(data["scan"]["hardlinks_deduped"], 1)
+
+
+class TestDiskAuditThresholdsAndErrors(unittest.TestCase):
+    def test_warn_crit_thresholds_and_strict_exit_mapping(self) -> None:
+        mod = _load_mod()
+        with tempfile.TemporaryDirectory(prefix="disk-audit-thresh-") as td:
+            root = Path(td)
+            _write_sized(root / "a.bin", 10)
+
+            cases = (
+                (_FakeUsage(1000, 700, 300), "OK", 0),
+                (_FakeUsage(1000, 750, 250), "WARN", 1),
+                (_FakeUsage(1000, 849, 151), "WARN", 1),
+                (_FakeUsage(1000, 850, 150), "CRIT", 2),
+                (_FakeUsage(1000, 950, 50), "CRIT", 2),
+            )
+            for usage, expected_status, expected_rc in cases:
+                with self.subTest(used=usage.used, expected_status=expected_status):
+                    with mock.patch.object(mod.shutil, "disk_usage", return_value=usage):
+                        data = mod.audit_disk_usage(root=str(root), warn_pct=75.0, crit_pct=85.0)
+                        self.assertEqual(data["status"], expected_status)
+                        self.assertEqual(mod._exit_code_for_status(data["status"]), expected_rc)
+
+            usage = os.statvfs(root)
+            used = (usage.f_blocks - usage.f_bfree) * usage.f_frsize
+            free = usage.f_bavail * usage.f_frsize
+            df_pct = (used / (used + free) * 100.0) if (used + free) > 0 else 0.0
+
+            ok_warn = min(100.0, max(df_pct + 5.0, 99.0))
+            ok_crit = min(100.0, max(ok_warn, 100.0))
+            if df_pct < ok_warn:
+                res_ok = subprocess.run(
+                    [sys.executable, "-B", str(SCRIPT_PATH), "--root", str(root), "--warn-pct", f"{ok_warn:.2f}", "--crit-pct", f"{ok_crit:.2f}", "--strict-exit"],
+                    capture_output=True,
+                    text=True,
+                    env=_clean_env(),
+                    timeout=15,
+                )
+                self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+
+            if 1.0 < df_pct < 99.0:
+                res_warn = subprocess.run(
+                    [sys.executable, "-B", str(SCRIPT_PATH), "--root", str(root), "--warn-pct", "0", "--crit-pct", "100", "--strict-exit"],
+                    capture_output=True,
+                    text=True,
+                    env=_clean_env(),
+                    timeout=15,
+                )
+                self.assertEqual(res_warn.returncode, 1, res_warn.stderr)
+                res_warn_default = subprocess.run(
+                    [sys.executable, "-B", str(SCRIPT_PATH), "--root", str(root), "--warn-pct", "0", "--crit-pct", "100"],
+                    capture_output=True,
+                    text=True,
+                    env=_clean_env(),
+                    timeout=15,
+                )
+                self.assertEqual(res_warn_default.returncode, 0, res_warn_default.stderr)
+
+            res_crit = subprocess.run(
+                [sys.executable, "-B", str(SCRIPT_PATH), "--root", str(root), "--warn-pct", "0", "--crit-pct", "0", "--strict-exit"],
+                capture_output=True,
+                text=True,
+                env=_clean_env(),
+                timeout=15,
+            )
+            self.assertEqual(res_crit.returncode, 2, res_crit.stderr)
+
+            res_crit_default = subprocess.run(
+                [sys.executable, "-B", str(SCRIPT_PATH), "--root", str(root), "--warn-pct", "0", "--crit-pct", "0"],
+                capture_output=True,
+                text=True,
+                env=_clean_env(),
+                timeout=15,
+            )
+            self.assertEqual(res_crit_default.returncode, 0, res_crit_default.stderr)
+
+    def test_permission_error_handled_gracefully(self) -> None:
+        mod = _load_mod()
+        with tempfile.TemporaryDirectory(prefix="disk-audit-perm-") as td:
+            root = Path(td)
+            _write_sized(root / "ok" / "file.bin", 512)
+            _write_sized(root / "restricted" / "secret.bin", 256)
+
+            orig_scandir = os.scandir
+
+            def _deny_restricted(path):
+                if str(path).endswith("/restricted"):
+                    raise PermissionError(13, "Permission denied", str(path))
+                return orig_scandir(path)
+
+            with mock.patch.object(mod.os, "scandir", side_effect=_deny_restricted):
+                data = mod.audit_disk_usage(root=str(root), min_mb=0)
+
+            self.assertEqual(data["permission_errors"], 1)
+            self.assertEqual(len(data["permission_error_samples"]), 1)
+            self.assertIn("restricted", data["permission_error_samples"][0])
+            self.assertEqual(data["scan"]["bytes_scanned"], 512)
+
+            if os.geteuid() != 0:
+                locked = root / "chmod_locked"
+                _write_sized(locked / "hidden.bin", 128)
+                os.chmod(locked, 0o000)
+                try:
+                    res = subprocess.run(
+                        [sys.executable, "-B", str(SCRIPT_PATH), "--root", str(root), "--min-mb", "0", "--json"],
+                        capture_output=True,
+                        text=True,
+                        env=_clean_env(),
+                        timeout=15,
+                    )
+                    self.assertEqual(res.returncode, 0, res.stderr)
+                    payload = json.loads(res.stdout)
+                    self.assertGreaterEqual(payload["permission_errors"], 1)
+                    self.assertEqual(payload["scan"]["bytes_scanned"], 512 + 256)
+                finally:
+                    os.chmod(locked, 0o700)
+
+    def test_soft_deadline_sets_timed_out(self) -> None:
+        mod = _load_mod()
+        with tempfile.TemporaryDirectory(prefix="disk-audit-timeout-") as td:
+            root = Path(td)
+            for idx in range(5):
+                _write_sized(root / f"d{idx}" / "f.bin", 100)
+
+            ticks = iter([0.0, 0.0, 10.0, 10.0, 10.0])
+
+            def _fake_mono() -> float:
+                return next(ticks, 10.0)
+
+            data = mod.audit_disk_usage(root=str(root), min_mb=0, timeout_sec=1.0, monotonic_fn=_fake_mono)
+            self.assertTrue(data["scan"]["timed_out"])
+            self.assertGreater(data["scan"]["pending_dirs"], 0)
+
+    def test_ext4_pct_mode_df_vs_total(self) -> None:
+        mod = _load_mod()
+        with tempfile.TemporaryDirectory(prefix="disk-audit-pct-") as td:
+            ext4 = _FakeUsage(total=1000, used=740, free=200)
+            with mock.patch.object(mod.shutil, "disk_usage", return_value=ext4):
+                r_df = mod.audit_disk_usage(root=td, warn_pct=75.0, crit_pct=85.0, pct_mode="df")
+                r_tot = mod.audit_disk_usage(root=td, warn_pct=75.0, crit_pct=85.0, pct_mode="total")
+            self.assertEqual(r_df["disk"]["df_used_pct"], 78.72)
+            self.assertEqual(r_df["status"], "WARN")
+            self.assertEqual(r_tot["disk"]["total_used_pct"], 74.0)
+            self.assertEqual(r_tot["status"], "OK")
+
+    def test_invalid_arguments_exit_two(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="disk-audit-bad-") as td:
+            missing = str(Path(td) / "no-such-dir")
+            not_a_dir = Path(td) / "plain.txt"
+            _write_sized(not_a_dir, 4)
+            for bad_args in (
+                ["--root", missing],
+                ["--path", missing],
+                ["--root", str(not_a_dir)],
+                ["--mount", missing],
+                ["--root", td, "--warn-pct", "90", "--crit-pct", "80"],
+                ["--root", td, "--top", "-1"],
+                ["--root", td, "--max-depth", "0"],
+                ["--root", td, "--min-mb", "-5"],
+                ["--root", td, "--timeout-sec", "-1"],
+                ["--root", td, "--pct-mode", "bogus"],
+                ["--root", td, "--mi"],
+            ):
+                with self.subTest(args=bad_args):
+                    res = subprocess.run(
+                        [sys.executable, "-B", str(SCRIPT_PATH), *bad_args],
+                        capture_output=True,
+                        text=True,
+                        env=_clean_env(),
+                        timeout=15,
+                    )
+                    self.assertEqual(res.returncode, 2, f"expected rc=2 for {bad_args}, got {res.returncode}")
+
+
+class TestDiskAuditKitIntegration(unittest.TestCase):
+    def test_kit_ls_and_help_include_disk_audit(self) -> None:
+        env = _clean_env({"EVO_BIN": str(TOOLKIT_ROOT / "bin" / "__nonexistent_evo__")})
+        res_ls = subprocess.run(
+            [str(KIT_BIN), "ls", "--json"],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=15,
+        )
+        self.assertEqual(res_ls.returncode, 0, res_ls.stderr)
+        payload = json.loads(res_ls.stdout)
+        matches = [s for s in payload["skills"] if s["name"] == "disk-audit"]
+        self.assertEqual(len(matches), 1, f"expected disk-audit in kit ls: {payload}")
+        self.assertTrue(matches[0]["executable"])
+        self.assertEqual(matches[0]["smokeTest"], "tests/test_disk_audit.py")
+
+        res_help = subprocess.run(
+            [str(KIT_BIN), "help", "disk-audit"],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=15,
+        )
+        self.assertEqual(res_help.returncode, 0, res_help.stderr)
+        self.assertIn("disk-audit", res_help.stdout)
+        self.assertIn("--plan", res_help.stdout)
+        self.assertIn("--path", res_help.stdout)
+
+    def test_kit_test_disk_audit_passes(self) -> None:
+        if os.environ.get("DISK_AUDIT_IN_KIT_TEST") == "1":
+            self.skipTest("already running inside kit test disk-audit")
+        env = _clean_env({"DISK_AUDIT_IN_KIT_TEST": "1"})
+        res = subprocess.run(
+            [str(KIT_BIN), "test", "disk-audit"],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=30,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + "\n" + res.stderr)
+        self.assertIn("[PASS] disk-audit", res.stdout)
+        self.assertIn("kit test summary: 1 passed, 0 failed", res.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()
