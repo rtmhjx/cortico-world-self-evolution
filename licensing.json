@@ -1,0 +1,27 @@
+{
+  "baselineCommit": "806aa43120a6a93ed23872a1db93665c14944d6c",
+  "components": [
+    {
+      "name": "cortico-world-self-evolution",
+      "path": "packages/cortico-world-self-evolution",
+      "previousVersion": "3.5.5",
+      "firstVersion": "3.5.6-rc.0",
+      "mitSha256": "612d2caed9755b4fe0258881d4861c71c307e99982787e12619500339055cdb6"
+    },
+    {
+      "name": "cortico-world-peer-stream",
+      "path": "packages/cortico-world-peer-stream",
+      "previousVersion": "3.5.3",
+      "firstVersion": "3.5.4-rc.0",
+      "mitSha256": "612d2caed9755b4fe0258881d4861c71c307e99982787e12619500339055cdb6"
+    },
+    {
+      "name": "cortico-world-dynamic-operator",
+      "path": "packages/cortico-world-dynamic-operator",
+      "previousVersion": "0.1.1",
+      "firstVersion": "0.1.2-rc.0",
+      "mitSha256": "9989e269052de521a5ed843dc4b64f06c5026c400557a35ce041422d3afcdb6b"
+    }
+  ],
+  "rootMitSha256": "612d2caed9755b4fe0258881d4861c71c307e99982787e12619500339055cdb6"
+}

@@ -1,6 +1,6 @@
 {
   "name": "cortico-world-dynamic-operator",
-  "version": "0.1.1",
+  "version": "0.1.2-rc.0",
   "type": "module",
   "description": "Zero-dependency Cortico World API 6 dynamic operator bridge and Experience Card injector for on-demand world mounting, subprocess isolation, and weak-model parity.",
   "main": "./src/world.mjs",
@@ -53,7 +53,8 @@
     "ENV_PROMPT.md",
     "describe.json",
     "LICENSE",
-    "README.md"
+    "README.md",
+    "LICENSES"
   ],
   "scripts": {
     "test": "node --test test/*.test.mjs",
@@ -61,7 +62,7 @@
     "describe:check": "node scripts/gen-describe.mjs --check",
     "prepack": "npm run describe:check"
   },
-  "license": "MIT",
+  "license": "(AGPL-3.0-only OR LicenseRef-rtmhjx-Commercial)",
   "author": "rtmhjx (https://github.com/rtmhjx)",
   "repository": {
     "type": "git",

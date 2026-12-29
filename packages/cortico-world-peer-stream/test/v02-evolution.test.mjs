@@ -622,7 +622,7 @@ describe('v0.2.0 evolution: structured dispatch fields, peer-cli.mjs enhancement
     const describeJson = JSON.parse(readFileSync(new URL('./describe.json', pkgRoot), 'utf8'));
     const envPromptMd = readFileSync(new URL('./ENV_PROMPT.md', pkgRoot), 'utf8');
 
-    assert.equal(pkgJson.version, '3.5.3');
+    assert.equal(pkgJson.version, '3.5.4-rc.0');
     assert.equal(pkgJson.dependencies, undefined);
     assert.deepEqual(describeJson.tools[0].parameters, worldDef.describe.tools[0].parameters);
     assert.equal(describeJson.prompts[0].content.trim(), envPromptMd.trim());

@@ -1,4 +1,6 @@
-# 自我进化 · 经验包（cortico-world-dynamic-operator v0.1.1）
+# 自我进化 · 经验包（cortico-world-dynamic-operator v0.1.2-rc.0）
+
+**cortico-world-dynamic-operator 0.1.2-rc.0** · [AGPL-3.0-only](./LICENSE) 允许合规商用。权属完整的新增部分可[另签商业许可](./LICENSES/LicenseRef-rtmhjx-Commercial.txt)。0.1.1 及更早已按 [MIT](./LICENSES/MIT.txt) 发布的内容保留原许可。 下文若使用已发布的旧版本号，安装的是对应历史版。
 
 Step 2 的可选算子桥。Cortico 只需常驻一个 `world_operator` 工具。需要外部 World 时，桥接包启动子进程，把用法、子工具签名和对应经验卡放进挂载回执。使用结束后可主动卸载，默认空闲 120 秒后自动回收。
 
@@ -119,4 +121,4 @@ npm test
 npm pack --dry-run
 ```
 
-[MIT License](./LICENSE)
+[许可范围](./LICENSES/LicenseRef-rtmhjx-Commercial.txt)
