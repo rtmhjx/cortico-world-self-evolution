@@ -158,6 +158,7 @@ function checkOutput(chk, stdout, stderr) {
       return { detail: total[0].replace(/\s+/g, ' ') };
     }
     case 'toolkit_unittest':
+    case 'checkout_audit_unittest':
       assert.match(combined, /Ran [1-9]\d* tests? in [^\n]+\s+OK\s*$/);
       return { detail: combined.match(/Ran \d+ tests? in [^\n]+/)[0] + ' (OK)' };
     case 'toolkit_kit_test': {
@@ -210,6 +211,12 @@ function main() {
       cwd: BUNDLE_DIR,
       cmd: process.execPath,
       args: ['--test', 'tests/e2e-step2-equalization.test.mjs'],
+    },
+    {
+      name: 'checkout_audit_unittest',
+      cwd: BUNDLE_DIR,
+      cmd: pyBin,
+      args: ['-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_checkout_audit.py', '-v'],
     },
     {
       name: 'privacy_audit',

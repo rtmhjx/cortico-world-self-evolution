@@ -1416,5 +1416,319 @@ class CodexSystemdDetachTest(unittest.TestCase):
             self.assertFalse(wd.exists())
 
 
+class DispatchLoopbackControlPlaneTest(unittest.TestCase):
+    """Dedicated loopback HTTP + mock peer-cli integration tests for dispatch control-plane lifecycle."""
+
+    def _start_loopback_env(self, tmp: Path):
+        state: dict[str, object] = {
+            "peer_line": "status=idle task=idle epoch=4 hop=- round=- phase=idle phaseAge=2s unreadSteers=0",
+            "status_code": 200,
+            "status_body": {
+                "modelConnection": {"name": "gateway-loopback", "model": "model-loopback-v1", "ready": True},
+                "loop": {"running": True, "paused": False, "phase": {"state": "idle"}},
+                "lastError": None,
+                "uptimeSec": 45,
+            },
+            "test_code": 200,
+            "test_body": {"ok": True, "status": 200, "elapsedMs": 12, "model": "model-loopback-v1"},
+            "test_delay_sec": 0.0,
+            "probe_calls": 0,
+            "status_calls": 0,
+        }
+        stop_evt = threading.Event()
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                if self.path == "/api/status":
+                    state["status_calls"] = int(state["status_calls"]) + 1  # type: ignore[arg-type]
+                    code = int(state["status_code"])  # type: ignore[arg-type]
+                    body = json.dumps(state["status_body"]).encode("utf-8")
+                    self.send_response(code)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self) -> None:
+                clen = int(self.headers.get("Content-Length", "0"))
+                if clen:
+                    self.rfile.read(clen)
+                if self.path == "/api/providers/gateway-loopback/test":
+                    state["probe_calls"] = int(state["probe_calls"]) + 1  # type: ignore[arg-type]
+                    delay = float(state["test_delay_sec"])  # type: ignore[arg-type]
+                    if delay > 0:
+                        stop_evt.wait(delay)
+                    code = int(state["test_code"])  # type: ignore[arg-type]
+                    body = json.dumps(state["test_body"]).encode("utf-8")
+                    try:
+                        self.send_response(code)
+                        self.send_header("Content-Type", "application/json")
+                        self.end_headers()
+                        self.wfile.write(body)
+                    except (BrokenPipeError, ConnectionResetError):
+                        return
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        ctrl_port = srv.server_address[1]
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s_peer:
+            s_peer.bind(("127.0.0.1", 0))
+            peer_port = s_peer.getsockname()[1]
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s_backup:
+            s_backup.bind(("127.0.0.1", 0))
+            backup_port = s_backup.getsockname()[1]
+
+        peer_state_file = tmp / "peer_status.txt"
+        peer_log_file = tmp / "peer_cli_calls.jsonl"
+        peer_state_file.write_text(str(state["peer_line"]), encoding="utf-8")
+
+        fake_peer_cli = tmp / "mock-peer-cli"
+        fake_peer_cli.write_text(
+            f"#!{sys.executable}\n"
+            "import json, sys\n"
+            f"STATE = {str(peer_state_file)!r}\n"
+            f"LOG = {str(peer_log_file)!r}\n"
+            "cmd = sys.argv[1] if len(sys.argv) > 1 else ''\n"
+            "if cmd == 'status':\n"
+            "    print(open(STATE, encoding='utf-8').read().strip())\n"
+            "    sys.exit(0)\n"
+            "if cmd in ('dispatch', 'steer', 'cancel'):\n"
+            "    with open(LOG, 'a', encoding='utf-8') as fh:\n"
+            "        fh.write(json.dumps({'cmd': cmd, 'argv': sys.argv[1:]}) + '\\n')\n"
+            "    print(f'LOOPBACK_{cmd.upper()}_OK')\n"
+            "    sys.exit(0)\n"
+            "sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        fake_peer_cli.chmod(fake_peer_cli.stat().st_mode | stat.S_IXUSR)
+
+        targets_file = tmp / "targets.json"
+        targets_file.write_text(
+            json.dumps({
+                "schemaVersion": 1,
+                "peerCli": str(fake_peer_cli),
+                "runsRoot": str(tmp / "runs"),
+                "targets": {
+                    "worker-live": {
+                        "type": "peer",
+                        "url": f"http://127.0.0.1:{peer_port}",
+                        "controlUrl": f"http://127.0.0.1:{ctrl_port}",
+                        "tokenFile": str(tmp / "peer.tok"),
+                        "service": "mock-worker-live.service",
+                    },
+                    "worker-backup": {
+                        "type": "peer",
+                        "url": f"http://127.0.0.1:{backup_port}",
+                        "controlUrl": f"http://127.0.0.1:{backup_port}",
+                        "tokenFile": str(tmp / "peer.tok"),
+                        "service": "mock-worker-backup.service",
+                    },
+                },
+            }),
+            encoding="utf-8",
+        )
+        return srv, stop_evt, state, peer_state_file, peer_log_file, targets_file
+
+    def test_status_probe_llm_non_idle_and_no_preflight(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="dispatch-loopback-pf-") as td:
+            tmp = Path(td)
+            ep_file = tmp / "episodes.jsonl"
+            srv, stop_evt, state, peer_state_file, peer_log_file, targets_file = self._start_loopback_env(tmp)
+            try:
+                # 1. dispatch status reads loopback control-plane & peer status
+                r_st = run_cli(DISPATCH_BIN, "status", "worker-live", "--targets-file", str(targets_file), "--json")
+                self.assertEqual(r_st.returncode, 0, r_st.stderr)
+                st_data = json.loads(r_st.stdout)["targets"]["worker-live"]
+                self.assertTrue(st_data["idle"])
+                self.assertTrue(st_data["control"]["ready"])
+                self.assertEqual(st_data["control"]["model"], "model-loopback-v1")
+                self.assertGreaterEqual(int(state["status_calls"]), 1)  # type: ignore[arg-type]
+
+                # 2. --probe-llm success triggers POST /api/providers/<name>/test and dispatches
+                r_ok = run_cli(
+                    DISPATCH_BIN, "send", "--to", "worker-live", "--task", "task-lb-probe-ok",
+                    "--goal", "probe pass", "--text", "run check", "--probe-llm", "--probe-timeout", "3",
+                    "--targets-file", str(targets_file), "--episodes-file", str(ep_file), "--json",
+                )
+                self.assertEqual(r_ok.returncode, 0, r_ok.stderr or r_ok.stdout)
+                d_ok = json.loads(r_ok.stdout)
+                self.assertTrue(d_ok["ok"] and d_ok["preflight"]["llmProbe"]["ok"])
+                self.assertEqual(state["probe_calls"], 1)
+                logged = [json.loads(ln) for ln in peer_log_file.read_text(encoding="utf-8").splitlines()]
+                self.assertEqual(len(logged), 1)
+                self.assertEqual(logged[0]["cmd"], "dispatch")
+
+                # 3. --probe-llm failure (HTTP 503) rejects with rc=3 without invoking peer-cli or writing episodes
+                ep_snapshot = ep_file.read_text(encoding="utf-8")
+                state["test_code"] = 503
+                state["test_body"] = {"ok": False, "status": 503, "error": "upstream unavailable"}
+                r_fail = run_cli(
+                    DISPATCH_BIN, "send", "--to", "worker-live", "--task", "task-lb-probe-503",
+                    "--goal", "probe 503", "--text", "run check", "--probe-llm", "--probe-timeout", "3",
+                    "--targets-file", str(targets_file), "--episodes-file", str(ep_file), "--json",
+                )
+                self.assertEqual(r_fail.returncode, 3)
+                self.assertEqual(json.loads(r_fail.stdout)["preflight"]["reason"], "llm_probe_failed")
+                self.assertEqual(state["probe_calls"], 2)
+                self.assertEqual(len(peer_log_file.read_text(encoding="utf-8").splitlines()), 1)
+                self.assertEqual(ep_file.read_text(encoding="utf-8"), ep_snapshot)
+
+                # 4. --probe-llm timeout rejects with rc=3
+                state["test_code"] = 200
+                state["test_body"] = {"ok": True, "status": 200}
+                state["test_delay_sec"] = 1.0
+                r_to = run_cli(
+                    DISPATCH_BIN, "send", "--to", "worker-live", "--task", "task-lb-probe-timeout",
+                    "--goal", "probe timeout", "--text", "run check", "--probe-llm", "--probe-timeout", "0.2",
+                    "--targets-file", str(targets_file), "--episodes-file", str(ep_file), "--json",
+                )
+                self.assertEqual(r_to.returncode, 3)
+                self.assertEqual(json.loads(r_to.stdout)["preflight"]["reason"], "llm_probe_failed")
+                self.assertEqual(len(peer_log_file.read_text(encoding="utf-8").splitlines()), 1)
+                state["test_delay_sec"] = 0.0
+
+                # 5. Peer non-IDLE (status=blocked) and loop paused both reject with rc=3
+                peer_state_file.write_text(
+                    "status=blocked task=task-other epoch=5 hop=2/10 round=4 phase=waiting phaseAge=9s unreadSteers=0",
+                    encoding="utf-8",
+                )
+                r_busy = run_cli(
+                    DISPATCH_BIN, "send", "--to", "worker-live", "--task", "task-lb-blocked",
+                    "--goal", "reject blocked", "--text", "run check",
+                    "--targets-file", str(targets_file), "--episodes-file", str(ep_file), "--json",
+                )
+                self.assertEqual(r_busy.returncode, 3)
+                d_busy = json.loads(r_busy.stdout)
+                self.assertEqual(d_busy["preflight"]["reason"], "peer_busy")
+                self.assertIn("worker-backup", d_busy["preflight"]["fallbackTargets"])
+                self.assertEqual(ep_file.read_text(encoding="utf-8"), ep_snapshot)
+
+                peer_state_file.write_text(str(state["peer_line"]), encoding="utf-8")
+                state["status_body"] = {
+                    "modelConnection": {"name": "gateway-loopback", "model": "model-loopback-v1", "ready": True},
+                    "loop": {"running": True, "paused": True, "phase": {"state": "paused"}},
+                }
+                r_paused = run_cli(
+                    DISPATCH_BIN, "send", "--to", "worker-live", "--task", "task-lb-paused",
+                    "--goal", "reject paused", "--text", "run check",
+                    "--targets-file", str(targets_file), "--episodes-file", str(ep_file), "--json",
+                )
+                self.assertEqual(r_paused.returncode, 3)
+                self.assertEqual(json.loads(r_paused.stdout)["preflight"]["reason"], "loop_not_ready")
+
+                # 6. --no-preflight bypasses both peer BUSY and --probe-llm without calling probe endpoint
+                probe_before_bypass = int(state["probe_calls"])  # type: ignore[arg-type]
+                peer_state_file.write_text(
+                    "status=running task=task-other epoch=5 hop=1/10 round=1 phase=tools phaseAge=1s unreadSteers=0",
+                    encoding="utf-8",
+                )
+                r_bypass = run_cli(
+                    DISPATCH_BIN, "send", "--to", "worker-live", "--task", "task-lb-bypass",
+                    "--goal", "skip preflight", "--text", "force run", "--probe-llm", "--no-preflight",
+                    "--targets-file", str(targets_file), "--episodes-file", str(ep_file), "--json",
+                )
+                self.assertEqual(r_bypass.returncode, 0, r_bypass.stderr or r_bypass.stdout)
+                self.assertEqual(int(state["probe_calls"]), probe_before_bypass)  # type: ignore[arg-type]
+                logged_after = [json.loads(ln) for ln in peer_log_file.read_text(encoding="utf-8").splitlines()]
+                self.assertEqual(len(logged_after), 2)
+            finally:
+                stop_evt.set()
+                srv.shutdown()
+                srv.server_close()
+
+    def test_full_lifecycle_steer_cancel_finish_and_episodes_aggregation(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="dispatch-loopback-life-") as td:
+            tmp = Path(td)
+            ep_file = tmp / "episodes.jsonl"
+            rep_file = tmp / "out-report.md"
+            rep_file.write_text("# Loopback Report\n", encoding="utf-8")
+            srv, stop_evt, _state, _peer_state_file, peer_log_file, targets_file = self._start_loopback_env(tmp)
+            try:
+                # Attempt 1: send -> steer -> cancel --reason -> finish (cancelled)
+                r_send1 = run_cli(
+                    DISPATCH_BIN, "send", "--to", "worker-live", "--task", "task-life-1",
+                    "--goal", "attempt one", "--text", "start attempt one",
+                    "--targets-file", str(targets_file), "--episodes-file", str(ep_file), "--json",
+                )
+                self.assertEqual(r_send1.returncode, 0, r_send1.stderr or r_send1.stdout)
+
+                r_steer = run_cli(
+                    DISPATCH_BIN, "steer", "--to", "worker-live", "--task", "task-life-1",
+                    "--text", "narrow scope to unit tests",
+                    "--targets-file", str(targets_file), "--episodes-file", str(ep_file), "--json",
+                )
+                self.assertEqual(r_steer.returncode, 0, r_steer.stderr or r_steer.stdout)
+                self.assertTrue(json.loads(r_steer.stdout)["ok"])
+
+                r_cancel = run_cli(
+                    DISPATCH_BIN, "cancel", "--to", "worker-live", "--task", "task-life-1",
+                    "--reason", "upstream timeout",
+                    "--targets-file", str(targets_file), "--episodes-file", str(ep_file), "--json",
+                )
+                self.assertEqual(r_cancel.returncode, 0, r_cancel.stderr or r_cancel.stdout)
+                self.assertEqual(json.loads(r_cancel.stdout)["event"]["reason"], "upstream timeout")
+
+                r_fin1 = run_cli(
+                    DISPATCH_BIN, "finish", "--task", "task-life-1", "--outcome", "cancelled",
+                    "--target", "worker-live", "--wall-sec", "42.5",
+                    "--episodes-file", str(ep_file), "--json",
+                )
+                self.assertEqual(r_fin1.returncode, 0, r_fin1.stderr or r_fin1.stdout)
+
+                # Attempt 2: send -> finish (done with report)
+                r_send2 = run_cli(
+                    DISPATCH_BIN, "send", "--to", "worker-live", "--task", "task-life-1",
+                    "--goal", "attempt two", "--text", "retry attempt two",
+                    "--targets-file", str(targets_file), "--episodes-file", str(ep_file), "--json",
+                )
+                self.assertEqual(r_send2.returncode, 0, r_send2.stderr or r_send2.stdout)
+
+                r_fin2 = run_cli(
+                    DISPATCH_BIN, "finish", "--task", "task-life-1", "--outcome", "done",
+                    "--target", "worker-live", "--report", str(rep_file), "--wall-sec", "18.0",
+                    "--kit-used", "dispatch", "--episodes-file", str(ep_file), "--json",
+                )
+                self.assertEqual(r_fin2.returncode, 0, r_fin2.stderr or r_fin2.stdout)
+                self.assertTrue(json.loads(r_fin2.stdout)["event"]["reportExists"])
+
+                # Verify mock peer-cli received dispatch, steer, cancel, dispatch with expected flags
+                cli_calls = [json.loads(ln) for ln in peer_log_file.read_text(encoding="utf-8").splitlines()]
+                self.assertEqual([c["cmd"] for c in cli_calls], ["dispatch", "steer", "cancel", "dispatch"])
+                self.assertIn("narrow scope to unit tests", cli_calls[1]["argv"])
+                self.assertIn("upstream timeout", cli_calls[2]["argv"])
+
+                # Verify episodes.jsonl event sequence and history aggregation
+                raw_events = [json.loads(ln) for ln in ep_file.read_text(encoding="utf-8").splitlines()]
+                self.assertEqual(
+                    [e["event"] for e in raw_events],
+                    ["dispatch", "steer", "cancel", "finish", "dispatch", "finish"],
+                )
+
+                r_hist = run_cli(DISPATCH_BIN, "history", "--episodes-file", str(ep_file), "--json")
+                self.assertEqual(r_hist.returncode, 0, r_hist.stderr)
+                items = {it["taskId"]: it for it in json.loads(r_hist.stdout)["items"]}
+                agg = items["task-life-1"]
+                self.assertEqual(agg["attemptCount"], 2)
+                self.assertEqual(agg["outcome"], "done")
+                self.assertEqual(agg["wallSec"], 18.0)
+                self.assertEqual(agg["totalWallSec"], 60.5)
+                self.assertEqual(agg["attempts"][0]["outcome"], "cancelled")
+                self.assertEqual(agg["attempts"][1]["outcome"], "done")
+            finally:
+                stop_evt.set()
+                srv.shutdown()
+                srv.server_close()
+
+
 if __name__ == "__main__":
     unittest.main()
