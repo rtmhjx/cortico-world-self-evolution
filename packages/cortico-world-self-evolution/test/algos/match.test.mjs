@@ -104,7 +104,7 @@ test('formatNotFoundMessage preserves WSE-P0-06 score >= 0.9 transport warning',
   );
 
   for (const [fn, pat] of [
-    [() => applyEditsDetailed('a\n', [{ at: '1:aa' }]), /requires string new$/],
+    [() => applyEditsDetailed('a\n', [{ at: '1:aa' }]), /^edits\[0\]\.new must be a string \(use "" to delete\)\. Expected \{at, new\}\.$/],
     [() => applyEditsDetailed('a\n', [{ at: '1:aa+', old: 'a', new: 'b' }]), /omit `at` or `old`/],
     [() => applyEditsDetailed('a\n', [{ old: 123, new: 'b' }]), /edits\[0\]\.old must be a non-empty string$/],
     [() => applyEditsDetailed('a\n', [{ old: '', new: 'b' }]), /requires at or old$/],

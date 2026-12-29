@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { mkdtempSync } from 'node:fs';
 import { mkdir, readFile, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { devNull, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { JobManager } from '../../src/io/jobs.mjs';
@@ -53,6 +53,65 @@ test('workspaceRun handles sync completion, stdin, env/cwd, truncation log path,
   const fail = await workspaceRun({ ...node('console.error("bad-line"); process.exitCode = 3') }, ctx);
   assert.match(fail.split('\n')[0], /^RUN exit=3 \(/);
   assert.match(fail, /bad-line/);
+});
+
+test('workspaceRun rejects invalid waits before launching scripts, commands, steps or sessions', async t => {
+  const launch = t.mock.fn();
+  const ctx = { jobManager: { runWithWait: launch }, sessionManager: { run: launch, hasTarget: () => false } };
+  const script = 'echo ok';
+  // Wait validation precedes even lazy session setup, which needs a state directory.
+  await assert.rejects(workspaceRun({ script, wait: 601 }, { jobManager: ctx.jobManager }), RangeError);
+  for (const args of [{ script }, { command: 'echo', args: ['ok'] }, { steps: [{ script }] }, { session: 'bash', script }]) {
+    for (const wait of [601, 600.01, -1, NaN, Infinity, '30', null, true, [10], {}]) {
+      await assert.rejects(workspaceRun({ ...args, wait }, ctx), err => {
+        assert.ok(err instanceof RangeError);
+        assert.match(err.message, /^wait must be 0\.\.600 seconds\./);
+        assert.match(err.message, /No command started\. .*background a single script.*\{"wait":0\}.*workspace_job.*returned id/);
+        if (wait === 601) assert.match(err.message, /\{"wait":600\}/);
+        return true;
+      });
+    }
+  }
+  await assert.rejects(workspaceRun({ script, wait: 1, waitMs: 1 }, ctx), TypeError);
+  await assert.rejects(workspaceRun({ script, waitMs: -1 }, ctx), /waitMs must be >= 0/);
+  await assert.rejects(workspaceJob({ action: 'wait', id: 'example', wait: 601 }, ctx),
+    err => err instanceof RangeError && !err.message.includes('background'));
+  assert.equal(launch.mock.callCount(), 0);
+});
+
+test('workspaceRun suggests whole seconds without accepting strings or echoing arbitrary wait input', async t => {
+  const launch = t.mock.fn();
+  const ctx = { jobManager: { runWithWait: launch }, sessionManager: { run: launch } };
+  for (const [wait, hint] of [
+    [30000, /milliseconds.*\{"wait":30\}/],
+    [' 4500 ', /milliseconds.*\{"wait":5\}/],
+    ['20', /\{"wait":20\}/],
+    [600000, /milliseconds.*\{"wait":600\}/],
+    [600001, /Maximum 600 seconds/],
+    ['private\n' + '9'.repeat(2048), /\{"wait":10\}/],
+    [{ toString: () => { throw new Error('untrusted'); } }, /\{"wait":10\}/],
+  ]) {
+    await assert.rejects(workspaceRun({ script: 'echo ok', wait }, ctx), err => {
+      assert.ok(err instanceof RangeError);
+      assert.match(err.message, hint);
+      assert.doesNotMatch(err.message, /private|\n|999/);
+      return true;
+    });
+  }
+  assert.equal(launch.mock.callCount(), 0);
+});
+
+test('workspaceRun forwards valid seconds and preserves the legacy waitMs cap', async () => {
+  const seen = [];
+  const runWithWait = ({ waitSec }) => {
+    seen.push(waitSec);
+    return { code: 0, durationMs: 0, logPath: devNull };
+  };
+  const ctx = { jobManager: { runWithWait }, sessionManager: {}, defaultWaitSec: 7 };
+  for (const args of [{}, { wait: 0 }, { wait: 4.5 }, { wait: 600 }, { waitMs: 1500 }, { waitMs: 900000 }]) {
+    await workspaceRun({ script: 'echo ok', ...args }, ctx);
+  }
+  assert.deepEqual(seen, [7, 0, 4.5, 600, 1.5, 600]);
 });
 
 test('workspaceRun backgrounds after wait seconds and honors legacy aliases (waitMs, timeoutMs, command+args, maxOutputChars)', async t => {

@@ -36,6 +36,7 @@ class FailureCodeTest(unittest.TestCase):
             ("[tool failed] Missing script", "E_TOOL_ARG_MISSING_SCRIPT"),
             ("[tool failed] wait must be positive", "E_TOOL_ARG_INVALID_WAIT"),
             ("[tool failed] edit requires string new", "E_TOOL_ARG_EDIT_NEW"),
+            ('[tool failed] edits[1].new must be a string (use "" to delete). Expected {old, new}.', "E_TOOL_ARG_EDIT_NEW"),
             ("[tool failed] text must be a string", "E_TOOL_ARG_WRITE_TEXT"),
             ("missing script", "other"),
         ])

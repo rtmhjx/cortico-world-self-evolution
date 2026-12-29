@@ -3,14 +3,13 @@ import { sliceUtf8Head, utf8ByteLength } from '../algos/lines.mjs';
 import { resolvePath } from '../io/fsx.mjs';
 import { DEFAULT_MAX_LOG_BYTES, readLogView } from '../io/proc.mjs';
 import { ensureSessionManager, parseSessionSpec } from '../io/sessions.mjs';
-import { DEFAULT_WAIT_SEC } from '../config.mjs';
+import { DEFAULT_WAIT_SEC, MAX_WAIT_SEC } from '../config.mjs';
 import { assertRunInputClean } from '../io/transport-guard.mjs';
 
 const DEFAULT_OUTPUT_BYTES = 10 * 1024;
 const DEFAULT_OK_OUTPUT_BYTES = 2560;
 const DEFAULT_FAIL_OUTPUT_BYTES = 6144;
 const MAX_OUTPUT_BYTES = 200_000;
-const MAX_WAIT_SEC = 600;
 const MAX_STEPS = 12;
 
 const capAnchor = (line, max = 160) => (line.length <= max ? line : `${line.slice(0, max - 3)}...`);
@@ -31,10 +30,26 @@ function validateEnv(env) {
   return out;
 }
 
+function invalidWaitError(wait) {
+  // Only parse short digit strings for examples. Execution still requires a number.
+  const numericString = typeof wait === 'string' && wait.length <= 24 && /^\s*\d{1,6}\s*$/.test(wait);
+  const n = numericString ? Number(wait) : wait;
+  let hint = `Use a number of seconds, e.g. {"wait":${DEFAULT_WAIT_SEC}}.`;
+  if (numericString && n <= MAX_WAIT_SEC) {
+    hint = `Use a number without quotes, e.g. {"wait":${n}}.`;
+  } else if (Number.isSafeInteger(n) && n >= 1000 && n <= MAX_WAIT_SEC * 1000) {
+    hint = `If you meant milliseconds, use {"wait":${Math.ceil(n / 1000)}} (rounded up to whole seconds).`;
+  } else if (Number.isFinite(n) && n > MAX_WAIT_SEC) {
+    hint = `Maximum ${MAX_WAIT_SEC} seconds. Use {"wait":${MAX_WAIT_SEC}} or less.`;
+  }
+  return new RangeError(`wait must be 0..${MAX_WAIT_SEC} seconds. ${hint} No command started. `
+    + 'To background a single script, use {"wait":0} and poll workspace_job with the returned id.');
+}
+
 function resolveWaitSec(wait, waitMs, fallbackSec = DEFAULT_WAIT_SEC) {
   if (wait !== undefined && waitMs !== undefined) throw new TypeError('pass either wait or waitMs, not both');
   if (wait !== undefined) {
-    if (typeof wait !== 'number' || !Number.isFinite(wait) || wait < 0 || wait > MAX_WAIT_SEC) throw new RangeError(`wait must be 0..${MAX_WAIT_SEC} seconds`);
+    if (typeof wait !== 'number' || !Number.isFinite(wait) || wait < 0 || wait > MAX_WAIT_SEC) throw invalidWaitError(wait);
     return wait;
   }
   if (waitMs !== undefined) {
@@ -213,9 +228,6 @@ export async function workspaceRun(args = {}, ctx = {}) {
   const signal = ctx?.signal;
   signal?.throwIfAborted();
   if (ctx?.invalidUrlGuard !== false) assertRunInputClean(args);
-  const jobManager = ctx?.jobManager;
-  const sessionManager = ensureSessionManager(ctx);
-  if (!jobManager && !sessionManager) throw new Error('WORKSPACE_JOBS_UNAVAILABLE');
 
   const { script, command, args: cmdArgs, stdin, steps, session, cwd, env, wait, waitMs, timeout, timeoutMs, maxOutputChars, budget } = args;
   if (steps !== undefined && (script !== undefined || command !== undefined || cmdArgs !== undefined || stdin !== undefined || session !== undefined)) {
@@ -231,6 +243,9 @@ export async function workspaceRun(args = {}, ctx = {}) {
   const waitSec = resolveWaitSec(wait, waitMs, ctx?.defaultWaitSec ?? DEFAULT_WAIT_SEC);
   const effTimeoutMs = resolveTimeoutMs(timeout, timeoutMs, ctx?.defaultTimeoutSec);
   const cleanEnv = validateEnv(env);
+  const jobManager = ctx?.jobManager;
+  const sessionManager = ensureSessionManager(ctx);
+  if (!jobManager && !sessionManager) throw new Error('WORKSPACE_JOBS_UNAVAILABLE');
   const baseCwd = resolvePath(process.cwd(), ctx?.rootDir || process.cwd());
   const workDir = cwd !== undefined ? resolvePath(baseCwd, cwd) : baseCwd;
   const maxLogBytes = ctx?.maxLogBytes ?? DEFAULT_MAX_LOG_BYTES;

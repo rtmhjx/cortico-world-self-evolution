@@ -113,12 +113,12 @@ export async function workspaceEdit(args = {}, ctx = {}) {
   const signal = ctx?.signal;
   signal?.throwIfAborted();
 
-  const { path, edits, at, oldString, old, newString, new: newAlias, startLine, endLine, version, preview = true } = args;
+  const { path, version, preview = true } = args;
   const targetPath = resolvePath(ctx?.rootDir, path);
   const displayPath = path.trim();
   validateVersionArg(version);
   if (typeof preview !== 'boolean') throw new TypeError('preview must be a boolean');
-  const normalizedEdits = editList({ edits, at, oldString, old, newString, new: newAlias, startLine, endLine });
+  const normalizedEdits = editList(args);
   if (ctx?.invalidUrlGuard !== false) assertEditInputClean(displayPath, normalizedEdits);
   const withHash = ctx?.withHash ?? true;
 

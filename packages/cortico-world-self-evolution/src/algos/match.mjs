@@ -5,6 +5,8 @@ import {
 
 const ANCHOR_AFTER_RE = /^([1-9]\d*):([a-z0-9]{2})\+$/;
 const ANCHOR_RANGE_RE = /^([1-9]\d*):([a-z0-9]{2})(?:-([1-9]\d*):([a-z0-9]{2}))?$/;
+const WRONG_NEW_KEYS = ['newText', 'new_text', 'new_string', 'replacement', 'replace', 'replaceWith', 'text', 'content', 'value'];
+const isAnchorMismatch = err => err?.message?.startsWith('WORKSPACE_EDIT_ANCHOR_MISMATCH:');
 const rstrip = line => line.replace(/[ \t]+$/, '');
 const nonBlank = val => (typeof val === 'string' && !val.trim() ? undefined : val);
 
@@ -42,6 +44,22 @@ function capMessage(msg, maxChars = 3072) {
   const cut = Math.max(0, maxChars - 17);
   const nl = msg.lastIndexOf('\n', cut);
   return `${nl > cut >> 1 ? msg.slice(0, nl) : msg.slice(0, cut)}\n... [truncated]`;
+}
+
+// Format each tag from the full line before sharing the byte budget. Cap the
+// preceding rows so the target is visible even in a 600-character log entry.
+function anchorContext(lines, lineNo, maxBytes = 700) {
+  const center = Math.min(lines.length, Math.max(1, lineNo));
+  const first = Math.max(1, center - 3);
+  const rows = [];
+  for (let n = first; n <= Math.min(lines.length, center + 3); n++) {
+    rows.push(formatAnchoredLines(lines, n, n));
+  }
+  const needs = rows.map(({ bytes }, i) => first + i < center ? Math.min(bytes, 100) : bytes);
+  const budgets = waterFill(needs, maxBytes - (rows.length - 1));
+  return rows.map(({ text, bytes }, i) =>
+    bytes <= budgets[i] ? text : sliceUtf8Head(text, budgets[i] - 3) + '…',
+  ).join('\n');
 }
 
 /** Parse anchor spec: `120:a3`, `120:a3-134:9f`, or `88:1c+`. */
@@ -84,8 +102,7 @@ export function relocateAnchor(lines, lineNo, expectedHash, window = 50) {
   const hits = [];
   for (let ln = lo; ln <= hi; ln++) if (lineHash(lines[ln - 1].text) === expectedHash) hits.push(ln);
   if (hits.length === 1) return { lineNo: hits[0], offset: hits[0] - lineNo, relocated: true };
-  const clamped = Math.min(lines.length, lineNo);
-  const snippet = formatAnchoredLines(lines, Math.max(1, clamped - 3), Math.min(lines.length, clamped + 3), { maxBytes: 700 }).text;
+  const snippet = anchorContext(lines, lineNo);
   if (hits.length > 1) {
     throw new Error(capMessage(`WORKSPACE_EDIT_ANCHOR_AMBIGUOUS: anchor ${lineNo}:${expectedHash} matched ${hits.length} lines (${hits.slice(0, 6).join(', ')}) within ±${window}; re-read for fresh anchors.\n${snippet}`));
   }
@@ -255,20 +272,35 @@ function resolveAfterEdit(lines, fileEol, spec, newString, index, anchorWindow) 
   return { index, start: target.fullEnd, end: target.fullEnd, newString: body, lineStart: startRes.lineNo, lineEnd: startRes.lineNo, isInsert: true, relocated: startRes.relocated };
 }
 
-function resolveAnchorWindow(lines, spec, anchorWindow) {
-  const startRes = relocateAnchor(lines, spec.startLine, spec.startHash, anchorWindow);
-  let endRes = startRes;
-  if (spec.mode === 'range') {
-    const shiftedEnd = spec.endLine + startRes.offset;
-    if (shiftedEnd < startRes.lineNo || shiftedEnd > lines.length || lineHash(lines[shiftedEnd - 1].text) !== spec.endHash) {
-      const clamped = Math.min(lines.length, Math.max(1, shiftedEnd));
-      const snippet = formatAnchoredLines(lines, Math.max(1, clamped - 3), Math.min(lines.length, clamped + 3), { maxBytes: 700 }).text;
-      const actual = shiftedEnd >= 1 && shiftedEnd <= lines.length ? lineHash(lines[shiftedEnd - 1].text) : 'EOF';
-      throw new Error(capMessage(`WORKSPACE_EDIT_ANCHOR_MISMATCH: range end anchor ${spec.endLine}:${spec.endHash} expected at shifted line ${shiftedEnd} (offset=${startRes.offset}), actual=${actual}; re-read for fresh anchors.\n${snippet}`));
+function resolveAnchorWindow(lines, spec, anchorWindow, index) {
+  let startRes;
+  try {
+    startRes = relocateAnchor(lines, spec.startLine, spec.startHash, anchorWindow);
+  } catch (err) {
+    const end = Math.min(lines.length, spec.endLine);
+    if (spec.mode === 'range' && end > spec.startLine + 3) {
+      const context = anchorContext(lines, end, 450);
+      throw new Error(capMessage(`${err.message}\n--- range end context (around line ${end}) ---\n${context}`), { cause: err });
     }
-    endRes = { lineNo: shiftedEnd, offset: startRes.offset, relocated: startRes.relocated };
+    throw err;
   }
-  return { lineStart: startRes.lineNo, lineEnd: endRes.lineNo, relocated: startRes.relocated || endRes.relocated };
+  // Only the start can relocate. An independent end match could change the span.
+  const { lineNo: lineStart, offset, relocated } = startRes;
+  const lineEnd = spec.endLine + offset;
+  if (spec.mode === 'range') {
+    const actual = lineEnd >= lineStart && lineEnd <= lines.length ? lineHash(lines[lineEnd - 1].text) : 'EOF';
+    if (actual !== spec.endHash) {
+      const start = `${lineStart}:${spec.startHash}`;
+      const cue = actual === 'EOF' ? 're-read for fresh anchors.' : `use fresh anchors below (line ${lineEnd} is ${lineEnd}:${actual}).`;
+      const header = `WORKSPACE_EDIT_ANCHOR_MISMATCH: edits[${index}] range end anchor ${spec.endLine}:${spec.endHash} `
+        + `expected at shifted line ${lineEnd} (offset=${offset}), actual=${actual}; ${cue} Matched start ${start}.`;
+      const hint = 'Verify the range before retrying. Prefer {old, new} exact match or workspace_read to refresh anchors.';
+      const err = new Error(`${header}\n${anchorContext(lines, lineEnd)}\n${hint}`);
+      err.shiftedRange = { start, lineEnd };
+      throw err;
+    }
+  }
+  return { lineStart, lineEnd, relocated };
 }
 
 function matchOldInWindow(original, lines, fileEol, oldString, newString, index, currentVersion, sLine, eLine, { anchored = false, relocated = false } = {}) {
@@ -306,13 +338,27 @@ function matchOldInWindow(original, lines, fileEol, oldString, newString, index,
   };
 }
 
+function invalidNewError(index, edit, old) {
+  const targets = [
+    nonBlank(edit.at) !== undefined && 'at', nonBlank(old) !== undefined && 'old',
+    edit.startLine !== undefined && 'startLine', edit.endLine !== undefined && 'endLine',
+  ].filter(Boolean).join(', ') || 'at | old';
+  // Only name known mistakes. Never echo arbitrary keys or replacement text.
+  const keys = WRONG_NEW_KEYS.filter(k => Object.hasOwn(edit, k) && edit[k] !== undefined);
+  let hint = '';
+  if (keys.length === 1) hint = ` Unexpected "${keys[0]}" (rename "${keys[0]}" -> "new").`;
+  if (keys.length > 1) hint = ` Unexpected keys "${keys.join('", "')}". Use only "new" for the replacement.`;
+  if (typeof edit.at === 'string' && ANCHOR_AFTER_RE.test(edit.at.trim())) hint += ' With N:hh+, an empty string inserts nothing.';
+  return new TypeError(`edits[${index}].new must be a string (use "" to delete). Expected {${targets}, new}.${hint}`);
+}
+
 function resolveSingleEdit(original, lines, fileEol, edit, index, currentVersion, anchorWindow) {
   const e = edit ?? {};
   if (e.oldString !== undefined && e.old !== undefined) throw new TypeError(`edits[${index}] cannot pass both oldString and old`);
   if (e.newString !== undefined && e.new !== undefined) throw new TypeError(`edits[${index}] cannot pass both newString and new`);
   const rawOld = e.oldString !== undefined ? e.oldString : e.old;
   const newString = e.newString !== undefined ? e.newString : e.new;
-  if (typeof newString !== 'string') throw new TypeError(`edits[${index}] requires string new`);
+  if (typeof newString !== 'string') throw invalidNewError(index, e, rawOld);
   if (rawOld !== undefined && typeof rawOld !== 'string') throw new TypeError(`edits[${index}].old must be a non-empty string`);
   const at = nonBlank(e.at);
   const oldString = nonBlank(rawOld);
@@ -344,7 +390,7 @@ function resolveSingleEdit(original, lines, fileEol, edit, index, currentVersion
       }
       return resolveAfterEdit(lines, fileEol, spec, newString, index, anchorWindow);
     }
-    const win = resolveAnchorWindow(lines, spec, anchorWindow);
+    const win = resolveAnchorWindow(lines, spec, anchorWindow, index);
     if (oldString === undefined) {
       return { index, ...resolveLineRange(lines, fileEol, win.lineStart, win.lineEnd, newString), lineStart: win.lineStart, lineEnd: win.lineEnd, relocated: win.relocated };
     }
@@ -375,7 +421,8 @@ function resolveSingleEdit(original, lines, fileEol, edit, index, currentVersion
 }
 
 /** Normalize single-edit or edits-array payload into an array of edit descriptors. */
-export function editList({ edits, at, oldString, old, newString, new: newAlias, startLine, endLine } = {}) {
+export function editList(input = {}) {
+  const { edits, at, oldString, old, newString, new: newAlias, startLine, endLine } = input;
   if (edits !== undefined) {
     if (Array.isArray(edits) && edits.length && [at, oldString, old, newString, newAlias, startLine, endLine].every(v => v === undefined)) return edits;
     throw new TypeError('provide a non-empty edits array (do not mix with top-level edit fields)');
@@ -387,7 +434,8 @@ export function editList({ edits, at, oldString, old, newString, new: newAlias, 
   if (rawOld !== undefined && typeof rawOld !== 'string') throw new TypeError('edits[0].old must be a non-empty string');
   const cleanAt = nonBlank(at);
   const cleanOld = nonBlank(rawOld);
-  if (typeof resolvedNew === 'string' && (cleanAt !== undefined || cleanOld !== undefined || Number.isSafeInteger(startLine))) {
+  if (cleanAt !== undefined || cleanOld !== undefined || Number.isSafeInteger(startLine)) {
+    if (typeof resolvedNew !== 'string') throw invalidNewError(0, input, rawOld);
     return [{ ...(cleanAt !== undefined && { at: cleanAt }), ...(cleanOld !== undefined && { oldString: cleanOld }), newString: resolvedNew, ...(startLine !== undefined && { startLine }), ...(endLine !== undefined && { endLine }) }];
   }
   throw new TypeError('edits must be a non-empty array of { at | old, new }');
@@ -428,13 +476,45 @@ export function buildContextPreview(text, ranges, maxBytesOrOpts = 700) {
   return maxBytes <= 3 ? sliceUtf8Head(out, maxBytes) : `${sliceUtf8Head(out, maxBytes - 3)}...`;
 }
 
+// After a failed anchor, check only the remaining anchors against the same
+// snapshot. Never apply edits or search for replacement text on this path.
+function batchAnchorContext(lines, edits, first, anchorWindow) {
+  const blocks = [];
+  for (let i = first; i < edits.length && blocks.length < 3; i++) {
+    const at = edits[i]?.at;
+    if (typeof at !== 'string') continue;
+    let spec;
+    try {
+      spec = parseAnchorSpec(at);
+      resolveAnchorWindow(lines, spec, anchorWindow, i);
+    } catch (err) {
+      if (!isAnchorMismatch(err)) continue;
+      const range = err.shiftedRange;
+      const note = range ? `Matched start ${range.start}. Expected end at line ${range.lineEnd}.\n` : '';
+      const context = anchorContext(lines, range?.lineEnd ?? spec.startLine, 360);
+      blocks.push(`\n--- also mismatched in batch: edits[${i}] (at "${at.trim().slice(0, 64)}") ---\n${note}${context}`);
+    }
+  }
+  return blocks.join('');
+}
+
 /** Validate and atomically apply edits (at-anchor, line-range, and 3-level oldString). */
 export function applyEditsDetailed(originalText, edits, { currentVersion = '', preview = true, anchorWindow = 50, withHash = true } = {}) {
   if (!Array.isArray(edits) || !edits.length) throw new TypeError('edits must be a non-empty array');
   const lines = indexLines(originalText);
   const fileEol = detectFileEol(originalText);
-  const matches = edits.map((edit, idx) => resolveSingleEdit(originalText, lines, fileEol, edit, idx, currentVersion, anchorWindow))
-    .sort((a, b) => (a.start - b.start) || (a.end - b.end) || (a.lineStart - b.lineStart) || (a.index - b.index));
+  const matches = edits.map((edit, idx) => {
+    try {
+      return resolveSingleEdit(originalText, lines, fileEol, edit, idx, currentVersion, anchorWindow);
+    } catch (err) {
+      if (lines.length && idx + 1 < edits.length && isAnchorMismatch(err)) {
+        const extra = batchAnchorContext(lines, edits, idx + 1, anchorWindow);
+        if (extra) throw new Error(capMessage(err.message + extra), { cause: err });
+      }
+      throw err;
+    }
+  });
+  matches.sort((a, b) => (a.start - b.start) || (a.end - b.end) || (a.lineStart - b.lineStart) || (a.index - b.index));
 
   const parts = [], appliedRanges = [];
   let cursor = 0, outOffset = 0, prev = null, normalizedIndent = false;

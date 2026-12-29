@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync } from 'node:fs';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { DEFAULT_MAX_LOG_BYTES, DEFAULT_WAIT_SEC, defaults, legacyConfigKeys, parseConfig } from '../../src/config.mjs';
@@ -68,8 +68,9 @@ test('specs.mjs exposes 31 top-level params, 42000 read cap, and zero gateway le
 });
 
 test('ENV_PROMPT.md renders <=400c without SKILL.md instruction and parseConfig parses once at startup', async t => {
-  const { rootDir, stateDir, envDir } = makeEnv(t);
-  await mkdir(rootDir, { recursive: true });
+  const { stateDir, envDir } = makeEnv(t);
+  // Use a stable display path so the prompt budget is independent of TMPDIR.
+  const rootDir = resolve('/example/workspace');
   await mkdir(envDir, { recursive: true });
 
   const cfg = parseConfig({ rootDir, stateDir, envDir });

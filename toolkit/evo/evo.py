@@ -343,6 +343,7 @@ def _extract_failure_code(receipt: str, precheck_code: str | None = None) -> str
             ("missing script", "E_TOOL_ARG_MISSING_SCRIPT"),
             ("wait must be", "E_TOOL_ARG_INVALID_WAIT"),
             ("requires string new", "E_TOOL_ARG_EDIT_NEW"),
+            ("].new must be a string", "E_TOOL_ARG_EDIT_NEW"),
             ("text must be a string", "E_TOOL_ARG_WRITE_TEXT"),
         ):
             if phrase in message:
