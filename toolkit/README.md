@@ -61,6 +61,10 @@ Run these commands from `toolkit/` with a local directory containing
   auth token errors, and patch failures. Signature hygiene strips wrapper, banner,
   progress, and status noise and redacts secret/token shapes before computing summaries
   and diagnostic signatures.
+- The `failure_rate_outlier` signal escalates to `high` severity only when the overall
+  failure rate is `>= 0.08` OR the top failing tool has both `failed >= 25` AND a
+  per-tool failure rate `>= 0.06`, avoiding persistent `high` alerts on high-volume,
+  low-failure-rate tools.
 
 ## Read-Only Disk Audit (`disk-audit`)
 
@@ -73,11 +77,20 @@ without aborting, and never creates, modifies, moves, truncates, or deletes file
 ./bin/kit disk-audit --plan
 ./bin/kit disk-audit --root /path/to/dir --top 10 --min-mb 10 --json
 ./bin/kit disk-audit --path /var/log --path /var/cache --warn-pct 75 --crit-pct 85 --strict-exit
+./bin/kit disk-audit --root / --exclude /usr --exclude /var/lib/docker --json
 ```
 
 - Default scan roots are existing directories among `$HOME`, `/tmp`, `/var/log`, and
   `/var/cache` (overridable via repeatable `--root` / `--path` or `DISK_AUDIT_ROOTS` /
   `DISK_AUDIT_ROOT`). Nested roots are deduplicated to avoid double-counting.
+- Traversal caches directory-level classifications once per directory, detects `.git`
+  in memory from `os.scandir` entries (no extra `os.path.lexists` calls), and supports
+  repeatable `--exclude PATH` (relative paths apply per scan root; recorded under
+  `limits.exclude` and `scan.excluded_skipped`).
+- When scanning `/`, a dual-priority BFS queue defers `/usr`, `/tmp`, `/etc`, and
+  `/snap` behind higher-priority paths. If `--timeout-sec` triggers early,
+  `scan.incomplete_top_dirs` lists top-level directories with unfinished traversal in
+  both JSON and text output.
 - Bucket safety tags prioritize `PROTECTED` (database files, credential files and auth
   dirs such as `.ssh`/`.gnupg`/`.aws`/`.kube`/`.config/gh`, `deployment/data`, git
   worktrees, and `DISK_AUDIT_PROTECTED_DIRS`), followed by `SAFE_ARCHIVE`

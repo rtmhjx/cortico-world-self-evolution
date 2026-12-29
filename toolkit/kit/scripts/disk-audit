@@ -265,6 +265,242 @@ def _is_protected_filename(name: str) -> tuple[str, str, str] | None:
     return None
 
 
+_LOW_PRIORITY_ROOT_DIRS = frozenset({"usr", "tmp", "etc", "snap"})
+
+_PATH_TRIGGER_NAMES = frozenset({
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".kube",
+    ".config",
+    "deployment",
+    "deployments",
+    ".git",
+    ".cache",
+    ".npm",
+    "node_modules",
+    "tmp",
+    "var",
+})
+
+_FILE_RECLASSIFY_NAMES = frozenset({
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".kube",
+    "gh",
+    "data",
+    ".git",
+    ".cache",
+    ".npm",
+    "node_modules",
+    "tmp",
+    "log",
+    "cache",
+    "backups",
+    "docker",
+    "containerd",
+    "snapd",
+    *_CACHE_SUBDIR_RULES.keys(),
+})
+
+
+def _match_root_system_rule(
+    root_parts: tuple[str, ...],
+) -> tuple[str, str, str, str, str] | None:
+    if not root_parts:
+        return None
+    for seq, bid, label, note in _SYSTEM_DIR_RULES:
+        if root_parts == seq or (len(seq) >= 2 and root_parts[:len(seq)] == seq):
+            broot = os.path.join(DEFAULT_MOUNT, *seq)
+            return (bid, label, SAFETY_REVIEW_ONLY, broot, note)
+    return None
+
+
+def _classify_rel_parts(
+    norm_root: str,
+    rel_parts: tuple[str, ...],
+    git_root: str | None = None,
+    protected_dirs: Sequence[str] | None = None,
+    archive_dirs: Sequence[str] | None = None,
+    root_sys_cls: tuple[str, str, str, str, str] | None = None,
+    norm_path: str | None = None,
+) -> tuple[str, str, str, str, str] | None:
+    """Classify a directory or non-protected-filename path from pre-split rel_parts."""
+    eff_norm_path = norm_path
+    # 2a. Explicit configured PROTECTED dirs always win over everything except file-level checks.
+    if protected_dirs:
+        if eff_norm_path is None:
+            eff_norm_path = _join_root_parts(norm_root, rel_parts)
+        for pdir in protected_dirs:
+            if _is_within(eff_norm_path, pdir):
+                return (
+                    "configured_protected",
+                    "Configured protected dirs",
+                    SAFETY_PROTECTED,
+                    os.path.abspath(pdir),
+                    "Protected via DISK_AUDIT_PROTECTED_DIRS; never delete",
+                )
+
+    has_trigger = False
+    for part in rel_parts:
+        if part in _PATH_TRIGGER_NAMES:
+            has_trigger = True
+            break
+
+    if not has_trigger:
+        if git_root is not None:
+            return (
+                "git_worktrees",
+                "Git working trees",
+                SAFETY_PROTECTED,
+                git_root,
+                "Contains .git directory; inspect with git status --short before changes",
+            )
+        if archive_dirs:
+            if eff_norm_path is None:
+                eff_norm_path = _join_root_parts(norm_root, rel_parts)
+            for adir in archive_dirs:
+                if _is_within(eff_norm_path, adir):
+                    return (
+                        "configured_archive",
+                        "Configured archive dirs",
+                        SAFETY_SAFE_ARCHIVE,
+                        os.path.abspath(adir),
+                        "Historical archive directory (DISK_AUDIT_ARCHIVE_DIRS); verify checksums before offloading",
+                    )
+        return root_sys_cls
+
+    # 2b. Path-level PROTECTED checks (always win over archive/cache/review rules).
+    for cred_dir, label in (
+        (".ssh", "SSH credentials (.ssh)"),
+        (".gnupg", "GPG keyring (.gnupg)"),
+        (".aws", "AWS credentials (.aws)"),
+        (".kube", "Kubernetes config (.kube)"),
+    ):
+        if cred_dir in rel_parts:
+            idx = rel_parts.index(cred_dir)
+            broot = _join_root_parts(norm_root, rel_parts[:idx + 1])
+            return (
+                "credentials_auth",
+                label,
+                SAFETY_PROTECTED,
+                broot,
+                "Protected auth/credential directory; never delete",
+            )
+
+    if ".config" in rel_parts:
+        idx = _find_subseq(rel_parts, (".config", "gh"))
+        if idx != -1:
+            broot = _join_root_parts(norm_root, rel_parts[:idx + 2])
+            return (
+                "credentials_auth",
+                "GitHub CLI auth (.config/gh)",
+                SAFETY_PROTECTED,
+                broot,
+                "Protected CLI authentication directory; never delete",
+            )
+
+    if "deployment" in rel_parts or "deployments" in rel_parts:
+        for db_seq in (("deployment", "data"), ("deployments", "data")):
+            idx = _find_subseq(rel_parts, db_seq)
+            if idx != -1:
+                broot = _join_root_parts(norm_root, rel_parts[:idx + len(db_seq)])
+                return (
+                    "sqlite_databases",
+                    "deployment/data",
+                    SAFETY_PROTECTED,
+                    broot,
+                    "Protected live deployment data directory; never delete",
+                )
+
+    if ".git" in rel_parts:
+        idx = rel_parts.index(".git")
+        repo_root = _join_root_parts(norm_root, rel_parts[:idx])
+        return (
+            "git_worktrees",
+            "Git working trees",
+            SAFETY_PROTECTED,
+            repo_root,
+            "Protected git repository metadata/worktree; inspect with git status before changes",
+        )
+
+    if git_root is not None:
+        return (
+            "git_worktrees",
+            "Git working trees",
+            SAFETY_PROTECTED,
+            git_root,
+            "Contains .git directory; inspect with git status --short before changes",
+        )
+
+    # 3. SAFE_ARCHIVE checks (explicitly configured via DISK_AUDIT_ARCHIVE_DIRS).
+    if archive_dirs:
+        if eff_norm_path is None:
+            eff_norm_path = _join_root_parts(norm_root, rel_parts)
+        for adir in archive_dirs:
+            if _is_within(eff_norm_path, adir):
+                return (
+                    "configured_archive",
+                    "Configured archive dirs",
+                    SAFETY_SAFE_ARCHIVE,
+                    os.path.abspath(adir),
+                    "Historical archive directory (DISK_AUDIT_ARCHIVE_DIRS); verify checksums before offloading",
+                )
+
+    # 4. SAFE_CACHE checks (specific ~/.cache/<tool> and ~/.npm before generic .cache).
+    if ".cache" in rel_parts:
+        idx = rel_parts.index(".cache")
+        if idx + 1 < len(rel_parts):
+            sub = rel_parts[idx + 1]
+            rule = _CACHE_SUBDIR_RULES.get(sub)
+            broot = _join_root_parts(norm_root, rel_parts[:idx + 2])
+            if rule is not None:
+                bid, label, safety, note = rule
+                return (bid, label, safety, broot, note)
+        broot = _join_root_parts(norm_root, rel_parts[:idx + 1])
+        return (
+            "cache_other",
+            "~/.cache (other)",
+            SAFETY_SAFE_CACHE,
+            broot,
+            "User cache directory; inspect subdirectories before clearing",
+        )
+
+    if ".npm" in rel_parts:
+        idx = rel_parts.index(".npm")
+        broot = _join_root_parts(norm_root, rel_parts[:idx + 1])
+        return (
+            "cache_npm",
+            "~/.npm",
+            SAFETY_SAFE_CACHE,
+            broot,
+            "npm cache directory; verify with npm cache verify",
+        )
+
+    # 5. REVIEW_ONLY checks.
+    if "node_modules" in rel_parts:
+        idx = rel_parts.index("node_modules")
+        broot = _join_root_parts(norm_root, rel_parts[:idx + 1])
+        return (
+            "node_modules",
+            "node_modules",
+            SAFETY_REVIEW_ONLY,
+            broot,
+            "Dependency install tree; confirm project inactive and lockfile present before cleanup",
+        )
+
+    # Match standard system directories against relative parts (covers / and synthetic trees)
+    # and fall back to the precomputed scan-root system match when scanning directly.
+    if rel_parts and rel_parts[0] in ("tmp", "var"):
+        for seq, bid, label, note in _SYSTEM_DIR_RULES:
+            if len(rel_parts) >= len(seq) and rel_parts[:len(seq)] == seq:
+                broot = _join_root_parts(norm_root, seq)
+                return (bid, label, SAFETY_REVIEW_ONLY, broot, note)
+
+    return root_sys_cls
+
+
 def classify_path(
     entry_path: str,
     scan_root: str,
@@ -285,158 +521,38 @@ def classify_path(
     except ValueError:
         rel = norm_path
     rel_parts: tuple[str, ...] = () if rel == "." else _split_parts(rel)
-    abs_parts = _split_parts(norm_path)
-    root_parts = _split_parts(norm_root)
 
     # 1. File-level PROTECTED checks (apply anywhere, including inside cache/tmp).
-    if is_file and abs_parts:
-        prot_file = _is_protected_filename(abs_parts[-1])
-        if prot_file is not None:
-            bid, label, note = prot_file
-            return (bid, label, SAFETY_PROTECTED, os.path.dirname(norm_path), note)
+    if is_file:
+        fname = os.path.basename(norm_path)
+        if fname:
+            prot_file = _is_protected_filename(fname)
+            if prot_file is not None:
+                bid, label, note = prot_file
+                return (bid, label, SAFETY_PROTECTED, os.path.dirname(norm_path), note)
 
-    # 2. Path-level PROTECTED checks (always win over archive/cache/review rules).
-    for pdir in protected_dirs or ():
-        if _is_within(norm_path, pdir):
-            return (
-                "configured_protected",
-                "Configured protected dirs",
-                SAFETY_PROTECTED,
-                os.path.abspath(pdir),
-                "Protected via DISK_AUDIT_PROTECTED_DIRS; never delete",
-            )
-
-    for cred_dir, label in (
-        (".ssh", "SSH credentials (.ssh)"),
-        (".gnupg", "GPG keyring (.gnupg)"),
-        (".aws", "AWS credentials (.aws)"),
-        (".kube", "Kubernetes config (.kube)"),
-    ):
-        idx = _find_subseq(rel_parts, (cred_dir,))
-        if idx != -1:
-            broot = _join_root_parts(norm_root, rel_parts[:idx + 1])
-            return (
-                "credentials_auth",
-                label,
-                SAFETY_PROTECTED,
-                broot,
-                "Protected auth/credential directory; never delete",
-            )
-
-    idx = _find_subseq(rel_parts, (".config", "gh"))
-    if idx != -1:
-        broot = _join_root_parts(norm_root, rel_parts[:idx + 2])
-        return (
-            "credentials_auth",
-            "GitHub CLI auth (.config/gh)",
-            SAFETY_PROTECTED,
-            broot,
-            "Protected CLI authentication directory; never delete",
-        )
-
-    for db_seq in (("deployment", "data"), ("deployments", "data")):
-        idx = _find_subseq(rel_parts, db_seq)
-        if idx != -1:
-            broot = _join_root_parts(norm_root, rel_parts[:idx + len(db_seq)])
-            return (
-                "sqlite_databases",
-                "deployment/data",
-                SAFETY_PROTECTED,
-                broot,
-                "Protected live deployment data directory; never delete",
-            )
-
-    idx = _find_subseq(rel_parts, (".git",))
-    if idx != -1:
-        repo_root = _join_root_parts(norm_root, rel_parts[:idx])
-        return (
-            "git_worktrees",
-            "Git working trees",
-            SAFETY_PROTECTED,
-            repo_root,
-            "Protected git repository metadata/worktree; inspect with git status before changes",
-        )
-
+    git_root: str | None = None
     if git_repo_roots:
         cur = norm_path if not is_file else os.path.dirname(norm_path)
         while _is_within(cur, norm_root):
             if cur in git_repo_roots:
-                return (
-                    "git_worktrees",
-                    "Git working trees",
-                    SAFETY_PROTECTED,
-                    cur,
-                    "Contains .git directory; inspect with git status --short before changes",
-                )
+                git_root = cur
+                break
             parent = os.path.dirname(cur)
             if parent == cur:
                 break
             cur = parent
 
-    # 3. SAFE_ARCHIVE checks (explicitly configured via DISK_AUDIT_ARCHIVE_DIRS).
-    for adir in archive_dirs or ():
-        if _is_within(norm_path, adir):
-            return (
-                "configured_archive",
-                "Configured archive dirs",
-                SAFETY_SAFE_ARCHIVE,
-                os.path.abspath(adir),
-                "Historical archive directory (DISK_AUDIT_ARCHIVE_DIRS); verify checksums before offloading",
-            )
-
-    # 4. SAFE_CACHE checks (specific ~/.cache/<tool> and ~/.npm before generic .cache).
-    idx = _find_subseq(rel_parts, (".cache",))
-    if idx != -1:
-        if idx + 1 < len(rel_parts):
-            sub = rel_parts[idx + 1]
-            rule = _CACHE_SUBDIR_RULES.get(sub)
-            broot = _join_root_parts(norm_root, rel_parts[:idx + 2])
-            if rule is not None:
-                bid, label, safety, note = rule
-                return (bid, label, safety, broot, note)
-        broot = _join_root_parts(norm_root, rel_parts[:idx + 1])
-        return (
-            "cache_other",
-            "~/.cache (other)",
-            SAFETY_SAFE_CACHE,
-            broot,
-            "User cache directory; inspect subdirectories before clearing",
-        )
-
-    idx = _find_subseq(rel_parts, (".npm",))
-    if idx != -1:
-        broot = _join_root_parts(norm_root, rel_parts[:idx + 1])
-        return (
-            "cache_npm",
-            "~/.npm",
-            SAFETY_SAFE_CACHE,
-            broot,
-            "npm cache directory; verify with npm cache verify",
-        )
-
-    # 5. REVIEW_ONLY checks.
-    idx = _find_subseq(rel_parts, ("node_modules",))
-    if idx != -1:
-        broot = _join_root_parts(norm_root, rel_parts[:idx + 1])
-        return (
-            "node_modules",
-            "node_modules",
-            SAFETY_REVIEW_ONLY,
-            broot,
-            "Dependency install tree; confirm project inactive and lockfile present before cleanup",
-        )
-
-    # Match standard system directories against relative parts (covers / and synthetic trees)
-    # and against absolute parts when scanning that system directory directly.
-    for seq, bid, label, note in _SYSTEM_DIR_RULES:
-        if len(rel_parts) >= len(seq) and rel_parts[:len(seq)] == seq:
-            broot = _join_root_parts(norm_root, seq)
-            return (bid, label, SAFETY_REVIEW_ONLY, broot, note)
-        if root_parts == seq or (len(seq) >= 2 and root_parts[:len(seq)] == seq):
-            broot = os.path.join(DEFAULT_MOUNT, *seq)
-            return (bid, label, SAFETY_REVIEW_ONLY, broot, note)
-
-    return None
+    root_sys_cls = _match_root_system_rule(_split_parts(norm_root))
+    return _classify_rel_parts(
+        norm_root,
+        rel_parts,
+        git_root=git_root,
+        protected_dirs=protected_dirs,
+        archive_dirs=archive_dirs,
+        root_sys_cls=root_sys_cls,
+        norm_path=norm_path,
+    )
 
 
 def _compute_disk_info(
@@ -656,6 +772,31 @@ def _add_bucket_usage(
             samples.append(sample_path)
 
 
+def _normalize_excludes(
+    scan_roots: Sequence[str],
+    exclude: Sequence[str] | None,
+) -> frozenset[str]:
+    if not exclude:
+        return frozenset()
+    normalized: set[str] = set()
+    for raw in exclude:
+        if not isinstance(raw, str) or not raw.strip():
+            raise ValueError(f"exclude path must be a non-empty string (got {raw!r})")
+        item = os.path.expanduser(raw.strip())
+        if os.path.isabs(item):
+            normalized.add(os.path.abspath(item))
+        else:
+            for sr in scan_roots:
+                normalized.add(os.path.abspath(os.path.join(sr, item)))
+    return frozenset(normalized)
+
+
+def _top_dir_for_rel_parts(scan_root: str, rel_parts: tuple[str, ...]) -> str:
+    if not rel_parts:
+        return scan_root
+    return _join_root_parts(scan_root, (rel_parts[0],))
+
+
 def audit_disk_usage(
     mount: str | None = None,
     root: str | None = None,
@@ -671,6 +812,7 @@ def audit_disk_usage(
     protected_dirs: Sequence[str] | None = None,
     archive_dirs: Sequence[str] | None = None,
     monotonic_fn: Callable[[], float] | None = None,
+    exclude: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     warn_val = _validate_nonneg_finite_float("warn_pct", warn_pct)
     crit_val = _validate_nonneg_finite_float("crit_pct", crit_pct)
@@ -741,6 +883,11 @@ def audit_disk_usage(
 
     disk_info, status = _compute_disk_info(effective_mount, warn_val, crit_val, pct_mode)
 
+    eff_protected_tuple = tuple(eff_protected)
+    eff_archive_tuple = tuple(eff_archive)
+    eff_protected_set = frozenset(eff_protected_tuple)
+    eff_archive_set = frozenset(eff_archive_tuple)
+    excluded_paths = _normalize_excludes(scan_roots, exclude)
     min_bytes = int(min_mb_val * _MIB)
     counts = {
         "dirs_scanned": 0,
@@ -748,6 +895,7 @@ def audit_disk_usage(
         "bytes_scanned": 0,
         "symlinks_skipped": 0,
         "cross_fs_skipped": 0,
+        "excluded_skipped": 0,
         "hardlinks_deduped": 0,
         "permission_errors": 0,
         "other_errors": 0,
@@ -758,101 +906,180 @@ def audit_disk_usage(
     seen_inodes: set[tuple[int, int]] = set()
     # dir_path -> [depth, bytes, files, owning_root]
     dir_stats: dict[str, list[Any]] = {}
+    dir_cls_cache: dict[str, tuple[str, str, str, str, str] | None] = {}
     buckets_map: dict[str, dict[str, Any]] = {}
     git_repo_roots: set[str] = set()
     timed_out = False
     pending_dirs = 0
+    incomplete_top_dirs_set: set[str] = set()
 
-    # BFS keeps top-level directories balanced if the soft deadline triggers.
-    queue: collections.deque[tuple[str, str, int, tuple[str, ...], int]] = collections.deque()
+    # Dual-priority BFS: when scanning "/", defer low-priority system/temp trees
+    # (/usr, /tmp, /etc, /snap) to q_lo so user/app/var directories are scanned first.
+    q_hi: collections.deque[
+        tuple[str, str, int, tuple[str, ...], tuple[str, ...], str | None, bool]
+    ] = collections.deque()
+    q_lo: collections.deque[
+        tuple[str, str, int, tuple[str, ...], tuple[str, ...], str | None, bool]
+    ] = collections.deque()
+    root_meta: dict[str, tuple[int, tuple[str, str, str, str, str] | None]] = {}
     for sr in scan_roots:
+        if sr in excluded_paths:
+            counts["excluded_skipped"] += 1
+            continue
         try:
             root_dev = os.stat(sr).st_dev
         except OSError as exc:
             _record_error(exc, sr, perm_error_samples, other_error_samples, counts)
             continue
-        queue.append((sr, sr, 0, (), root_dev))
+        root_meta[sr] = (root_dev, _match_root_system_rule(_split_parts(sr)))
+        q_hi.append((sr, sr, 0, (), (), None, False))
 
-    while queue:
+    while q_hi or q_lo:
         if deadline is not None and float(mono()) >= deadline:
             timed_out = True
-            pending_dirs = len(queue)
+            pending_dirs = len(q_hi) + len(q_lo)
+            for q in (q_hi, q_lo):
+                for q_sr, _, _, _, q_rel, _, _ in q:
+                    incomplete_top_dirs_set.add(_top_dir_for_rel_parts(q_sr, q_rel))
             break
-        sr, current, depth, ancestors, root_dev = queue.popleft()
+        if q_hi:
+            sr, current, depth, ancestors, rel_parts, parent_git_root, is_lo = q_hi.popleft()
+        else:
+            sr, current, depth, ancestors, rel_parts, parent_git_root, is_lo = q_lo.popleft()
+        root_dev, root_sys_cls = root_meta[sr]
         counts["dirs_scanned"] += 1
         entries_seen = 0
-        # Detect .git before iterating siblings so scandir order cannot miss worktree files.
-        if os.path.lexists(os.path.join(current, ".git")):
-            git_repo_roots.add(current)
         try:
             with os.scandir(current) as it:
-                for entry in it:
-                    entries_seen += 1
-                    if (
-                        deadline is not None
-                        and (entries_seen % _BUDGET_CHECK_INTERVAL) == 0
-                        and float(mono()) >= deadline
-                    ):
-                        timed_out = True
-                        pending_dirs = len(queue) + 1
-                        break
-                    try:
-                        if entry.is_symlink():
-                            counts["symlinks_skipped"] += 1
-                            continue
-                        if entry.name == ".git":
-                            git_repo_roots.add(current)
-                        if entry.is_dir(follow_symlinks=False):
-                            st = entry.stat(follow_symlinks=False)
-                            if st.st_dev != root_dev:
-                                counts["cross_fs_skipped"] += 1
-                                if len(cross_fs_mounts) < _MAX_CROSS_FS_SAMPLES:
-                                    cross_fs_mounts.append(entry.path)
-                                continue
-                            child_depth = depth + 1
-                            child_path = entry.path
-                            if child_depth <= max_depth_val:
-                                dir_stats[child_path] = [child_depth, 0, 0, sr]
-                                child_ancestors = ancestors + (child_path,)
-                            else:
-                                child_ancestors = ancestors
-                            queue.append((sr, child_path, child_depth, child_ancestors, root_dev))
-                        elif entry.is_file(follow_symlinks=False):
-                            st = entry.stat(follow_symlinks=False)
-                            if st.st_dev != root_dev:
-                                counts["cross_fs_skipped"] += 1
-                                if len(cross_fs_mounts) < _MAX_CROSS_FS_SAMPLES:
-                                    cross_fs_mounts.append(entry.path)
-                                continue
-                            if st.st_nlink > 1:
-                                inode_key = (st.st_dev, st.st_ino)
-                                if inode_key in seen_inodes:
-                                    counts["hardlinks_deduped"] += 1
-                                    continue
-                                seen_inodes.add(inode_key)
-                            sz = st.st_size
-                            counts["files_scanned"] += 1
-                            counts["bytes_scanned"] += sz
-                            for anc_path in ancestors:
-                                acc = dir_stats[anc_path]
-                                acc[1] += sz
-                                acc[2] += 1
-                            cls = classify_path(
-                                entry.path,
-                                sr,
-                                is_file=True,
-                                git_repo_roots=git_repo_roots,
-                                protected_dirs=eff_protected,
-                                archive_dirs=eff_archive,
-                            )
-                            if cls is not None:
-                                _add_bucket_usage(buckets_map, cls, sz, 1, entry.path)
-                    except OSError as exc:
-                        _record_error(exc, entry.path, perm_error_samples, other_error_samples, counts)
+                entries = list(it)
         except OSError as exc:
             _record_error(exc, current, perm_error_samples, other_error_samples, counts)
+            continue
+
+        # Detect .git in memory from scandir entries (zero extra lstat/lexists calls).
+        cur_git_root = parent_git_root
+        for _e in entries:
+            if _e.name == ".git":
+                git_repo_roots.add(current)
+                cur_git_root = current
+                break
+
+        # Cache directory-level classification once per directory.
+        dir_cls = _classify_rel_parts(
+            sr,
+            rel_parts,
+            git_root=cur_git_root,
+            protected_dirs=eff_protected_tuple,
+            archive_dirs=eff_archive_tuple,
+            root_sys_cls=root_sys_cls,
+        )
+        dir_cls_cache[current] = dir_cls
+
+        for entry in entries:
+            entries_seen += 1
+            if (
+                deadline is not None
+                and (entries_seen % _BUDGET_CHECK_INTERVAL) == 0
+                and float(mono()) >= deadline
+            ):
+                timed_out = True
+                pending_dirs = len(q_hi) + len(q_lo) + 1
+                incomplete_top_dirs_set.add(_top_dir_for_rel_parts(sr, rel_parts))
+                for q in (q_hi, q_lo):
+                    for q_sr, _, _, _, q_rel, _, _ in q:
+                        incomplete_top_dirs_set.add(_top_dir_for_rel_parts(q_sr, q_rel))
+                break
+            try:
+                if excluded_paths and entry.path in excluded_paths:
+                    counts["excluded_skipped"] += 1
+                    continue
+                if entry.is_symlink():
+                    counts["symlinks_skipped"] += 1
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    st = entry.stat(follow_symlinks=False)
+                    if st.st_dev != root_dev:
+                        counts["cross_fs_skipped"] += 1
+                        if len(cross_fs_mounts) < _MAX_CROSS_FS_SAMPLES:
+                            cross_fs_mounts.append(entry.path)
+                        continue
+                    child_depth = depth + 1
+                    child_path = entry.path
+                    child_rel_parts = rel_parts + (entry.name,)
+                    if child_depth <= max_depth_val:
+                        dir_stats[child_path] = [child_depth, 0, 0, sr]
+                        child_ancestors = ancestors + (child_path,)
+                    else:
+                        child_ancestors = ancestors
+                    child_is_lo = is_lo or (
+                        sr == DEFAULT_MOUNT
+                        and depth == 0
+                        and entry.name in _LOW_PRIORITY_ROOT_DIRS
+                    )
+                    target_q = q_lo if child_is_lo else q_hi
+                    target_q.append((
+                        sr,
+                        child_path,
+                        child_depth,
+                        child_ancestors,
+                        child_rel_parts,
+                        cur_git_root,
+                        child_is_lo,
+                    ))
+                elif entry.is_file(follow_symlinks=False):
+                    st = entry.stat(follow_symlinks=False)
+                    if st.st_dev != root_dev:
+                        counts["cross_fs_skipped"] += 1
+                        if len(cross_fs_mounts) < _MAX_CROSS_FS_SAMPLES:
+                            cross_fs_mounts.append(entry.path)
+                        continue
+                    if st.st_nlink > 1:
+                        inode_key = (st.st_dev, st.st_ino)
+                        if inode_key in seen_inodes:
+                            counts["hardlinks_deduped"] += 1
+                            continue
+                        seen_inodes.add(inode_key)
+                    sz = st.st_size
+                    counts["files_scanned"] += 1
+                    counts["bytes_scanned"] += sz
+                    for anc_path in ancestors:
+                        acc = dir_stats[anc_path]
+                        acc[1] += sz
+                        acc[2] += 1
+                    ename = entry.name
+                    prot_file = _is_protected_filename(ename)
+                    if prot_file is not None:
+                        bid, label, note = prot_file
+                        cls: tuple[str, str, str, str, str] | None = (
+                            bid,
+                            label,
+                            SAFETY_PROTECTED,
+                            current,
+                            note,
+                        )
+                    elif (
+                        ename in _FILE_RECLASSIFY_NAMES
+                        or (eff_protected_set and entry.path in eff_protected_set)
+                        or (eff_archive_set and entry.path in eff_archive_set)
+                    ):
+                        cls = _classify_rel_parts(
+                            sr,
+                            rel_parts + (ename,),
+                            git_root=cur_git_root,
+                            protected_dirs=eff_protected_tuple,
+                            archive_dirs=eff_archive_tuple,
+                            root_sys_cls=root_sys_cls,
+                        )
+                    else:
+                        cls = dir_cls
+                    if cls is not None:
+                        _add_bucket_usage(buckets_map, cls, sz, 1, entry.path)
+            except OSError as exc:
+                _record_error(exc, entry.path, perm_error_samples, other_error_samples, counts)
         if timed_out:
             break
+
+    incomplete_top_dirs = sorted(incomplete_top_dirs_set)
 
     # Finalize buckets sorted by descending bytes, then safety tag order, then id.
     buckets_list: list[dict[str, Any]] = []
@@ -879,14 +1106,17 @@ def audit_disk_usage(
     for dpath, (ddepth, dbytes, dfiles, sr) in dir_stats.items():
         if dbytes < min_bytes:
             continue
-        cls = classify_path(
-            dpath,
-            sr,
-            is_file=False,
-            git_repo_roots=git_repo_roots,
-            protected_dirs=eff_protected,
-            archive_dirs=eff_archive,
-        )
+        if dpath in dir_cls_cache:
+            cls = dir_cls_cache[dpath]
+        else:
+            cls = classify_path(
+                dpath,
+                sr,
+                is_file=False,
+                git_repo_roots=git_repo_roots,
+                protected_dirs=eff_protected_tuple,
+                archive_dirs=eff_archive_tuple,
+            )
         if cls is not None:
             bid = cls[0]
             safety = cls[2]
@@ -939,16 +1169,19 @@ def audit_disk_usage(
             "max_depth": max_depth_val,
             "min_mb": min_mb_val,
             "timeout_sec": timeout_val,
+            "exclude": sorted(excluded_paths),
         },
         "scan": {
             "timed_out": timed_out,
             "pending_dirs": pending_dirs,
+            "incomplete_top_dirs": incomplete_top_dirs,
             "dirs_scanned": counts["dirs_scanned"],
             "files_scanned": counts["files_scanned"],
             "bytes_scanned": counts["bytes_scanned"],
             "symlinks_skipped": counts["symlinks_skipped"],
             "cross_fs_skipped": counts["cross_fs_skipped"],
             "cross_fs_mounts": cross_fs_mounts,
+            "excluded_skipped": counts["excluded_skipped"],
             "hardlinks_deduped": counts["hardlinks_deduped"],
         },
         "buckets": buckets_list,
@@ -997,6 +1230,9 @@ def _print_text(data: dict[str, Any], show_plan: bool) -> None:
     )
     if s["timed_out"]:
         print(f"  note: soft deadline reached (pending_dirs={s['pending_dirs']}); results are partial")
+        inc = s.get("incomplete_top_dirs") or []
+        if inc:
+            print(f"  incomplete_top_dirs: {', '.join(inc)}")
 
     print("\nBuckets:")
     if not data["buckets"]:
@@ -1077,6 +1313,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--max-depth", type=int, default=DEFAULT_MAX_DEPTH, help="Max depth relative to root for top_dirs (default: 3)")
     ap.add_argument("--min-mb", type=float, default=DEFAULT_MIN_MB, help="Minimum MiB threshold for top_dirs (default: 50)")
     ap.add_argument("--timeout-sec", type=float, default=DEFAULT_TIMEOUT_SEC, help="Soft traversal deadline in seconds, 0=none (default: 20)")
+    ap.add_argument("--exclude", action="append", default=None, metavar="PATH", help="Exclude path prefix from traversal (repeatable)")
     ap.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
     ap.add_argument("--plan", action="store_true", help="Emit conservative copy-pasteable dry-run/inspection commands")
     ap.add_argument("--strict-exit", action="store_true", help="Exit 0 on OK, 1 on WARN, 2 on CRIT")
@@ -1098,6 +1335,7 @@ def main(argv: list[str] | None = None) -> int:
             min_mb=args.min_mb,
             timeout_sec=args.timeout_sec,
             include_plan=args.plan,
+            exclude=args.exclude,
         )
     except (ValueError, FileNotFoundError, NotADirectoryError, OSError) as exc:
         print(f"disk-audit error: {exc}", file=sys.stderr)

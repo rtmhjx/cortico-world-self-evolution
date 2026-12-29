@@ -485,5 +485,157 @@ class EvoCliTest(unittest.TestCase):
                 self.assertIn("CONSTITUTION.md", s["protectedBoundaryGuard"])
 
 
+class FailureRateOutlierThresholdTest(unittest.TestCase):
+    """HIGH severity for failure_rate_outlier guards top-tool count with failure rate."""
+
+    def _run_signals_with_counts(
+        self,
+        *,
+        total_calls: int,
+        tool_counts: dict[str, int],
+        failed_by_tool: dict[str, int],
+    ) -> list[dict]:
+        with tempfile.TemporaryDirectory(prefix="evo-rate-guard-") as td:
+            root = Path(td)
+            stream_dir = root / "main"
+            run_dir = stream_dir / "r-rate-guard"
+            run_dir.mkdir(parents=True, exist_ok=True)
+            now = dt.datetime.now().astimezone()
+            t0 = now - dt.timedelta(hours=1)
+            recs: list[dict] = []
+            seq = 1
+            emitted = 0
+            for tname, tcnt in tool_counts.items():
+                fcnt = failed_by_tool.get(tname, 0)
+                for i in range(tcnt):
+                    is_fail = i < fcnt
+                    recs.append({
+                        "seq": seq,
+                        "ts": (t0 + dt.timedelta(seconds=seq)).isoformat(),
+                        "round": seq,
+                        "resp": f"w{seq}",
+                        "tool": tname,
+                        "durMs": 10,
+                        "chars": 16,
+                        "args": {"script": f"echo {seq}"} if tname == "workspace_run" else {"paths": [f"f{seq}.txt"]},
+                        "receipt": f"RUN exit=1 (10ms, 16B)\nErr: boom-{seq}" if is_fail else "OK",
+                        **({"failed": True} if is_fail else {}),
+                    })
+                    seq += 1
+                    emitted += 1
+            for i in range(total_calls - emitted):
+                recs.append({
+                    "seq": seq,
+                    "ts": (t0 + dt.timedelta(seconds=seq)).isoformat(),
+                    "round": seq,
+                    "resp": f"ok{seq}",
+                    "tool": "workspace_read",
+                    "durMs": 10,
+                    "chars": 4,
+                    "args": {"paths": [f"ok{i}.txt"]},
+                    "receipt": "READ ok",
+                })
+                seq += 1
+            (run_dir / "toolcalls.jsonl").write_text(
+                "\n".join(json.dumps(r) for r in recs) + "\n",
+                encoding="utf-8",
+            )
+            empty = root / "absent"
+            sig = evo_mod.compute_signals(
+                stream_filter="main",
+                hours=24,
+                stream_dirs={"main": stream_dir},
+                now_dt=now,
+                ledger_file=empty,
+                episodes_file=empty,
+                kit_registry_file=empty,
+                use_cache=False,
+                max_signals=20,
+            )
+            return [s for s in sig["signals"] if s["category"] == "failure_rate_outlier"]
+
+    def test_high_volume_low_rate_downgraded_to_medium(self) -> None:
+        # 49/2440 = 2.01% global, workspace_run = 32/882 = 3.63%
+        hits = self._run_signals_with_counts(
+            total_calls=2440,
+            tool_counts={"workspace_run": 882, "mem_read": 26, "workspace_edit": 41, "other_tool": 500},
+            failed_by_tool={"workspace_run": 32, "mem_read": 5, "workspace_edit": 5, "other_tool": 7},
+        )
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["severity"], "medium")
+        self.assertEqual(hits[0]["metrics"]["failedCalls"], 49)
+        self.assertEqual(hits[0]["metrics"]["topFailedTools"][0], {"tool": "workspace_run", "failed": 32, "total": 882})
+
+    def test_top_tool_25_below_6pct_is_medium(self) -> None:
+        hits = self._run_signals_with_counts(
+            total_calls=1000,
+            tool_counts={"workspace_run": 500},
+            failed_by_tool={"workspace_run": 25},
+        )
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["severity"], "medium")
+
+    def test_top_tool_25_at_or_above_6pct_is_high(self) -> None:
+        hits_exact = self._run_signals_with_counts(
+            total_calls=1000,
+            tool_counts={"workspace_run": 500},
+            failed_by_tool={"workspace_run": 30},  # 30/500 = 0.06 exact boundary
+        )
+        self.assertEqual(len(hits_exact), 1)
+        self.assertEqual(hits_exact[0]["severity"], "high")
+
+        hits_above = self._run_signals_with_counts(
+            total_calls=1000,
+            tool_counts={"workspace_run": 400},
+            failed_by_tool={"workspace_run": 25},  # 25/400 = 0.0625 > 0.06
+        )
+        self.assertEqual(len(hits_above), 1)
+        self.assertEqual(hits_above[0]["severity"], "high")
+
+    def test_top_tool_24_at_6pct_stays_medium(self) -> None:
+        hits = self._run_signals_with_counts(
+            total_calls=1000,
+            tool_counts={"workspace_run": 400},
+            failed_by_tool={"workspace_run": 24},  # 24 < 25, global 2.4% < 8%
+        )
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["severity"], "medium")
+
+    def test_global_8pct_stays_high_without_top_tool_25(self) -> None:
+        hits = self._run_signals_with_counts(
+            total_calls=200,
+            tool_counts={"tool_a": 100, "tool_b": 100},
+            failed_by_tool={"tool_a": 8, "tool_b": 8},  # 16/200 = 8.0% global
+        )
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["severity"], "high")
+
+    def test_low_sample_and_non_outlier_unchanged(self) -> None:
+        # 14/500 (2.8%), global 1.4% -> no signal
+        hits_none = self._run_signals_with_counts(
+            total_calls=1000,
+            tool_counts={"workspace_run": 500},
+            failed_by_tool={"workspace_run": 14},
+        )
+        self.assertEqual(hits_none, [])
+
+        # Low-sample tool: 4/10 (40%, failed < 5) -> no signal
+        hits_small = self._run_signals_with_counts(
+            total_calls=30,
+            tool_counts={"workspace_run": 10},
+            failed_by_tool={"workspace_run": 4},
+        )
+        self.assertEqual(hits_small, [])
+
+        # Concentrated small tool in larger global sample: 5/10 (50%), global 5% -> medium
+        hits_conc_med = self._run_signals_with_counts(
+            total_calls=100,
+            tool_counts={"workspace_edit": 10},
+            failed_by_tool={"workspace_edit": 5},
+        )
+        self.assertEqual(len(hits_conc_med), 1)
+        self.assertEqual(hits_conc_med[0]["severity"], "medium")
+
+
 if __name__ == "__main__":
     unittest.main()

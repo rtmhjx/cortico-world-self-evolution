@@ -726,5 +726,274 @@ class TestDiskAuditKitIntegration(unittest.TestCase):
         self.assertIn("kit test summary: 1 passed, 0 failed", res.stdout)
 
 
+class TestDiskAuditPerfPriorityAndExtensions(unittest.TestCase):
+    def test_dir_classification_cache_avoids_per_file_classify_path(self) -> None:
+        mod = _load_mod()
+        with tempfile.TemporaryDirectory(prefix="disk-audit-cache-") as td:
+            root = Path(td)
+            cache_dir = root / "home" / "sample" / ".cache" / "pip"
+            for idx in range(30):
+                _write_sized(cache_dir / f"wheel_{idx:02d}.whl", 100)
+            # File-level PROTECTED inside SAFE_CACHE must still override directory classification.
+            _write_sized(cache_dir / "secret.sqlite", 250)
+            _write_sized(cache_dir / ".env", 50)
+            # Exact file match in DISK_AUDIT_PROTECTED_DIRS must also override SAFE_CACHE.
+            exact_prot_file = cache_dir / "pinned.bin"
+            _write_sized(exact_prot_file, 120)
+            # Directory-level configured_protected / configured_archive must also work with cache.
+            prot_dir = root / "live-state"
+            arch_dir = root / "archives"
+            _write_sized(prot_dir / "keep.bin", 400)
+            _write_sized(arch_dir / "old.tar", 600)
+
+            orig_rel = mod._classify_rel_parts
+            with (
+                mock.patch.object(mod, "_classify_rel_parts", wraps=orig_rel) as spy_rel,
+                mock.patch.object(
+                    mod,
+                    "classify_path",
+                    side_effect=AssertionError("classify_path should not be called in hot loop"),
+                ),
+            ):
+                data = mod.audit_disk_usage(
+                    root=str(root),
+                    min_mb=0,
+                    protected_dirs=[str(prot_dir), str(exact_prot_file)],
+                    archive_dirs=[str(arch_dir)],
+                )
+
+            # Only directories + 1 exact-file configured_protected lookup — far fewer than 35 files.
+            self.assertEqual(spy_rel.call_count, data["scan"]["dirs_scanned"] + 1)
+            self.assertEqual(data["scan"]["files_scanned"], 35)
+            by_id = {b["id"]: b for b in data["buckets"]}
+            self.assertEqual(by_id["cache_pip"]["bytes"], 3000)
+            self.assertEqual(by_id["sqlite_databases"]["bytes"], 250)
+            self.assertEqual(by_id["credentials_auth"]["bytes"], 50)
+            self.assertEqual(by_id["configured_protected"]["bytes"], 520)
+            self.assertEqual(by_id["configured_archive"]["bytes"], 600)
+
+    def test_git_detection_in_memory_without_lexists(self) -> None:
+        mod = _load_mod()
+        with tempfile.TemporaryDirectory(prefix="disk-audit-git-") as td:
+            root = Path(td)
+            # Directory .git with sibling files before & after alphabetically
+            _write_sized(root / "repo_dir" / "aaa_before.bin", 400)
+            _write_sized(root / "repo_dir" / ".git" / "HEAD", 20)
+            _write_sized(root / "repo_dir" / "zzz_after" / "code.py", 300)
+            # File .git (git worktree / submodule pointer)
+            _write_sized(root / "repo_file" / "aaa_wt.bin", 500)
+            _write_sized(root / "repo_file" / ".git", 30)
+
+            with mock.patch.object(
+                mod.os.path,
+                "lexists",
+                side_effect=AssertionError("os.path.lexists must not be called"),
+            ):
+                data = mod.audit_disk_usage(root=str(root), min_mb=0)
+
+            by_id = {b["id"]: b for b in data["buckets"]}
+            self.assertIn("git_worktrees", by_id)
+            self.assertEqual(by_id["git_worktrees"]["safety"], "PROTECTED")
+            self.assertEqual(by_id["git_worktrees"]["bytes"], 400 + 20 + 300 + 500 + 30)
+
+    def test_dual_priority_queue_for_root_slash_and_incomplete_top_dirs(self) -> None:
+        mod = _load_mod()
+        with tempfile.TemporaryDirectory(prefix="disk-audit-prio-") as td:
+            backing = Path(td)
+            _write_sized(backing / "usr" / "share" / "doc.txt", 500)
+            _write_sized(backing / "tmp" / "junk.bin", 600)
+            _write_sized(backing / "etc" / "conf.ini", 100)
+            _write_sized(backing / "snap" / "pkg" / "a.bin", 200)
+            _write_sized(backing / "home" / "sample" / "Documents" / "big.bin", 4096)
+            _write_sized(backing / "var" / "log" / "sys.log", 800)
+            _write_sized(backing / "opt" / "app.bin", 300)
+
+            real_dev = os.stat(backing).st_dev
+            orig_scandir = os.scandir
+            visited: list[str] = []
+
+            def _to_backing(vpath: str) -> Path:
+                rel = vpath.lstrip("/")
+                return backing / rel if rel else backing
+
+            class _VirtEntry:
+                def __init__(self, real_entry: os.DirEntry[str], vparent: str):
+                    self._e = real_entry
+                    self.name = real_entry.name
+                    self.path = f"/{real_entry.name}" if vparent == "/" else f"{vparent}/{real_entry.name}"
+
+                def is_symlink(self) -> bool:
+                    return self._e.is_symlink()
+
+                def is_dir(self, follow_symlinks: bool = False) -> bool:
+                    return self._e.is_dir(follow_symlinks=follow_symlinks)
+
+                def is_file(self, follow_symlinks: bool = False) -> bool:
+                    return self._e.is_file(follow_symlinks=follow_symlinks)
+
+                def stat(self, follow_symlinks: bool = False):
+                    return self._e.stat(follow_symlinks=follow_symlinks)
+
+            class _VirtScanCtx:
+                def __init__(self, vpath: str):
+                    visited.append(vpath)
+                    self._vpath = vpath
+                    self._ctx = orig_scandir(_to_backing(vpath))
+
+                def __enter__(self):
+                    it = self._ctx.__enter__()
+                    # Deliberately yield low-priority dirs first to prove q_hi beats scandir order.
+                    raw = sorted(list(it), key=lambda e: (0 if e.name in ("usr", "tmp", "etc", "snap") else 1, e.name))
+                    return iter([_VirtEntry(e, self._vpath) for e in raw])
+
+                def __exit__(self, exc_type, exc, tb):
+                    return self._ctx.__exit__(exc_type, exc, tb)
+
+            fake_root_stat = type("_RootStat", (), {"st_dev": real_dev})()
+            with (
+                mock.patch.object(mod.os, "scandir", side_effect=lambda p: _VirtScanCtx(str(p))),
+                mock.patch.object(mod.os, "stat", return_value=fake_root_stat),
+                mock.patch.object(mod.os.path, "exists", return_value=True),
+                mock.patch.object(mod.os.path, "isdir", return_value=True),
+                mock.patch.object(mod.shutil, "disk_usage", return_value=_FakeUsage(10_000, 6_000, 4_000)),
+            ):
+                # 1. Full scan: all high-priority dirs & subdirs must be visited before any low-priority dir.
+                data_full = mod.audit_disk_usage(root="/", min_mb=0, timeout_sec=0)
+
+            self.assertFalse(data_full["scan"]["timed_out"])
+            self.assertEqual(data_full["scan"]["incomplete_top_dirs"], [])
+            hi_indices = [visited.index(p) for p in ("/home", "/home/sample", "/home/sample/Documents", "/var", "/var/log", "/opt")]
+            lo_indices = [visited.index(p) for p in ("/usr", "/tmp", "/etc", "/snap")]
+            self.assertLess(max(hi_indices), min(lo_indices), f"high-prio must finish before low-prio: {visited}")
+
+            # 2. Timed-out scan: stop right after q_hi finishes (7 dirs: /, /home, /opt, /var, /home/sample, /var/log, /home/sample/Documents).
+            visited.clear()
+            # mono calls: start_mono + 7 loop-top checks before 8th hits deadline
+            ticks = iter([0.0] + [0.1] * 7 + [5.0] * 10)
+            with (
+                mock.patch.object(mod.os, "scandir", side_effect=lambda p: _VirtScanCtx(str(p))),
+                mock.patch.object(mod.os, "stat", return_value=fake_root_stat),
+                mock.patch.object(mod.os.path, "exists", return_value=True),
+                mock.patch.object(mod.os.path, "isdir", return_value=True),
+                mock.patch.object(mod.shutil, "disk_usage", return_value=_FakeUsage(10_000, 6_000, 4_000)),
+            ):
+                data_to = mod.audit_disk_usage(
+                    root="/",
+                    min_mb=0,
+                    timeout_sec=1.0,
+                    monotonic_fn=lambda: next(ticks, 5.0),
+                )
+
+            self.assertTrue(data_to["scan"]["timed_out"])
+            self.assertEqual(data_to["scan"]["incomplete_top_dirs"], ["/etc", "/snap", "/tmp", "/usr"])
+            # /home/sample/Documents (4096) + /var/log (800) + /opt (300) were all captured before timeout!
+            self.assertEqual(data_to["scan"]["bytes_scanned"], 4096 + 800 + 300)
+
+    def test_exclude_flag_repeatable_multi_root_and_validation(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="disk-audit-excl-") as td:
+            root = Path(td)
+            _write_sized(root / "keep" / "ok.bin", 1000)
+            _write_sized(root / "skip_abs" / "big.bin", 9000)
+            _write_sized(root / "nested" / "skip_rel" / "huge.bin", 8000)
+            _write_sized(root / "nested" / "stay.bin", 500)
+
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(SCRIPT_PATH),
+                    "--root",
+                    str(root),
+                    "--min-mb",
+                    "0",
+                    "--exclude",
+                    str(root / "skip_abs"),
+                    "--exclude",
+                    "nested/skip_rel",
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                env=_clean_env(),
+                timeout=15,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            data = json.loads(res.stdout)
+            self.assertEqual(data["scan"]["bytes_scanned"], 1500)
+            self.assertEqual(data["scan"]["excluded_skipped"], 2)
+            self.assertEqual(
+                data["limits"]["exclude"],
+                sorted([str(root / "skip_abs"), str(root / "nested" / "skip_rel")]),
+            )
+
+            # Multi-root relative --exclude applies to each root.
+            root_a = root / "multi-a"
+            root_b = root / "multi-b"
+            _write_sized(root_a / "keep.bin", 200)
+            _write_sized(root_a / "drop" / "x.bin", 5000)
+            _write_sized(root_b / "keep.bin", 300)
+            _write_sized(root_b / "drop" / "y.bin", 6000)
+            res_multi = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(SCRIPT_PATH),
+                    "--path",
+                    str(root_a),
+                    "--path",
+                    str(root_b),
+                    "--min-mb",
+                    "0",
+                    "--exclude",
+                    "drop",
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                env=_clean_env(),
+                timeout=15,
+            )
+            self.assertEqual(res_multi.returncode, 0, res_multi.stderr)
+            multi_data = json.loads(res_multi.stdout)
+            self.assertEqual(multi_data["scan"]["bytes_scanned"], 500)
+            self.assertEqual(multi_data["scan"]["excluded_skipped"], 2)
+
+            # Empty --exclude must fail with exit code 2
+            res_bad = subprocess.run(
+                [sys.executable, "-B", str(SCRIPT_PATH), "--root", str(root), "--exclude", "   "],
+                capture_output=True,
+                text=True,
+                env=_clean_env(),
+                timeout=15,
+            )
+            self.assertEqual(res_bad.returncode, 2)
+
+    def test_incomplete_top_dirs_in_text_output(self) -> None:
+        mod = _load_mod()
+        with tempfile.TemporaryDirectory(prefix="disk-audit-inc-text-") as td:
+            root = Path(td)
+            for name in ("alpha", "beta", "gamma"):
+                _write_sized(root / name / "f.bin", 100)
+            ticks = iter([0.0, 0.0, 10.0, 10.0, 10.0])
+            data = mod.audit_disk_usage(
+                root=str(root),
+                min_mb=0,
+                timeout_sec=1.0,
+                monotonic_fn=lambda: next(ticks, 10.0),
+            )
+            self.assertTrue(data["scan"]["timed_out"])
+            self.assertEqual(
+                data["scan"]["incomplete_top_dirs"],
+                sorted([str(root / "alpha"), str(root / "beta"), str(root / "gamma")]),
+            )
+            import io
+            buf = io.StringIO()
+            with mock.patch.object(mod.sys, "stdout", buf):
+                mod._print_text(data, show_plan=False)
+            out = buf.getvalue()
+            self.assertIn("incomplete_top_dirs:", out)
+            self.assertIn(str(root / "alpha"), out)
+
+
 if __name__ == "__main__":
     unittest.main()

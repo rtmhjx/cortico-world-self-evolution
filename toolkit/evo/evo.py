@@ -2173,9 +2173,21 @@ def _compute_signals_core(
         top_tool_str = ",".join(f"{t['tool']}={t['failed']}/{t['total']}" for t in top_fail_tools) or "none"
         stream_str = ",".join(f"{k}={v}" for k, v in top_fail_streams.items()) or "none"
         fail_pct = round(100.0 * fail_rate, 2)
+        top_tool_fail_rate = (
+            (top_fail_tools[0]["failed"] / top_fail_tools[0]["total"])
+            if top_fail_tools and top_fail_tools[0]["total"] > 0
+            else 0.0
+        )
         sev = (
             "high"
-            if (fail_rate >= 0.08 or (top_fail_tools and top_fail_tools[0]["failed"] >= 25))
+            if (
+                fail_rate >= 0.08
+                or (
+                    top_fail_tools
+                    and top_fail_tools[0]["failed"] >= 25
+                    and top_tool_fail_rate >= 0.06
+                )
+            )
             else "medium"
         )
         title = (
