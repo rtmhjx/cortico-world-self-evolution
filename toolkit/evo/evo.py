@@ -19,7 +19,7 @@ import sys
 import tempfile
 from bisect import bisect_left
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping, Sequence
 
 TOOLKIT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DATA_DIR = Path(
@@ -46,13 +46,70 @@ PROTECTED_BOUNDARY_GUARD = (
 )
 
 
-def default_stream_run_dirs() -> dict[str, Path]:
+StreamRunDirs = Path | str | Sequence[Path | str]
+
+
+def _canonical_path(path: str | os.PathLike[str]) -> str:
+    try:
+        return os.path.realpath(path)
+    except OSError:
+        return os.path.abspath(path)
+
+
+def _normalize_stream_run_dirs(value: StreamRunDirs) -> tuple[Path, ...]:
+    """Normalize one stream's run dir(s) into a real-path-deduplicated tuple of Paths."""
+    if isinstance(value, (str, os.PathLike)):
+        raw_items: tuple[Path | str, ...] = (value,)
+    else:
+        raw_items = tuple(value)
+    out: list[Path] = []
+    seen_idx: dict[str, int] = {}
+    for item in raw_items:
+        if isinstance(item, str) and not item.strip():
+            continue
+        base_dir = Path(item)
+        key = _canonical_path(base_dir)
+        prev_idx = seen_idx.get(key)
+        if prev_idx is not None:
+            # Prefer the canonical non-symlink path when both symlink and target are provided.
+            if os.path.abspath(base_dir) == key and os.path.abspath(out[prev_idx]) != key:
+                out[prev_idx] = base_dir
+            continue
+        seen_idx[key] = len(out)
+        out.append(base_dir)
+    return tuple(out)
+
+
+def _parse_stream_run_dirs_value(value: Any) -> StreamRunDirs | None:
+    """Parse one stream entry from EVO_STREAMS_JSON (path, pathsep-delimited string, or sequence)."""
+    if isinstance(value, str):
+        parts = [part.strip() for part in value.split(os.pathsep) if part.strip()]
+    elif isinstance(value, Sequence) and not isinstance(value, (bytes, bytearray)):
+        parts = [item.strip() for item in value if isinstance(item, str) and item.strip()]
+    else:
+        return None
+    if not parts:
+        return None
+    normalized = _normalize_stream_run_dirs(parts)
+    if not normalized:
+        return None
+    return normalized[0] if len(normalized) == 1 else normalized
+
+
+def default_stream_run_dirs() -> dict[str, StreamRunDirs]:
     raw = os.environ.get("EVO_STREAMS_JSON", "").strip()
     if raw:
         try:
             loaded = json.loads(Path(raw).read_text(encoding="utf-8")) if not raw.startswith("{") else json.loads(raw)
             if isinstance(loaded, dict):
-                return {str(k): Path(str(v)) for k, v in loaded.items() if isinstance(k, str) and v}
+                out: dict[str, StreamRunDirs] = {}
+                for k, v in loaded.items():
+                    if not isinstance(k, str) or not k.strip():
+                        continue
+                    parsed = _parse_stream_run_dirs_value(v)
+                    if parsed is not None:
+                        out[k] = parsed
+                return out
         except Exception:
             pass
     return {
@@ -62,7 +119,7 @@ def default_stream_run_dirs() -> dict[str, Path]:
     }
 
 
-STREAM_RUN_DIRS = default_stream_run_dirs()
+STREAM_RUN_DIRS: dict[str, StreamRunDirs] = default_stream_run_dirs()
 
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{2,79}$")
 VALID_SOURCES = ("human", "self_log")
@@ -166,7 +223,7 @@ def compute_kit_skills_signature(skills: tuple[str, ...]) -> str:
 
 
 def _cache_file_key(fp: str) -> str:
-    return hashlib.sha256(os.path.abspath(fp).encode("utf-8")).hexdigest()[:24]
+    return hashlib.sha256(_canonical_path(fp).encode("utf-8")).hexdigest()[:24]
 
 
 def _load_toolcalls_cache(cache_path: Path, kit_sig: str) -> dict[str, dict[str, Any]]:
@@ -389,26 +446,52 @@ def _cache_digest(key: str, entry: dict[str, Any]) -> str:
     return hashlib.sha256((key + json.dumps(body, separators=(",", ":"))).encode()).hexdigest()
 
 
-def _select_streams(stream_filter: str, stream_dirs: dict[str, Path] | None, hours: float) -> dict[str, Path]:
+def _select_streams(
+    stream_filter: str,
+    stream_dirs: Mapping[str, StreamRunDirs] | None,
+    hours: float,
+) -> dict[str, StreamRunDirs]:
     if not math.isfinite(hours) or hours <= 0:
         raise ValueError("--hours must be positive and finite")
-    dirs = stream_dirs if stream_dirs is not None else default_stream_run_dirs()
+    dirs: Mapping[str, StreamRunDirs] = stream_dirs if stream_dirs is not None else default_stream_run_dirs()
     if stream_filter == "all":
-        return dirs
+        return dict(dirs)
     if stream_filter not in dirs:
         raise ValueError(f"Unknown stream: {stream_filter}")
     return {stream_filter: dirs[stream_filter]}
 
 
-def _log_files(dirs: dict[str, Path], cache: dict[str, dict[str, Any]]):
-    for stream, base in dirs.items():
-        for path in sorted(Path(base).glob("*/toolcalls.jsonl")):
+def _iter_stream_toolcall_files(value: StreamRunDirs) -> list[str]:
+    """Return toolcalls.jsonl paths across one or more run roots, deduplicated by real path."""
+    files: list[str] = []
+    seen_idx: dict[str, int] = {}
+    for base_dir in _normalize_stream_run_dirs(value):
+        if not base_dir.is_dir():
+            continue
+        for path in sorted(base_dir.glob("*/toolcalls.jsonl")):
+            fp = str(path)
+            resolved = _canonical_path(fp)
+            prev_idx = seen_idx.get(resolved)
+            if prev_idx is not None:
+                # Prefer the canonical non-symlink path when both symlink and target are scanned.
+                if os.path.abspath(fp) == resolved and os.path.abspath(files[prev_idx]) != resolved:
+                    files[prev_idx] = fp
+                continue
+            seen_idx[resolved] = len(files)
+            files.append(fp)
+    return files
+
+
+def _log_files(dirs: Mapping[str, StreamRunDirs], cache: dict[str, dict[str, Any]]):
+    for stream, base_dirs in dirs.items():
+        for fp in _iter_stream_toolcall_files(base_dirs):
+            path = Path(fp)
             try:
                 st = path.stat()
             except OSError:
                 continue
             stamp = [st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino]
-            key = _cache_file_key(str(path))
+            key = _cache_file_key(fp)
             entry = cache.get(key)
             if entry is not None and (
                 entry.get("stamp") != stamp or entry.get("digest") != _cache_digest(key, entry)
@@ -644,7 +727,7 @@ def _summarize_toolcalls_file(
 def _compute_stats_core(
     stream_filter: str = "all",
     hours: float = 24.0,
-    stream_dirs: dict[str, Path] | None = None,
+    stream_dirs: Mapping[str, StreamRunDirs] | None = None,
     now_dt: dt.datetime | None = None,
     episodes_file: Path | None = None,
     use_cache: bool = True,
@@ -854,7 +937,7 @@ def _compute_stats_core(
 def compute_stats(
     stream_filter: str = "all",
     hours: float = 24.0,
-    stream_dirs: dict[str, Path] | None = None,
+    stream_dirs: Mapping[str, StreamRunDirs] | None = None,
     now_dt: dt.datetime | None = None,
     episodes_file: Path | None = None,
     use_cache: bool = True,
@@ -1200,7 +1283,7 @@ def compute_failures(
     kind_filter: str = "all",
     limit: int = 20,
     group_by: str = "none",
-    stream_dirs: dict[str, Path] | None = None,
+    stream_dirs: Mapping[str, StreamRunDirs] | None = None,
     now_dt: dt.datetime | None = None,
     cache_path: Path | None = None,
     use_cache: bool = True,
@@ -1276,12 +1359,13 @@ def compute_failures(
     return result
 
 
-def _resolve_stream_dirs(data_dir: str | None) -> dict[str, Path] | None:
+def _resolve_stream_dirs(data_dir: str | Path | None) -> dict[str, StreamRunDirs] | None:
     if data_dir is None:
         return None
-    if not data_dir.strip():
+    raw = str(data_dir)
+    if not raw.strip():
         raise ValueError("--data-dir cannot be empty")
-    base = Path(data_dir)
+    base = Path(raw)
     if not base.is_dir():
         raise ValueError("--data-dir must be an existing directory")
     if (base / "runs").is_dir():
@@ -1501,7 +1585,7 @@ def _load_kit_registry_entries(registry_path: Path) -> list[dict[str, Any]]:
 def _compute_signals_core(
     stream_filter: str = "all",
     hours: float = 24.0,
-    stream_dirs: dict[str, Path] | None = None,
+    stream_dirs: Mapping[str, StreamRunDirs] | None = None,
     now_dt: dt.datetime | None = None,
     ledger_file: Path | None = None,
     episodes_file: Path | None = None,
@@ -1817,7 +1901,7 @@ def _compute_signals_core(
 def compute_signals(
     stream_filter: str = "all",
     hours: float = 24.0,
-    stream_dirs: dict[str, Path] | None = None,
+    stream_dirs: Mapping[str, StreamRunDirs] | None = None,
     now_dt: dt.datetime | None = None,
     ledger_file: Path | None = None,
     episodes_file: Path | None = None,
