@@ -282,6 +282,75 @@ _OS_ERROR = re.compile(
     r"""|[/~][^\s:]*:\s*permission denied|permission denied:\s*['"]?(?:/|\.\.?/|~)|^permission denied$""",
     re.I,
 )
+_JSON_OK_FALSE = re.compile(r'"ok"\s*:\s*false\b')
+_JSON_FIELD_CODE = re.compile(rf'"(code|errorCode|error)"\s*:\s*"({_CODE_NAME})"')
+_AUTH_TOKEN_NAME = r"(?:PEER_STREAM|AUTH|API|ACCESS|BEARER)_TOKEN"
+_AUTH_TOKEN_REQUIRED = re.compile(r"\bTOKEN_REQUIRED\b(?!\s*=)")
+_AUTH_TOKEN_ENV_ERROR = re.compile(
+    rf"(?:\b{_AUTH_TOKEN_NAME}_(?:MISSING|REQUIRED|INVALID|EXPIRED|DENIED|REJECTED|MISMATCH|EMPTY|UNSET|UNAUTHORIZED|FORBIDDEN)\b"
+    rf"|(?i:\b(?:missing|unset|empty|invalid|expired|denied|rejected|unauthorized|forbidden|bad|wrong|no|need|needs|require|requires|without)\b)[^\n]{{0,40}}\b{_AUTH_TOKEN_NAME}\b"
+    rf"|\b{_AUTH_TOKEN_NAME}\b[^\n]{{0,40}}(?i:\b(?:missing|unset|empty|invalid|expired|denied|rejected|unauthorized|forbidden|mismatch|required|not\s+(?:set|found|configured|provided|present|valid|defined|authorized)|must\s+be\s+set|absent|unavailable|failed|error)\b)"
+    rf"|\b{_AUTH_TOKEN_NAME}\s*=\s*(?:\"\"|''|\s*$)"
+    rf"|(?:^|[:\s])(?i:error|fatal|err|auth|unauthorized|401)\s*[:=-]?\s*[^\n]{{0,20}}\b{_AUTH_TOKEN_NAME}\b"
+    rf"|^{_AUTH_TOKEN_NAME}\s*$)",
+    re.M,
+)
+_GIT_CONFLICT_MSG = re.compile(
+    r"(?:\bCONFLICT\s*\([a-z/ -]+\):"
+    r"|(?i:\bmerge conflict\b"
+    r"|\brebase conflict\b"
+    r"|\bautomatic merge failed\b"
+    r"|\bfix conflicts and then commit\b"
+    r"|\bresolve all conflicts\b"
+    r"|\bafter resolving the conflicts\b"
+    r"|\bunresolved conflict\b"
+    r"|\bunmerged files\b"
+    r"|\bunmerged paths:"
+    r"|\bleftover conflict marker\b"
+    r"|\bfailed to merge in the changes\b))"
+)
+_GIT_MARKER_START = re.compile(r"^<{7}\s+\S+", re.M)
+_GIT_MARKER_SEP = re.compile(r"^={7}\s*$", re.M)
+_GIT_MARKER_END = re.compile(r"^>{7}\s+\S+", re.M)
+_GIT_MARKER_NAMED = re.compile(
+    r"^<{7}\s+(?:HEAD|ours|theirs|Updated upstream|Stashed changes)\s*$", re.M
+)
+_GIT_MARKER_INLINE = re.compile(r"(?:^|[:\s])<{7}\s+\S+.*?\s={7}\s.*?\s>{7}\s+\S+", re.S)
+_PATCH_FAILURE = re.compile(
+    r"(?:\bpatch:\s+\*{4}\s+"
+    r"|(?i:\b\d+\s+out of\s+\d+\s+hunks?\s+(?:failed|ignored)\b"
+    r"|\bhunk\s+#\d+\s+(?:failed|rejected)\b"
+    r"|\brejected\s+hunk\s+#\d+\b"
+    r"|\bsaving\s+rejects\s+to\s+file\b"
+    r"|\bapplying\s+patch\b[^\n]*\bwith\s+[1-9]\d*\s+rejects?\b"
+    r"|\bpatch\s+unexpectedly\s+ends\s+in\s+middle\s+of\s+line\b"
+    r"|\bcan't\s+find\s+file\s+to\s+patch\b"
+    r"|\breversed\s+\(or\s+previously\s+applied\)\s+patch\s+detected\b"
+    r"|\bpatch\s+does\s+not\s+apply\b"
+    r"|\bcorrupt\s+patch\s+at\s+line\b"
+    r"|\bmalformed\s+patch\s+at\s+line\b"
+    r"|\bpatch\s+fragment\s+without\s+header\b"
+    r"|\bno\s+valid\s+patches\s+in\s+input\b"
+    r"|\bpatch\s+failed\s+at\s+\d+\b"
+    r"|\berror:\s+patch\s+failed:"
+    r"|\bpatch\s+failed:\s+\S+:\d+"
+    r"|\bfailed\s+to\s+apply\s+patch\b))"
+)
+_RE_RUN_RESPONSE = re.compile(
+    r"^[ \t]*(?:(?:resp(?:onse)?|result|error|body)[ \t]*[:=][ \t]*)?(?=\{)",
+    re.M | re.I,
+)
+_RE_RUN_DIAGNOSTIC = re.compile(
+    rf"^(?:(?:error|fatal|hint|auth|err|warning)\s*[:=-]|(?:HTTP\s+)?(?:401|403)\b"
+    rf"|(?:env(?:ironment)?(?: var(?:iable)?)?|missing|invalid|unset|no|need|required|bad|wrong)\b"
+    rf"|{_AUTH_TOKEN_NAME}(?:\b|_)|TOKEN_REQUIRED\b|(?:automatic )?merge (?:conflict|failed)"
+    rf"|rebase conflict|resolve all conflicts|unmerged (?:files|paths)|CONFLICT\s*\("
+    rf"|[^\s:]{{1,360}}:\d+: leftover conflict marker|<{{7}}|={{7}}|>{{7}}"
+    rf"|(?:applying |corrupt |malformed )?patch\b|(?:rejected )?hunk #|[0-9]+ out of [0-9]+ hunks?"
+    rf"|can't find file to patch|reversed \(or previously applied\)|no valid patches in input"
+    rf"|failed to apply patch|saving rejects to file)",
+    re.I,
+)
 
 
 def _traceback_class(raw: str) -> str | None:
@@ -332,14 +401,99 @@ def _cli_usage(body: str, status: int) -> bool:
     return False
 
 
+def _extract_embedded_json_error(body: str) -> str | None:
+    """Read response objects at line boundaries; quoted examples are not responses."""
+    if '"ok"' not in body or not _JSON_OK_FALSE.search(body):
+        return None
+    decoder = json.JSONDecoder()
+    picked = truncated = None
+    offset = count = 0
+    for match in _RE_RUN_RESPONSE.finditer(body):
+        if match.end() < offset:
+            continue
+        count += 1
+        if count > 128:
+            break
+        start = match.end()
+        try:
+            obj, offset = decoder.raw_decode(body, start)
+        except (ValueError, RecursionError):
+            # Only a prefix of a single flat response can safely be used when truncated.
+            line = body[start:].partition("\n")[0]
+            if "{" in line[1:] or "}" in line or not _JSON_OK_FALSE.search(line):
+                continue
+            found = {k: v for k, v in _JSON_FIELD_CODE.findall(line)}
+            for field in ("code", "errorCode", "error"):
+                if field in found:
+                    truncated = found[field]
+                    break
+            continue
+        if not isinstance(obj, dict) or obj.get("ok") is not False:
+            continue
+        for field in ("code", "errorCode", "error"):
+            value = obj.get(field)
+            candidates = (
+                [value.get(k) for k in ("code", "errorCode", "error")]
+                if field == "error" and isinstance(value, dict)
+                else [value]
+            )
+            candidate = next(
+                (
+                    s.strip()
+                    for s in candidates
+                    if isinstance(s, str) and re.fullmatch(_CODE_NAME, s.strip())
+                ),
+                None,
+            )
+            if candidate:
+                picked = candidate
+                break
+    return picked or truncated
+
+
+def _has_git_conflict(raw: str) -> bool:
+    """Detect git merge/rebase conflict messages or conflict markers."""
+    if _GIT_CONFLICT_MSG.search(raw):
+        return True
+    if _GIT_MARKER_START.search(raw) and (
+        _GIT_MARKER_SEP.search(raw)
+        or _GIT_MARKER_END.search(raw)
+        or _GIT_MARKER_NAMED.search(raw)
+    ):
+        return True
+    return bool(_GIT_MARKER_INLINE.search(raw))
+
+
+def _has_auth_token_error(raw: str) -> bool:
+    """Detect TOKEN_REQUIRED and standard auth token configuration failures."""
+    if _AUTH_TOKEN_REQUIRED.search(raw):
+        return True
+    return bool(_AUTH_TOKEN_ENV_ERROR.search(raw))
+
+
 def _run_diagnostic(body: str, status: int) -> str | None:
     """Refine a failing exit only when the diagnostic has the expected context."""
     if frame := re.search(r"""\bFile\s+["'][^"'\n]+["'],\s+line\s+\d+\b""", body):
         errors = re.findall(r"(?m)^(?:Sorry:\s+)?(SyntaxError|IndentationError|TabError)\s*:", body[frame.end():])
         if errors:
             return "Traceback:" + errors[-1]
+    scoped_body = body[:65536]
+    if embedded_json_code := _extract_embedded_json_error(scoped_body):
+        return embedded_json_code
     if _cli_usage(body, status):
         return "E_CLI_USAGE"
+    # Restrict conflict, patch, and auth token heuristics to diagnostic-like lines
+    # so search hits, source listings, passing tests, and ok=true envelopes do not trigger them.
+    diagnostic = "\n".join(
+        s for line in scoped_body.splitlines()
+        if (s := line.strip()) and _RE_RUN_DIAGNOSTIC.match(s)
+    )
+    if _has_git_conflict(diagnostic):
+        return "E_GIT_CONFLICT"
+    if _PATCH_FAILURE.search(diagnostic):
+        return "E_PATCH_FAILED"
+    if _has_auth_token_error(diagnostic):
+        return "E_AUTH_TOKEN"
     if re.search(r"(?i)\bread-only file system\b", body):
         return "E_FS_READONLY"
     if re.search(r"(?i)\bno space left on device\b", body):
@@ -353,19 +507,37 @@ def _run_diagnostic(body: str, status: int) -> str | None:
     return None
 
 
+def _classify_run_exit_fallback(raw: str, exit_code: int) -> str | None:
+    """Refine failing `RUN exit=<N>` receipts before falling back to `RUN exit=<N>`."""
+    if exit_code == 0:
+        return None
+    run = _RUN_STATUS.match(raw)
+    body = re.sub(r"^(?:[ \t]*\([^)\n]*\))?[ \t]*:?\s*", "", raw[run.end():]) if run else raw
+    return _run_diagnostic(body, exit_code)
+
+
 def _extract_failure_code(receipt: str, precheck_code: str | None = None) -> str:
     """Use explicit codes before inferring a cause from a diagnostic."""
     raw = str(receipt or "").replace("\r\n", "\n").replace("\r", "\n").strip()
     run = _RUN_STATUS.match(raw)
+    # Only a RUN header and an adjacent hint/code line carry structured run codes;
+    # later lines may quote arbitrary examples or source listings.
+    surface = raw
+    if run or raw.startswith(("RUN steps ", "RUN blocked ")):
+        head, _, rest = raw.partition("\n")
+        first = rest.partition("\n")[0]
+        surface = head
+        if first.startswith(("hint: ", "code=", "note: code=")):
+            surface += "\n" + first
     if run and run[1].startswith("SIG"):
         return "E_RUN_" + run[1]
     if match := _RUN_INNER.match(raw):
         return match[1]
-    if match := re.search(rf"\bcode=({_CODE_NAME})\b", raw):
+    if match := re.search(rf"\bcode=({_CODE_NAME})\b", surface):
         return match[1]
     if precheck_code:
         return precheck_code
-    if match := re.search(rf"(?m)^\[tool failed\]\s*({_CODE_NAME})\b", raw):
+    if match := re.search(rf"(?m)^\[tool failed\]\s*({_CODE_NAME})\b", surface):
         return match[1]
     if raw.startswith("{"):
         try:
@@ -375,11 +547,12 @@ def _extract_failure_code(receipt: str, precheck_code: str | None = None) -> str
             if match := re.search(rf'"(?:code|errorCode|error)"\s*:\s*"({_CODE_NAME})"', raw):
                 return match[1]
         else:
-            for name in ("code", "errorCode", "error"):
-                value = obj.get(name)
-                if isinstance(value, str) and re.fullmatch(_CODE_NAME, value.strip()):
-                    return value.strip()
-    if match := re.search(r"\b(?:E|WORKSPACE)_[A-Z0-9_]{1,78}\b", raw):
+            if isinstance(obj, dict):
+                for name in ("code", "errorCode", "error"):
+                    value = obj.get(name)
+                    if isinstance(value, str) and re.fullmatch(_CODE_NAME, value.strip()):
+                        return value.strip()
+    if match := re.search(r"\b(?:E|WORKSPACE)_[A-Z0-9_]{1,78}\b", surface):
         return match[0]
     if exc := _traceback_class(raw):
         return "Traceback:" + exc
@@ -389,10 +562,8 @@ def _extract_failure_code(receipt: str, precheck_code: str | None = None) -> str
         return "NodeError:" + match[1]
     if run:
         status = int(run[1])
-        if status:
-            body = re.sub(r"^(?:[ \t]*\([^)\n]*\))?[ \t]*:?\s*", "", raw[run.end():])
-            if code := _run_diagnostic(body, status):
-                return code
+        if status and (code := _classify_run_exit_fallback(raw, status)):
+            return code
         return f"RUN exit={status}"
     if raw.startswith("[tool failed]"):
         message = raw.lower()
@@ -406,6 +577,210 @@ def _extract_failure_code(receipt: str, precheck_code: str | None = None) -> str
             if phrase in message:
                 return code
     return "other"
+
+
+ERROR_SUMMARY_MAX_CHARS = 120
+RE_ERROR_DIAG_HINT = re.compile(
+    r"(?i)(?:syntax\s*error|parse\s+error|SyntaxError|invalid syntax|traceback|exception|"
+    r"permission denied|no such file|not found|timed out|timeout|refused|unreachable|"
+    r"\berror\b|\bfailed\b|\bcannot\b|\bunable\b)"
+)
+_RE_RUN_EXIT_INLINE_DIAG = re.compile(r"^(?:\s*\([^)]*\))?\s*:\s*(\S.*)$")
+_SIG_NOISE_LOG = re.compile(r"^log:\s+\S+")
+_SIG_NOISE_OMITTED = re.compile(r"^\[\s*(?:…|\.\.\.)\s*\d+\s+lines?\s+omitted\s*(?:…|\.\.\.)\s*\]$")
+_SIG_NOISE_BANNER = re.compile(
+    r"^(?:={3,}.*={3,}|-{3,}.*-{3,}|#{3,}.*#{3,}|\+{3,}.*\+{3,}|~{3,}.*~{3,}|:{3,}.*:{3,}|[=\-*#~+_─═━.]{3,})$"
+)
+_SIG_NOISE_BANNER_GUARDED = re.compile(r"^\*{3,}.*\*{3,}$")
+_SIG_DIAG_EXTRA = re.compile(
+    rf"(?:\bTOKEN_REQUIRED\b|\b{_AUTH_TOKEN_NAME}\b"
+    r"|\bCONFLICT\s*\([a-z/ -]+\):"
+    r"|(?i:\bmerge conflict\b|\brebase conflict\b|\bunresolved conflict\b|\bunmerged\b"
+    r"|\bpatch failed\b|\brejected hunk\b|\bhunk\s+#\d+\s+(?:failed|rejected)\b"
+    r"|\bfatal:|\bpanic:|\bassertion\b|\bsegfault\b|\bterminated\b|\bkilled\b|\baborted\b"
+    r"|\bfail(?:ed)?\s*[:(])"
+    r'|"ok"\s*:\s*false\b'
+    r"|^<{7}\s+\S+)"
+)
+_SIG_NOISE_PROGRESS = re.compile(
+    r"(?:^\d{1,3}(?:\.\d+)?%\s*$"
+    r"|^\d{1,3}(?:\.\d+)?%\s*\|.*\|"
+    r"|^\[[#=\->*.\s█▓▒░]+\]\s*(?:\d{1,3}(?:\.\d+)?%|\d+/\d+)?\s*$"
+    r"|(?i:^(?:progress|downloading|uploading|extracting|unpacking|installing|compiling|building|copying|syncing|fetching|receiving|resolving|compressing|counting|enumerating|writing)\b[^\n]*\b\d{1,3}(?:\.\d+)?%)"
+    r"|^%\s*Total\s+%\s*Received\s+%\s*Xferd\b"
+    r"|^(?:\d+(?:\.\d+)?[kKmMgG]?|--:--:--)\s+(?:\d+(?:\.\d+)?[kKmMgG]?|--:--:--)(?:\s+(?:\d+(?:\.\d+)?[kKmMgG]?|--:--:--)){4,}"
+    r"|^(?:remote:\s+)?(?:Enumerating|Counting|Compressing|Writing|Receiving|Resolving|Unpacking)\s+(?:objects|deltas):"
+    r"|^Total\s+\d+\s+\(delta\s+\d+\),\s+reused\s+\d+\b"
+    r"|^\[\d+/\d+\]\s+\S"
+    r"|^Step\s+\d+/\d+\s*[: ]"
+    r"|^--->\s+(?:Using cache|[0-9a-f]{6,})\b"
+    r"|^(?:(?:Collecting|Using cached|Successfully installed)\b|Requirement already satisfied:|Installing collected packages:)"
+    r"|^(?:Reading package lists|Building dependency tree|Reading state information)\.\.\."
+    r"|^[\\|/\-]$)"
+)
+_SIG_NOISE_STATUS = re.compile(
+    r"(?i:^(?:stdout|stderr):\s*$"
+    r"|^(?:ok|done|finished|succeeded|passed)\.?$"
+    r"|^ok\s*\([^)]*\)$"
+    r"|^ran\s+\d+\s+tests?\s+in\s+[\d.]+s$"
+    r"|^test_\S+(?:\s+\([^)]+\))?\s+\.\.\.\s+(?:ok|skipped\b.*|expected failure)$"
+    r"|^total\s+\d+$"
+    r"|^(?:\[(?:info|debug|ok|pass|skip|status|trace)\]|(?:info|debug|ok|pass|skip|status|trace):)\s+"
+    r"|^(?:status|result|elapsed|duration|started(?:\s+at)?|finished(?:\s+at)?)\s*[:=]\s*"
+    r"|^(?:already up to date\.|already on\s+['\"]|switched to (?:a new )?branch\s+['\"]|head is now at\s+[0-9a-f]+|auto-merging\s+\S+|cloning into\s+['\"]|sending message\.\.\.$))"
+)
+_RE_SECRET_BEARER = re.compile(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{4,}")
+_RE_SECRET_PREFIX = re.compile(r"\b(sk|xai)-((?:proj|ant|live|test)-)?[A-Za-z0-9_-]{8,}")
+_RE_SECRET_TOKENS = re.compile(
+    r"\b(?:(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{8,}"
+    r"|github_pat_[A-Za-z0-9_]{12,}"
+    r"|AIza[0-9A-Za-z_-]{20,}"
+    r"|AKIA[0-9A-Z]{16}"
+    r"|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})"
+)
+_RE_SECRET_KV = re.compile(
+    r"(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|"
+    r"id[_-]?token|password|passwd|client[_-]?secret|secret|x-api-key|authorization)"
+    r"(\s*[:=]\s*)"
+    r"(?!\[REDACTED|Bearer\s+\[REDACTED|Basic\s+\[REDACTED)"
+    r"(?:\"[^\"]{4,}\"|'[^']{4,}'|[^\s,;}\]]{4,})"
+)
+
+
+def _redact_secrets(text: str) -> str:
+    """Redact obvious credential shapes without altering diagnostic structure."""
+    s = str(text or "")
+    if not s:
+        return ""
+    s = _RE_SECRET_BEARER.sub(lambda m: f"{m.group(1)} [REDACTED]", s)
+    s = _RE_SECRET_PREFIX.sub(lambda m: f"{m.group(1)}-[REDACTED]", s)
+    s = _RE_SECRET_TOKENS.sub("[REDACTED_TOKEN]", s)
+    s = _RE_SECRET_KV.sub(lambda m: f"{m.group(1)}{m.group(2)}[REDACTED]", s)
+    return s
+
+
+def _normalize_error_summary(raw: Any, max_len: int = ERROR_SUMMARY_MAX_CHARS) -> str:
+    s = re.sub(r"\s+", " ", str(raw or "").replace("\r", "\n")).strip()
+    if not s:
+        return "(empty receipt)"
+    if len(s) > max_len:
+        s = s[: max_len - 1].rstrip() + "…"
+    return s
+
+
+def _extract_error_summary(tool: str, receipt: str) -> str:
+    """Derive a compact, stable error summary from a failed tool receipt."""
+    del tool
+    raw = str(receipt or "").strip()
+    if not raw:
+        return "(empty receipt)"
+    obj = None
+    if raw.startswith("{"):
+        try:
+            obj = json.loads(raw)
+        except (ValueError, RecursionError):
+            obj = None
+    if isinstance(obj, dict):
+        code = obj.get("error") or obj.get("code") or obj.get("errorCode")
+        if isinstance(code, str) and code.strip():
+            return _normalize_error_summary(code)
+        msg = obj.get("message") or obj.get("detail") or obj.get("reason")
+        if isinstance(msg, str) and msg.strip():
+            return _normalize_error_summary(msg)
+    if raw.startswith("[tool failed]"):
+        body = raw[len("[tool failed]"):].strip()
+        first = next((ln.strip() for ln in body.splitlines() if ln.strip()), "")
+        return _normalize_error_summary(first or raw)
+    match = _RUN_STATUS.match(raw)
+    if match and match[1].isdigit():
+        base = f"RUN exit={match[1]}"
+        lines = raw.splitlines()
+        tail_lines = [ln.strip() for ln in lines[1:] if ln.strip()]
+        diag = next((ln for ln in tail_lines if RE_ERROR_DIAG_HINT.search(ln)), None)
+        if diag is None and tail_lines:
+            diag = tail_lines[0]
+        if diag is None:
+            inline = _RE_RUN_EXIT_INLINE_DIAG.match(lines[0][match.end():])
+            if inline:
+                diag = inline.group(1).strip()
+        return _normalize_error_summary(f"{base}: {diag}" if diag else base)
+    first = next((ln.strip() for ln in raw.splitlines() if ln.strip()), raw)
+    return _normalize_error_summary(first)
+
+
+def _has_failure_sig_diag_hint(line: str) -> bool:
+    if re.match(r"^(?:[✔✓]|ok [0-9]+ |[0-9]+:|(?:example|sample):)", line, re.I):
+        return False
+    return bool(RE_ERROR_DIAG_HINT.search(line) or _SIG_DIAG_EXTRA.search(line))
+
+
+def _is_failure_sig_noise_line(line: str) -> bool:
+    """Return True for non-diagnostic `RUN exit=<N>` wrapper/banner/progress/status lines."""
+    s = str(line or "").strip()
+    if not s:
+        return False
+    if (
+        _SIG_NOISE_LOG.match(s)
+        or _SIG_NOISE_OMITTED.match(s)
+        or _SIG_NOISE_BANNER.match(s)
+    ):
+        return True
+    if _has_failure_sig_diag_hint(s):
+        return False
+    return bool(
+        _SIG_NOISE_BANNER_GUARDED.match(s)
+        or _SIG_NOISE_PROGRESS.match(s)
+        or _SIG_NOISE_STATUS.match(s)
+    )
+
+
+def _extract_failure_error_signature(tool: str, receipt: str) -> str:
+    """Derive a redacted diagnostic signature for failing `RUN exit=<N>` receipts.
+
+    Preserves `_extract_error_summary()` behavior while sharpening Python tracebacks
+    and skipping non-diagnostic wrapper, banner, progress, and status lines.
+    """
+    base_summary = _extract_error_summary(tool, receipt)
+    raw = str(receipt or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not raw:
+        return base_summary
+    run = _RUN_STATUS.match(raw)
+    if not run or not run[1].isdigit():
+        return base_summary
+    exit_code = int(run[1])
+    if exit_code == 0:
+        return base_summary
+    parts = _TRACE_HEADER.split(raw)
+    if len(parts) > 1:
+        tail = parts[-1]
+        exc_line: str | None = None
+        fallback_line: str | None = None
+        for ln in tail.splitlines():
+            if not ln or ln[0].isspace():
+                continue
+            stripped = ln.strip()
+            if stripped.startswith(("File ", "During handling", "The above exception")):
+                continue
+            if re.match(rf"^({_EXCEPTION})(?:\s*:|\s*$)", stripped):
+                exc_line = stripped
+                continue
+            if re.match(r"^([A-Za-z_][A-Za-z0-9_.]*):", stripped):
+                fallback_line = stripped
+        picked = exc_line or fallback_line
+        if picked:
+            return _normalize_error_summary(f"RUN exit={exit_code}: {_redact_secrets(picked)}")
+        return base_summary
+    tail_lines = [ln.strip() for ln in raw.splitlines()[1:] if ln.strip()]
+    meaningful = [ln for ln in tail_lines if not _is_failure_sig_noise_line(ln)]
+    diag = next((ln for ln in meaningful if _has_failure_sig_diag_hint(ln)), None)
+    if diag is not None:
+        return _normalize_error_summary(f"RUN exit={exit_code}: {_redact_secrets(diag)}")
+    base_diag = next((ln for ln in tail_lines if RE_ERROR_DIAG_HINT.search(ln)), None)
+    if base_diag is None and tail_lines:
+        base_diag = tail_lines[0]
+    if base_diag is not None and _is_failure_sig_noise_line(base_diag) and meaningful:
+        return _normalize_error_summary(f"RUN exit={exit_code}: {_redact_secrets(meaningful[0])}")
+    return base_summary
 
 
 def _save_toolcalls_cache(cache_path: Path, kit_sig: str, files_map: dict[str, dict[str, Any]]) -> None:
