@@ -10,13 +10,14 @@ from __future__ import annotations
 import argparse
 import collections
 import datetime as dt
-import glob
 import hashlib
 import json
 import math
 import os
 import re
 import sys
+import tempfile
+from bisect import bisect_left
 from pathlib import Path
 from typing import Any
 
@@ -30,7 +31,7 @@ DEFAULT_CACHE_FILE = Path(os.environ.get("EVO_CACHE_FILE") or (DEFAULT_DATA_DIR 
 DEFAULT_KIT_ROOT = Path(os.environ.get("KIT_HOME") or (TOOLKIT_ROOT / "kit"))
 DEFAULT_KIT_REGISTRY = Path(os.environ.get("KIT_REGISTRY") or (DEFAULT_KIT_ROOT / "registry.json"))
 KIT_SCRIPTS_DIR = Path(os.environ.get("KIT_SCRIPTS_DIR") or (DEFAULT_KIT_ROOT / "scripts"))
-CACHE_SCHEMA_VERSION = 1
+CACHE_SCHEMA_VERSION = 2
 
 PROTECTED_BOUNDARIES = (
     "CONSTITUTION.md",
@@ -187,6 +188,168 @@ def _load_toolcalls_cache(cache_path: Path, kit_sig: str) -> dict[str, dict[str,
         return {}
 
 
+_RUN_STATUS = re.compile(r"^RUN (?:session=\S+ )?exit=(\d{1,10}|SIG[A-Z0-9]{1,20})\b")
+_RUN_STEP_FAILURE = re.compile(r"^RUN steps \d+/\d+ ok, [1-9]\d* failed\b")
+_RUN_INNER = re.compile(
+    r"^RUN (?:(?:session=\S+ )?exit=0|steps \d+/\d+ ok(?:, \d+ failed)?) "
+    r"\((?:[^()\n]{1,80}, )?inner=(E_[A-Z0-9_]{1,78})(?:, |\))"
+)
+_CODE_NAME = r"[A-Z][A-Z0-9_]{2,79}"
+_NODE_CONTEXT = re.compile(r"node:internal/|triggerUncaughtException|at\s+file:///|\[ERR_[A-Z0-9_]+\]")
+_NODE_ERROR = re.compile(
+    r"\b(AssertionError|TypeError|ReferenceError|SyntaxError|RangeError|URIError|EvalError|AggregateError|Error)"
+    r"(?:\s*\[[A-Z0-9_]+\])?\s*:"
+)
+_TRACE_HEADER = re.compile(r"Traceback\s*\(most\s+recent\s+call\s+last\):?", re.I)
+_EXCEPTION = r"(?:[A-Za-z_]\w*\.)*[A-Z]\w*(?:Error|Exception|Exit|Interrupt|Failure|Warning)"
+_FLAT_EXCEPTION = re.compile(rf"(?<!\S)({_EXCEPTION})(?=\s*:(?:\s|$|…)|\s*$)")
+_CLI_PREFIX = r"(?:\s+(?:-[A-Za-z]|[A-Za-z0-9][A-Za-z0-9_.-]*)){0,3}\s+"
+_CLI_HELP = re.compile(_CLI_PREFIX + r"\[(?:-h(?:\s*[,|]\s*--help)?|--help)\](?=[\s,.;:]|$)")
+_CLI_OPTIONS = re.compile(_CLI_PREFIX + r"(?:\[|--|\{)")
+_CLI_FLAG = re.compile(r"\[--[\w-]+(?:=[^\]\s]+|\s+[^\]\n]+)?\]")
+_CLAP_ERROR = re.compile(
+    r"\berror:\s+(?:the argument\s+'[^'\n]+'\s+cannot be used with\s+(?:'[^'\s]|one or more\b)"
+    r"|(?:unexpected argument|a value is required for|invalid value\s+'[^'\n]*'\s+for)\s+'[^'\s])",
+    re.I,
+)
+_AUTH_ERROR = re.compile(
+    r'"\s*:\s*"[^"]*permission denied|\b(?:http(?:/\d(?:\.\d)?)?\s+403|403\s+permission denied|'
+    r"""forbidden)\b|\b(?:status|code)["']?\s*[:=]\s*403\b|permission denied\s*\(\s*publickey""",
+    re.I,
+)
+_OS_ERROR = re.compile(
+    r"\b(?:errno\s*13|eacces)\b|\b(?:cannot|can't)\s+(?:access|open|create|remove|write|read|stat|unlink|"
+    r"rename|move|copy|touch|mkdir|delete|exec|cd)\b"
+    r"|(?:^|[/\s])(?:(?:ba|z|da|k|c)?sh|rm|cp|mv|ln|ls|cat|tee|touch|mkdir|rmdir|chmod|chown|find|"
+    r"stat|dd|tar|unzip|zip|sed|awk|grep|rg|head|tail|python3?|node|install|mktemp):\s"
+    r"""|[/~][^\s:]*:\s*permission denied|permission denied:\s*['"]?(?:/|\.\.?/|~)|^permission denied$""",
+    re.I,
+)
+
+
+def _traceback_class(raw: str) -> str | None:
+    """Prefer the final traceback in an exception chain, ignoring indented source lines."""
+    parts = _TRACE_HEADER.split(raw)
+    if len(parts) == 1:
+        return None
+    tail = parts[-1]
+    custom = None
+    for line in reversed(tail.splitlines()):
+        if match := re.match(rf"^({_EXCEPTION})\s*(?::|$)", line):
+            return match[1]
+        if not custom and (match := re.match(r"^([A-Za-z_][\w.]*):", line)):
+            custom = match[1]
+
+    # Flattened logs may include source expressions like "raise ValueError".
+    flat = tail.partition("\n")[0].rstrip()
+    picked = None
+    for match in _FLAT_EXCEPTION.finditer(flat):
+        if match.end() == len(flat) and re.search(
+            r"\b(?:raise|except|from|import|class|def|as|return|isinstance|issubclass),?\s+$", flat[:match.start()]
+        ):
+            continue
+        picked = match[1]
+    return picked or custom
+
+
+def _cli_usage(body: str, status: int) -> bool:
+    if _CLAP_ERROR.search(body):
+        return True
+    if re.search(r"(?im)(?:^[ \t]*|\bstd(?:err|out):\s*)usage:\s", body) and (
+        status == 2 or re.search(
+            r"(?i)\berror:|unrecognized arguments|the following arguments are required|invalid choice", body
+        )
+    ):
+        return True
+    # Wrapped and truncated help text needs stronger evidence than the word "usage".
+    for match in re.finditer(r"(?i)\busage:\s+[\w./<>-]+", body):
+        if re.search(
+            r"(?i)\b(?:example|sample|typical|basic|recommended|expected|correct|normal|valid|memory|"
+            r"disk|cpu|gpu|ram|api|quota|bandwidth|data|cache|file|storage|network)\s+$",
+            body[max(0, match.start() - 40):match.start()],
+        ):
+            continue
+        options = body[match.end():match.end() + 360].partition("\n\n")[0]
+        if _CLI_HELP.match(options) or (_CLI_OPTIONS.match(options) and len(_CLI_FLAG.findall(options)) >= 2):
+            return True
+    return False
+
+
+def _run_diagnostic(body: str, status: int) -> str | None:
+    """Refine a failing exit only when the diagnostic has the expected context."""
+    if frame := re.search(r"""\bFile\s+["'][^"'\n]+["'],\s+line\s+\d+\b""", body):
+        errors = re.findall(r"(?m)^(?:Sorry:\s+)?(SyntaxError|IndentationError|TabError)\s*:", body[frame.end():])
+        if errors:
+            return "Traceback:" + errors[-1]
+    if _cli_usage(body, status):
+        return "E_CLI_USAGE"
+    if re.search(r"(?i)\bread-only file system\b", body):
+        return "E_FS_READONLY"
+    if re.search(r"(?i)\bno space left on device\b", body):
+        return "E_FS_ENOSPC"
+    for line in body.splitlines():
+        line = line.strip()
+        if "permission denied" in line.lower() and not _AUTH_ERROR.search(line) and _OS_ERROR.search(line):
+            return "E_FS_PERMISSION"
+    if re.search(r"(?i)\b(?:can't open display|no authorization protocol specified)\b", body):
+        return "E_X11_DISPLAY"
+    return None
+
+
+def _extract_failure_code(receipt: str, precheck_code: str | None = None) -> str:
+    """Use explicit codes before inferring a cause from a diagnostic."""
+    raw = str(receipt or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    run = _RUN_STATUS.match(raw)
+    if run and run[1].startswith("SIG"):
+        return "E_RUN_" + run[1]
+    if match := _RUN_INNER.match(raw):
+        return match[1]
+    if match := re.search(rf"\bcode=({_CODE_NAME})\b", raw):
+        return match[1]
+    if precheck_code:
+        return precheck_code
+    if match := re.search(rf"(?m)^\[tool failed\]\s*({_CODE_NAME})\b", raw):
+        return match[1]
+    if raw.startswith("{"):
+        try:
+            obj = json.loads(raw)
+        except (ValueError, RecursionError):
+            # Logs can be truncated just after the code.
+            if match := re.search(rf'"(?:code|errorCode|error)"\s*:\s*"({_CODE_NAME})"', raw):
+                return match[1]
+        else:
+            for name in ("code", "errorCode", "error"):
+                value = obj.get(name)
+                if isinstance(value, str) and re.fullmatch(_CODE_NAME, value.strip()):
+                    return value.strip()
+    if match := re.search(r"\b(?:E|WORKSPACE)_[A-Z0-9_]{1,78}\b", raw):
+        return match[0]
+    if exc := _traceback_class(raw):
+        return "Traceback:" + exc
+    if _RUN_STEP_FAILURE.match(raw):
+        return "E_RUN_STEP_FAILED"
+    if _NODE_CONTEXT.search(raw) and (match := _NODE_ERROR.search(raw)):
+        return "NodeError:" + match[1]
+    if run:
+        status = int(run[1])
+        if status:
+            body = re.sub(r"^(?:[ \t]*\([^)\n]*\))?[ \t]*:?\s*", "", raw[run.end():])
+            if code := _run_diagnostic(body, status):
+                return code
+        return f"RUN exit={status}"
+    if raw.startswith("[tool failed]"):
+        message = raw.lower()
+        for phrase, code in (
+            ("missing script", "E_TOOL_ARG_MISSING_SCRIPT"),
+            ("wait must be", "E_TOOL_ARG_INVALID_WAIT"),
+            ("requires string new", "E_TOOL_ARG_EDIT_NEW"),
+            ("text must be a string", "E_TOOL_ARG_WRITE_TEXT"),
+        ):
+            if phrase in message:
+                return code
+    return "other"
+
+
 def _save_toolcalls_cache(cache_path: Path, kit_sig: str, files_map: dict[str, dict[str, Any]]) -> None:
     payload = {
         "schemaVersion": CACHE_SCHEMA_VERSION,
@@ -194,43 +357,125 @@ def _save_toolcalls_cache(cache_path: Path, kit_sig: str, files_map: dict[str, d
         "updatedAt": now_iso(),
         "files": files_map,
     }
-    tmp_path = cache_path.parent / f".{cache_path.name}.tmp.{os.getpid()}"
+    tmp_path = None
     try:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
-        data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(data)
-        except Exception:
+        with tempfile.NamedTemporaryFile(
+            mode="w", dir=cache_path.parent, prefix=f".{cache_path.name}.", delete=False
+        ) as fh:
+            tmp_path = Path(fh.name)
+            json.dump(payload, fh, separators=(",", ":"))
+        os.replace(tmp_path, cache_path)
+    except OSError:
+        if tmp_path is not None:
             try:
                 tmp_path.unlink(missing_ok=True)
             except OSError:
                 pass
-            return
-        os.chmod(tmp_path, 0o600)
-        os.replace(tmp_path, cache_path)
-        os.chmod(cache_path, 0o600)
-    except Exception:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
+
+
+def _check_cache_target(path: Path, *inputs: Path) -> None:
+    target = path.resolve()
+    if target.name in {"toolcalls.jsonl", "ledger.jsonl", "episodes.jsonl"} or any(
+        target == source.resolve() for source in inputs
+    ):
+        raise ValueError("cache file must be separate from input data")
+
+
+def _cache_digest(key: str, entry: dict[str, Any]) -> str:
+    # Detect incomplete edits, including dropped failure offsets or swapped entries.
+    body = {k: v for k, v in entry.items() if k != "digest"}
+    return hashlib.sha256((key + json.dumps(body, separators=(",", ":"))).encode()).hexdigest()
+
+
+def _select_streams(stream_filter: str, stream_dirs: dict[str, Path] | None, hours: float) -> dict[str, Path]:
+    if not math.isfinite(hours) or hours <= 0:
+        raise ValueError("--hours must be positive and finite")
+    dirs = stream_dirs if stream_dirs is not None else default_stream_run_dirs()
+    if stream_filter == "all":
+        return dirs
+    if stream_filter not in dirs:
+        raise ValueError(f"Unknown stream: {stream_filter}")
+    return {stream_filter: dirs[stream_filter]}
+
+
+def _log_files(dirs: dict[str, Path], cache: dict[str, dict[str, Any]]):
+    for stream, base in dirs.items():
+        for path in sorted(Path(base).glob("*/toolcalls.jsonl")):
+            try:
+                st = path.stat()
+            except OSError:
+                continue
+            stamp = [st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino]
+            key = _cache_file_key(str(path))
+            entry = cache.get(key)
+            if entry is not None and (
+                entry.get("stamp") != stamp or entry.get("digest") != _cache_digest(key, entry)
+            ):
+                entry = None
+            yield stream, path, key, stamp, entry
+
+
+def _parse_row(line: bytes):
+    try:
+        rec = json.loads(line.decode("utf-8", errors="replace"))
+    except (ValueError, RecursionError):
+        return None
+    ts = parse_ts(rec.get("ts")) if isinstance(rec, dict) else None
+    return (ts.timestamp(), rec) if ts is not None else None
+
+
+def iter_toolcalls_single_file(path: Path):
+    """Use byte offsets, including for CRLF, legacy CR and a partial final line."""
+    offset = 0
+    with path.open("rb") as fh:
+        for chunk in fh:
+            for line in chunk.splitlines(keepends=True):
+                if row := _parse_row(line):
+                    yield offset, *row
+                offset += len(line)
+
+
+def _receipt_text(rec: dict[str, Any]) -> str:
+    receipt = rec.get("receipt")
+    if isinstance(receipt, dict):
+        return json.dumps(receipt)
+    return str(receipt or "")
+
+
+def _failure_kind(tool: str, receipt: str, failed: bool) -> tuple[str | None, str | None]:
+    raw = receipt.lstrip()
+    if tool == "workspace_run" and raw.startswith("RUN blocked ("):
+        match = re.match(r"RUN blocked \((?:[^\n]*,\s*)?precheck,\s*(?:code=)?([A-Z][A-Z0-9_]+)\b", raw)
+        if not match and raw.split("\n", 1)[0].endswith("..."):
+            match = re.search(r"(?m)^hint:.*\bcode=([A-Z][A-Z0-9_]+)\b", raw)
+        if match:
+            return "precheck", match[1]
+    if tool in ("workspace_write", "workspace_edit") and re.match(
+        r"(?:\[tool failed\]\s*)?WORKSPACE_INVALID_URL_TOKEN:", raw
+    ):
+        return "precheck", "WORKSPACE_INVALID_URL_TOKEN"
+    status = _RUN_STATUS.match(raw)
+    if (
+        failed or raw.startswith("[tool failed]") or (status and status[1] != "0")
+        or _RUN_STEP_FAILURE.match(raw) or _RUN_INNER.match(raw)
+    ):
+        return "real", None
+    return None, None
 
 
 def _summarize_toolcalls_file(
-    fp: str,
-    mtime_ns: int,
-    size: int,
+    path: Path,
+    window_ep: float,
     re_kit_direct: re.Pattern[str],
+    known_skills: tuple[str, ...],
 ) -> dict[str, Any]:
-    """Parse one toolcalls.jsonl file into a sanitized numeric/enum/digest-only summary.
-
-    Stores NO args body text, NO receipt text, NO private messages, NO credentials, and NO raw paths.
-    """
-    min_ts: float | None = None
-    max_ts: float | None = None
+    """Keep counts, enums, timestamps and sparse offsets, never receipts or arguments."""
+    times: list[float] = []
+    offsets: list[list[Any]] = []
     kit_hits: list[list[Any]] = []
+    prechecks = loop_calls = streak = 0
+    previous_error = None
 
     total_calls = 0
     rounds_seen: set[str] = set()
@@ -256,139 +501,122 @@ def _summarize_toolcalls_file(
     bg_wait_calls = 0
     bg_tail_calls = 0
 
-    prev_sig_digest: tuple[str, str] | None = None
+    prev_call_sig: tuple[str, str] | None = None
     last_write_state: dict[str, tuple[bool, int]] = {}
-    saw_present_seq = False
-    saw_missing_seq = False
 
-    with open(fp, "r", encoding="utf-8", errors="replace") as fh:
-        for raw_line in fh:
-            line = raw_line.strip()
-            if not line:
-                continue
-            try:
-                rec = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(rec, dict):
-                continue
-            ts_dt = parse_ts(rec.get("ts"))
-            if ts_dt is None:
-                continue
-            ts_ep = ts_dt.timestamp()
-            if min_ts is None or ts_ep < min_ts:
-                min_ts = ts_ep
-            if max_ts is None or ts_ep > max_ts:
-                max_ts = ts_ep
+    for offset, ts_ep, rec in iter_toolcalls_single_file(path):
+        times.append(ts_ep)
+        tool = _safe_token(rec.get("tool"))
+        args = rec.get("args")
+        receipt = _receipt_text(rec)
 
-            tool = str(rec.get("tool") or "unknown")
-            args = rec.get("args")
-            receipt = str(rec.get("receipt") or "")
+        if tool == "workspace_run":
+            for script_txt in extract_script_texts(tool, args):
+                for m in RE_KIT_CALL.finditer(script_txt):
+                    skill = m.group(1)
+                    if skill in known_skills:
+                        kit_hits.append([ts_ep, skill])
+                for m in re_kit_direct.finditer(script_txt):
+                    kit_hits.append([ts_ep, m.group(1)])
 
-            if tool == "workspace_run":
-                for script_txt in extract_script_texts(tool, args):
-                    for m in RE_KIT_CALL.finditer(script_txt):
-                        skill = m.group(1)
-                        if skill not in KIT_META_SUBCMDS:
-                            kit_hits.append([ts_ep, skill])
-                    for m in re_kit_direct.finditer(script_txt):
-                        kit_hits.append([ts_ep, m.group(1)])
+        kind, precheck = _failure_kind(tool, receipt, bool(rec.get("failed")))
+        if kind:
+            offsets.append([ts_ep, offset])
+        if ts_ep < window_ep:
+            continue
 
-            total_calls += 1
-            tool_counts[tool] += 1
+        total_calls += 1
+        tool_counts[tool] += 1
 
-            resp_key = str(rec.get("resp") or f"round:{rec.get('round')}")
-            rounds_seen.add(resp_key)
+        resp_key = str(rec.get("resp") or f"round:{rec.get('round')}")
+        rounds_seen.add(resp_key)
 
-            dur_ms = rec.get("durMs")
-            if isinstance(dur_ms, (int, float)) and not math.isnan(dur_ms) and dur_ms >= 0:
-                durations.append(float(dur_ms))
+        dur_ms = rec.get("durMs")
+        if isinstance(dur_ms, (int, float)) and math.isfinite(dur_ms) and dur_ms >= 0:
+            durations.append(float(dur_ms))
 
-            chars = rec.get("chars")
-            if isinstance(chars, int) and chars >= 0:
-                total_receipt_chars += chars
-            else:
-                total_receipt_chars += len(receipt)
+        chars = rec.get("chars")
+        if isinstance(chars, int) and chars >= 0:
+            total_receipt_chars += chars
+        else:
+            total_receipt_chars += len(receipt)
 
-            is_failed = (
-                bool(rec.get("failed"))
-                or receipt.startswith("[tool failed]")
-                or receipt.startswith("RUN exit=1")
-                or receipt.startswith("RUN exit=2")
-            )
-            if is_failed:
-                failed_calls += 1
-                failed_by_tool[tool] += 1
+        is_failed = kind is not None
+        if is_failed:
+            failed_calls += 1
+            failed_by_tool[tool] += 1
+            prechecks += int(kind == "precheck")
+            error = (tool, _extract_failure_code(receipt, precheck))
+            streak = streak + 1 if error == previous_error else 1
+            previous_error = error
+            if streak >= 3:
+                loop_calls += 3 if streak == 3 else 1
+        else:
+            previous_error = None
 
-            if tool in ("workspace_write", "workspace_edit", "workspace_run"):
-                call_glue = 0
-                call_pct = 0
-                for txt in extract_script_texts(tool, args):
-                    call_glue += len(RE_DOLLAR_GLUE.findall(txt))
-                    call_pct += len(RE_ESCAPED_PERCENT.findall(txt))
-                if call_glue or call_pct:
-                    suspicious_calls += 1
-                    dollar_glue_hits += call_glue
-                    escaped_percent_hits += call_pct
+        if tool in ("workspace_write", "workspace_edit", "workspace_run"):
+            call_glue = 0
+            call_pct = 0
+            for txt in extract_script_texts(tool, args):
+                call_glue += len(RE_DOLLAR_GLUE.findall(txt))
+                call_pct += len(RE_ESCAPED_PERCENT.findall(txt))
+            if call_glue or call_pct:
+                suspicious_calls += 1
+                dollar_glue_hits += call_glue
+                escaped_percent_hits += call_pct
 
-                syntax_hit = tool in ("workspace_write", "workspace_edit") and bool(RE_SYNTAX_GATE.search(receipt))
-                if syntax_hit:
-                    syntax_gate_hits += 1
+            syntax_hit = tool in ("workspace_write", "workspace_edit") and bool(RE_SYNTAX_GATE.search(receipt))
+            if syntax_hit:
+                syntax_gate_hits += 1
 
-                if tool in ("workspace_write", "workspace_edit") and isinstance(args, dict):
-                    fpath = str(args.get("path") or "")
-                    prev_bad, prev_seq = last_write_state.get(fpath, (False, -999))
-                    raw_seq = rec.get("seq")
-                    if raw_seq:
-                        saw_present_seq = True
-                        cur_seq = int(raw_seq)
-                    else:
-                        saw_missing_seq = True
-                        cur_seq = total_calls
-                    if fpath and prev_bad and (cur_seq - prev_seq) <= 3:
-                        rewrite_rework_est += 1
-                    last_write_state[fpath] = (bool(syntax_hit or is_failed or call_glue > 0), cur_seq)
-                elif tool == "workspace_run" and (call_glue > 0 or call_pct > 0) and is_failed:
+            if tool in ("workspace_write", "workspace_edit") and isinstance(args, dict):
+                fpath = str(args.get("path") or "")
+                prev_bad, prev_seq = last_write_state.get(fpath, (False, -999))
+                raw_seq = rec.get("seq")
+                cur_seq = raw_seq if type(raw_seq) is int and raw_seq > 0 else total_calls
+                if fpath and prev_bad and (cur_seq - prev_seq) <= 3:
                     rewrite_rework_est += 1
+                last_write_state[fpath] = (bool(syntax_hit or is_failed or call_glue > 0), cur_seq)
+            elif tool == "workspace_run" and (call_glue > 0 or call_pct > 0) and is_failed:
+                rewrite_rework_est += 1
 
-            try:
-                args_sig = json.dumps(args, sort_keys=True, ensure_ascii=False)
-            except TypeError:
-                args_sig = str(args)
-            sig = (tool, args_sig)
-            if prev_sig_digest == sig and tool not in ("end_turn",):
-                duplicate_calls += 1
-            prev_sig_digest = sig
+        try:
+            args_sig = json.dumps(args, sort_keys=True, ensure_ascii=False)
+        except TypeError:
+            args_sig = str(args)
+        sig = (tool, args_sig)
+        if prev_call_sig == sig and tool != "end_turn":
+            duplicate_calls += 1
+        prev_call_sig = sig
 
-            if tool == "workspace_run" and "RUN bg id=" in receipt:
-                bg_jobs_started += 1
-                if "auto-wake" in receipt:
+        if tool == "workspace_run" and "RUN bg id=" in receipt:
+            bg_jobs_started += 1
+            if "auto-wake" in receipt:
+                auto_wake_signals += 1
+        if tool == "workspace_job" and isinstance(args, dict):
+            action = args.get("action")
+            job_id = str(args.get("id") or "")
+            if action == "wait":
+                bg_wait_calls += 1
+                if "JOB " in receipt and " done " in receipt:
                     auto_wake_signals += 1
-            if tool == "workspace_job" and isinstance(args, dict):
-                action = args.get("action")
-                job_id = str(args.get("id") or "")
-                if action == "wait":
-                    bg_wait_calls += 1
-                    if "JOB " in receipt and " done " in receipt:
-                        auto_wake_signals += 1
-                elif action == "tail":
-                    bg_tail_calls += 1
-                    if "(running," in receipt and "0B)" in receipt:
-                        empty_tail_0b_count += 1
-                        cur_empty_tail_streak[job_id] += 1
-                        if cur_empty_tail_streak[job_id] > max_empty_tail_streak:
-                            max_empty_tail_streak = cur_empty_tail_streak[job_id]
-                    else:
-                        cur_empty_tail_streak[job_id] = 0
+            elif action == "tail":
+                bg_tail_calls += 1
+                if "(running," in receipt and "0B)" in receipt:
+                    empty_tail_0b_count += 1
+                    cur_empty_tail_streak[job_id] += 1
+                    if cur_empty_tail_streak[job_id] > max_empty_tail_streak:
+                        max_empty_tail_streak = cur_empty_tail_streak[job_id]
+                else:
+                    cur_empty_tail_streak[job_id] = 0
 
     return {
-        "mtimeNs": mtime_ns,
-        "size": size,
-        "minTs": min_ts,
-        "maxTs": max_ts,
+        "times": sorted(times),
+        "failureOffsets": offsets,
         "kitHits": kit_hits,
-        "mixedSeq": bool(saw_present_seq and saw_missing_seq),
         "full": {
+            "prechecks": prechecks,
+            "loopCalls": loop_calls,
             "totalCalls": total_calls,
             "uniqueRounds": len(rounds_seen),
             "toolCounts": dict(tool_counts),
@@ -412,34 +640,6 @@ def _summarize_toolcalls_file(
     }
 
 
-def iter_toolcalls_single_file(
-    fp: str,
-    scan_cutoff: dt.datetime,
-    kit_only_file: bool,
-    kit_fast_tokens: tuple[str, ...],
-):
-    try:
-        with open(fp, "r", encoding="utf-8", errors="replace") as fh:
-            for raw_line in fh:
-                if kit_only_file and not any(tok in raw_line for tok in kit_fast_tokens):
-                    continue
-                line = raw_line.strip()
-                if not line:
-                    continue
-                try:
-                    rec = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(rec, dict):
-                    continue
-                ts_dt = parse_ts(rec.get("ts"))
-                if ts_dt is None or ts_dt < scan_cutoff:
-                    continue
-                yield rec, ts_dt
-    except OSError:
-        return
-
-
 def _compute_stats_core(
     stream_filter: str = "all",
     hours: float = 24.0,
@@ -449,26 +649,21 @@ def _compute_stats_core(
     use_cache: bool = True,
     cache_file: Path | None = None,
     kit_scripts_dir: Path | None = None,
+    count_since: tuple[float, ...] = (),
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     now_dt = now_dt or dt.datetime.now().astimezone()
-    selected_dirs = stream_dirs if stream_dirs is not None else default_stream_run_dirs()
-    if stream_filter != "all":
-        if stream_filter not in selected_dirs:
-            raise ValueError(f"Unknown stream: {stream_filter}")
-        active_dirs = {stream_filter: selected_dirs[stream_filter]}
-    else:
-        active_dirs = dict(selected_dirs)
+    active_dirs = _select_streams(stream_filter, stream_dirs, hours)
+    if count_since:
+        active_dirs = _select_streams("all", stream_dirs, hours)
 
     window_cutoff = now_dt - dt.timedelta(hours=hours)
     cutoff_7d = now_dt - dt.timedelta(days=7)
     cutoff_30d = now_dt - dt.timedelta(days=30)
-    scan_cutoff = min(window_cutoff, cutoff_30d)
 
     window_ep = window_cutoff.timestamp()
     cutoff_7d_ep = cutoff_7d.timestamp()
     cutoff_30d_ep = cutoff_30d.timestamp()
-    scan_epoch = scan_cutoff.timestamp() - 3600
-    win_epoch = window_ep - 3600
+    prechecks = loop_calls = 0
 
     total_calls = 0
     total_rounds = 0
@@ -502,7 +697,6 @@ def _compute_stats_core(
     scripts_dir = kit_scripts_dir if kit_scripts_dir is not None else KIT_SCRIPTS_DIR
     known_skills = discover_kit_skills(scripts_dir)
     re_kit_direct = build_direct_kit_regex(known_skills)
-    kit_fast_tokens = ("kit",) + known_skills
     kit_sig = compute_kit_skills_signature(known_skills)
 
     effective_cache_path: Path | None = None
@@ -519,228 +713,70 @@ def _compute_stats_core(
     straddle_rescans = 0
 
     if effective_cache_path is not None:
+        _check_cache_target(effective_cache_path, episodes_file or DEFAULT_EPISODES, DEFAULT_LEDGER, DEFAULT_KIT_REGISTRY)
         cache_map = _load_toolcalls_cache(effective_cache_path, kit_sig)
 
-    def _scan_records_for_file(stream: str, fp: str, kit_only_file: bool) -> None:
-        nonlocal total_calls, total_rounds, total_receipt_chars, failed_calls
-        nonlocal syntax_gate_hits, dollar_glue_hits, escaped_percent_hits, suspicious_calls, rewrite_rework_est
-        nonlocal empty_tail_0b_count, max_empty_tail_streak, duplicate_calls
-        nonlocal bg_jobs_started, auto_wake_signals, bg_wait_calls, bg_tail_calls
-
-        file_rounds: set[str] = set()
-        prev_call_sig: tuple[str, str] | None = None
-        last_write_state: dict[str, tuple[bool, int]] = {}
-        cur_empty_tail_streak: dict[str, int] = collections.defaultdict(int)
-
-        for rec, ts_dt in iter_toolcalls_single_file(fp, scan_cutoff, kit_only_file, kit_fast_tokens):
-            tool = str(rec.get("tool") or "unknown")
-            args = rec.get("args")
-            receipt = str(rec.get("receipt") or "")
-
-            if tool == "workspace_run":
-                for script_txt in extract_script_texts(tool, args):
-                    matched_skills: list[str] = []
-                    for m in RE_KIT_CALL.finditer(script_txt):
-                        skill = m.group(1)
-                        if skill not in KIT_META_SUBCMDS:
-                            matched_skills.append(skill)
-                    for m in re_kit_direct.finditer(script_txt):
-                        matched_skills.append(m.group(1))
-                    for skill in matched_skills:
-                        if ts_dt >= cutoff_30d:
-                            kit_30d[skill] += 1
-                        if ts_dt >= cutoff_7d:
-                            kit_7d[skill] += 1
-                        if ts_dt >= window_cutoff:
-                            kit_window[skill] += 1
-
-            if ts_dt < window_cutoff:
-                continue
-
-            total_calls += 1
-            stream_calls[stream] += 1
-            tool_counts[tool] += 1
-
-            resp_key = str(rec.get("resp") or f"round:{rec.get('round')}")
-            file_rounds.add(resp_key)
-
-            dur_ms = rec.get("durMs")
-            if isinstance(dur_ms, (int, float)) and not math.isnan(dur_ms) and dur_ms >= 0:
-                durations.append(float(dur_ms))
-
-            chars = rec.get("chars")
-            if isinstance(chars, int) and chars >= 0:
-                total_receipt_chars += chars
-            else:
-                total_receipt_chars += len(receipt)
-
-            is_failed = (
-                bool(rec.get("failed"))
-                or receipt.startswith("[tool failed]")
-                or receipt.startswith("RUN exit=1")
-                or receipt.startswith("RUN exit=2")
-            )
-            if is_failed:
-                failed_calls += 1
-                failed_by_tool[tool] += 1
-                failed_by_stream[stream] += 1
-
-            if tool in ("workspace_write", "workspace_edit", "workspace_run"):
-                call_glue = 0
-                call_pct = 0
-                for txt in extract_script_texts(tool, args):
-                    call_glue += len(RE_DOLLAR_GLUE.findall(txt))
-                    call_pct += len(RE_ESCAPED_PERCENT.findall(txt))
-                if call_glue or call_pct:
-                    suspicious_calls += 1
-                    dollar_glue_hits += call_glue
-                    escaped_percent_hits += call_pct
-
-                syntax_hit = tool in ("workspace_write", "workspace_edit") and bool(RE_SYNTAX_GATE.search(receipt))
-                if syntax_hit:
-                    syntax_gate_hits += 1
-
-                if tool in ("workspace_write", "workspace_edit") and isinstance(args, dict):
-                    fpath = str(args.get("path") or "")
-                    prev_bad, prev_seq = last_write_state.get(fpath, (False, -999))
-                    cur_seq = int(rec.get("seq") or total_calls)
-                    if fpath and prev_bad and (cur_seq - prev_seq) <= 3:
-                        rewrite_rework_est += 1
-                    last_write_state[fpath] = (bool(syntax_hit or is_failed or call_glue > 0), cur_seq)
-                elif tool == "workspace_run" and (call_glue > 0 or call_pct > 0) and is_failed:
-                    rewrite_rework_est += 1
-
+    # A cached summary remains exact while the cutoff selects the same rows.
+    # Sorted timestamps also serve independent ledger windows without rereading logs.
+    window_calls = {cutoff: 0 for cutoff in count_since}
+    for stream, path, key, stamp, entry in _log_files(active_dirs, cache_map):
+        if entry is not None:
+            times = entry["times"]
+            if len(times) - bisect_left(times, window_ep) != entry["full"]["totalCalls"]:
+                straddle_rescans += 1
+                entry = None
+        if entry is None:
             try:
-                args_sig = json.dumps(args, sort_keys=True, ensure_ascii=False)
-            except TypeError:
-                args_sig = str(args)
-            sig = (tool, args_sig)
-            if prev_call_sig == sig and tool not in ("end_turn",):
-                duplicate_calls += 1
-            prev_call_sig = sig
-
-            if tool == "workspace_run" and "RUN bg id=" in receipt:
-                bg_jobs_started += 1
-                if "auto-wake" in receipt:
-                    auto_wake_signals += 1
-            if tool == "workspace_job" and isinstance(args, dict):
-                action = args.get("action")
-                job_id = str(args.get("id") or "")
-                if action == "wait":
-                    bg_wait_calls += 1
-                    if "JOB " in receipt and " done " in receipt:
-                        auto_wake_signals += 1
-                elif action == "tail":
-                    bg_tail_calls += 1
-                    if "(running," in receipt and "0B)" in receipt:
-                        empty_tail_0b_count += 1
-                        cur_empty_tail_streak[job_id] += 1
-                        if cur_empty_tail_streak[job_id] > max_empty_tail_streak:
-                            max_empty_tail_streak = cur_empty_tail_streak[job_id]
-                    else:
-                        cur_empty_tail_streak[job_id] = 0
-
-        total_rounds += len(file_rounds)
-
-    for stream, base_dir in active_dirs.items():
-        if not base_dir.is_dir():
-            continue
-        pattern = str(base_dir / "*" / "toolcalls.jsonl")
-        for fp in sorted(glob.glob(pattern)):
-            try:
-                st = os.stat(fp)
+                entry = _summarize_toolcalls_file(path, window_ep, re_kit_direct, known_skills)
             except OSError:
                 continue
-            mtime = st.st_mtime
-            if mtime < scan_epoch:
-                continue
-            kit_only_file = mtime < win_epoch
-
-            if effective_cache_path is None:
-                _scan_records_for_file(stream, fp, kit_only_file)
-                continue
-
-            ckey = _cache_file_key(fp)
-            entry = cache_map.get(ckey)
-            if (
-                not isinstance(entry, dict)
-                or entry.get("mtimeNs") != st.st_mtime_ns
-                or entry.get("size") != st.st_size
-                or not isinstance(entry.get("full"), dict)
-            ):
-                try:
-                    entry = _summarize_toolcalls_file(fp, st.st_mtime_ns, st.st_size, re_kit_direct)
-                except OSError:
-                    continue
-                cache_map[ckey] = entry
+            if effective_cache_path is not None:
+                entry["stamp"] = stamp
+                entry["digest"] = _cache_digest(key, entry)
+                cache_map[key] = entry
                 cache_dirty = True
                 cache_misses += 1
-            else:
-                cache_hits += 1
-
-            min_ts = entry.get("minTs")
-            max_ts = entry.get("maxTs")
-            if max_ts is None or max_ts < scan_cutoff.timestamp():
-                continue
-
-            if max_ts < window_ep:
-                for kh in entry.get("kitHits") or ():
-                    ts_ep, skill = kh[0], kh[1]
-                    if ts_ep >= cutoff_30d_ep:
-                        kit_30d[skill] += 1
-                    if ts_ep >= cutoff_7d_ep:
-                        kit_7d[skill] += 1
-                continue
-
-            if (
-                not kit_only_file
-                and min_ts is not None
-                and min_ts >= window_ep
-                and not entry.get("mixedSeq")
-            ):
-                for kh in entry.get("kitHits") or ():
-                    ts_ep, skill = kh[0], kh[1]
-                    if ts_ep >= cutoff_30d_ep:
-                        kit_30d[skill] += 1
-                    if ts_ep >= cutoff_7d_ep:
-                        kit_7d[skill] += 1
-                    if ts_ep >= window_ep:
-                        kit_window[skill] += 1
-                full = entry["full"]
-                f_calls = int(full.get("totalCalls", 0))
-                total_calls += f_calls
-                if f_calls:
-                    stream_calls[stream] += f_calls
-                total_rounds += int(full.get("uniqueRounds", 0))
-                for tname, cnt in (full.get("toolCounts") or {}).items():
-                    tool_counts[tname] += int(cnt)
-                f_failed = int(full.get("failedCalls", 0))
-                failed_calls += f_failed
-                if f_failed:
-                    failed_by_stream[stream] += f_failed
-                for tname, cnt in (full.get("failedByTool") or {}).items():
-                    failed_by_tool[tname] += int(cnt)
-                f_durs = full.get("durs")
-                if f_durs:
-                    durations.extend(f_durs)
-                total_receipt_chars += int(full.get("totalReceiptChars", 0))
-                syntax_gate_hits += int(full.get("syntaxGateHits", 0))
-                dollar_glue_hits += int(full.get("dollarGlueHits", 0))
-                escaped_percent_hits += int(full.get("escapedPercentHits", 0))
-                suspicious_calls += int(full.get("suspiciousCalls", 0))
-                rewrite_rework_est += int(full.get("rewriteReworkEst", 0))
-                empty_tail_0b_count += int(full.get("emptyTail0bCount", 0))
-                f_max_streak = int(full.get("maxEmptyTailStreak", 0))
-                if f_max_streak > max_empty_tail_streak:
-                    max_empty_tail_streak = f_max_streak
-                duplicate_calls += int(full.get("duplicateCalls", 0))
-                bg_jobs_started += int(full.get("bgJobsStarted", 0))
-                auto_wake_signals += int(full.get("autoWakeSignals", 0))
-                bg_wait_calls += int(full.get("bgWaitCalls", 0))
-                bg_tail_calls += int(full.get("bgTailCalls", 0))
-            else:
-                straddle_rescans += 1
-                _scan_records_for_file(stream, fp, kit_only_file)
+        else:
+            cache_hits += 1
+        for cutoff in window_calls:
+            times = entry["times"]
+            window_calls[cutoff] += len(times) - bisect_left(times, cutoff)
+        if stream_filter != "all" and stream != stream_filter:
+            continue
+        for ts_ep, skill in entry["kitHits"]:
+            if ts_ep >= cutoff_30d_ep:
+                kit_30d[skill] += 1
+            if ts_ep >= cutoff_7d_ep:
+                kit_7d[skill] += 1
+            if ts_ep >= window_ep:
+                kit_window[skill] += 1
+        full = entry["full"]
+        if not full["totalCalls"]:
+            continue
+        total_calls += full["totalCalls"]
+        stream_calls[stream] += full["totalCalls"]
+        total_rounds += full["uniqueRounds"]
+        tool_counts.update(full["toolCounts"])
+        failed_calls += full["failedCalls"]
+        prechecks += full["prechecks"]
+        loop_calls += full["loopCalls"]
+        if full["failedCalls"]:
+            failed_by_stream[stream] += full["failedCalls"]
+        failed_by_tool.update(full["failedByTool"])
+        durations.extend(full["durs"])
+        total_receipt_chars += full["totalReceiptChars"]
+        syntax_gate_hits += full["syntaxGateHits"]
+        dollar_glue_hits += full["dollarGlueHits"]
+        escaped_percent_hits += full["escapedPercentHits"]
+        suspicious_calls += full["suspiciousCalls"]
+        rewrite_rework_est += full["rewriteReworkEst"]
+        empty_tail_0b_count += full["emptyTail0bCount"]
+        max_empty_tail_streak = max(max_empty_tail_streak, full["maxEmptyTailStreak"])
+        duplicate_calls += full["duplicateCalls"]
+        bg_jobs_started += full["bgJobsStarted"]
+        auto_wake_signals += full["autoWakeSignals"]
+        bg_wait_calls += full["bgWaitCalls"]
+        bg_tail_calls += full["bgTailCalls"]
 
     if effective_cache_path is not None and cache_dirty:
         _save_toolcalls_cache(effective_cache_path, kit_sig, cache_map)
@@ -768,11 +804,14 @@ def _compute_stats_core(
             "totalCalls": total_calls,
             "totalRounds": total_rounds,
             "failedCalls": failed_calls,
+            "realFailedCalls": failed_calls - prechecks,
+            "precheckBlocked": prechecks,
             "byStream": dict(stream_calls),
             "avgDurMs": avg_dur,
             "p95DurMs": p95_dur,
             "totalReceiptChars": total_receipt_chars,
         },
+        "repairLoop": {"callsInLoops": loop_calls},
         "topTools": top_tools,
         "fidelity": {
             "syntaxGateHits": syntax_gate_hits,
@@ -797,6 +836,7 @@ def _compute_stats_core(
     }
 
     diag = {
+        "windowCalls": window_calls,
         "toolCounts": dict(tool_counts),
         "failedByTool": dict(failed_by_tool),
         "failedByStream": dict(failed_by_stream),
@@ -1106,15 +1146,186 @@ def parse_metrics_arg(raw: str) -> dict[str, Any]:
     return parsed
 
 
+def _failure_row(ts: float, rec: dict[str, Any]) -> dict[str, Any] | None:
+    tool = _safe_token(rec.get("tool"))
+    receipt = _receipt_text(rec)
+    kind, precheck = _failure_kind(tool, receipt, bool(rec.get("failed")))
+    if kind is None:
+        return None
+    return {
+        "ts": rec["ts"], "tool": tool, "kind": kind,
+        "code": _extract_failure_code(receipt, precheck), "_time": ts,
+    }
+
+
+def _indexed_failures(path: Path, entry: dict[str, Any], cutoff: float) -> list[dict[str, Any]] | None:
+    """Read only candidate lines. Discard the entire batch on a stale offset."""
+    offsets = [(ts, off) for ts, off in entry["failureOffsets"] if ts >= cutoff]
+    if not offsets:
+        return []
+    rows = []
+    with path.open("rb") as fh:
+        for ts, offset in offsets:
+            fh.seek(offset)
+            row = _parse_row(fh.readline().partition(b"\r")[0])
+            if not row or row[0] != ts:
+                return None
+            failure = _failure_row(*row)
+            if not failure:
+                return None
+            rows.append(failure)
+    return rows
+
+
+def _failure_rows(path: Path, entry: dict[str, Any] | None, cutoff: float):
+    if entry is not None:
+        rows = _indexed_failures(path, entry, cutoff)
+        if rows is not None:
+            yield from rows
+            return
+    for _, ts, rec in iter_toolcalls_single_file(path):
+        if ts >= cutoff and (row := _failure_row(ts, rec)):
+            yield row
+
+
+VALID_FAILURE_GROUP_BY = ("none", "code", "tool", "kind", "stream")
+VALID_FAILURE_KINDS = ("all", "real", "precheck")
+
+
+def compute_failures(
+    stream_filter: str = "all",
+    hours: float = 24.0,
+    tool_filter: str | None = None,
+    kind_filter: str = "all",
+    limit: int = 20,
+    group_by: str = "none",
+    stream_dirs: dict[str, Path] | None = None,
+    now_dt: dt.datetime | None = None,
+    cache_path: Path | None = None,
+    use_cache: bool = True,
+) -> dict[str, Any]:
+    """Read-only diagnostics. Neither individual rows nor groups include raw excerpts."""
+    dirs = _select_streams(stream_filter, stream_dirs, hours)
+    if kind_filter not in VALID_FAILURE_KINDS or group_by not in VALID_FAILURE_GROUP_BY:
+        raise ValueError("Unsupported failure kind or grouping")
+    if type(limit) is not int or limit < 1:
+        raise ValueError("--limit must be a positive integer")
+    now = now_dt or dt.datetime.now().astimezone()
+    since = now - dt.timedelta(hours=hours)
+    cache = {}
+    if use_cache and (cache_path is not None or stream_dirs is None):
+        sig = compute_kit_skills_signature(discover_kit_skills())
+        cache = _load_toolcalls_cache(cache_path or DEFAULT_CACHE_FILE, sig)
+
+    counts = {"real": 0, "precheck": 0}
+    rows = []
+    buckets = {}
+    total = 0
+    for stream, path, _, _, entry in _log_files(dirs, cache):
+        try:
+            for row in _failure_rows(path, entry, since.timestamp()):
+                if tool_filter and tool_filter != row["tool"]:
+                    continue
+                kind = row["kind"]
+                counts[kind] += 1
+                if kind_filter != "all" and kind_filter != kind:
+                    continue
+                total += 1
+                row["stream"] = stream
+                if group_by == "none":
+                    rows.append(row)
+                    continue
+                key = row[group_by]
+                if key not in buckets:
+                    buckets[key] = {
+                        "key": key, "count": 0, "by_kind": {"real": 0, "precheck": 0},
+                        "_tools": collections.Counter(), "_time": row["_time"], "latest_ts": row["ts"],
+                    }
+                bucket = buckets[key]
+                bucket["count"] += 1
+                bucket["by_kind"][kind] += 1
+                bucket["_tools"][row["tool"]] += 1
+                if row["_time"] > bucket["_time"]:
+                    bucket["_time"] = row["_time"]
+                    bucket["latest_ts"] = row["ts"]
+        except OSError:
+            continue
+
+    result = {
+        "generated_at": now.isoformat(timespec="seconds"), "window_hours": hours,
+        "since": since.isoformat(timespec="seconds"), "stream": stream_filter,
+        "kind": kind_filter, "tool": tool_filter, "limit": limit, "counts_by_kind": counts,
+        "grouped": group_by != "none", "group_by": group_by, "total_matched": total,
+    }
+    if group_by == "none":
+        rows.sort(key=lambda r: (-r["_time"], r["stream"], r["tool"]))
+        items = rows[:limit]
+        for row in items:
+            del row["_time"]
+        result.update(items=items, truncated=len(rows) > limit)
+    else:
+        groups = sorted(buckets.values(), key=lambda b: (-b["count"], -b["_time"], b["key"]))[:limit]
+        for bucket in groups:
+            del bucket["_time"]
+            bucket["share"] = round(bucket["count"] / total, 4)
+            ranking = sorted(bucket.pop("_tools").items(), key=lambda pair: (-pair[1], pair[0]))
+            bucket["tools"] = [tool for tool, _ in ranking]
+            bucket["top_tools"] = [{"tool": tool, "count": count} for tool, count in ranking[:5]]
+        result.update(groups=groups, total_groups=len(buckets), truncated=len(buckets) > limit)
+    return result
+
+
+def _resolve_stream_dirs(data_dir: str | None) -> dict[str, Path] | None:
+    if data_dir is None:
+        return None
+    if not data_dir.strip():
+        raise ValueError("--data-dir cannot be empty")
+    base = Path(data_dir)
+    if not base.is_dir():
+        raise ValueError("--data-dir must be an existing directory")
+    if (base / "runs").is_dir():
+        base = base / "runs"
+    if any(base.glob("*/toolcalls.jsonl")):
+        return {"main": base}
+    return {p.name: p for p in sorted(base.iterdir()) if p.is_dir()}
+
+
+def _telemetry_options(args: argparse.Namespace) -> dict[str, Any]:
+    dirs = _resolve_stream_dirs(args.data_dir)
+    # Fixture directories must not read or update the user's default cache.
+    use_cache = not args.no_cache
+    if use_cache and dirs is not None and (
+        args.cache_file is None or args.cache_file.resolve() == DEFAULT_CACHE_FILE.resolve()
+    ):
+        use_cache = False
+    return dict(stream_filter=args.stream, hours=args.hours, stream_dirs=dirs, use_cache=use_cache)
+
+
+def _input_path(args: argparse.Namespace, option: str, name: str, default: Path) -> Path:
+    override = getattr(args, option)
+    return override or (Path(args.data_dir) / name if args.data_dir else default)
+
+
+def cmd_failures(args: argparse.Namespace) -> int:
+    data = compute_failures(
+        **_telemetry_options(args), tool_filter=args.tool, kind_filter=args.kind, limit=args.limit,
+        group_by=args.group_by, cache_path=args.cache_file,
+    )
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return 0
+    print(f"Failures stream={args.stream} group_by={args.group_by} matched={data['total_matched']}")
+    for group in data.get("groups", []):
+        print(f"{group['count']:>5}  {group['share']:>6.1%}  key={group['key']}  latest={group['latest_ts']}")
+    for item in data.get("items", []):
+        print(item["ts"], item["stream"], item["tool"], item["kind"], item["code"])
+    return 0
+
+
 def cmd_stats(args: argparse.Namespace) -> int:
-    ep_path = Path(args.episodes_file) if getattr(args, "episodes_file", None) else DEFAULT_EPISODES
-    cache_path = Path(args.cache_file) if getattr(args, "cache_file", None) else DEFAULT_CACHE_FILE
     data = compute_stats(
-        stream_filter=args.stream,
-        hours=args.hours,
-        episodes_file=ep_path,
-        use_cache=not bool(getattr(args, "no_cache", False)),
-        cache_file=cache_path,
+        **_telemetry_options(args), cache_file=args.cache_file,
+        episodes_file=_input_path(args, "episodes_file", "episodes.jsonl", DEFAULT_EPISODES),
     )
     if args.json:
         print(json.dumps(data, ensure_ascii=False, indent=2))
@@ -1286,7 +1497,7 @@ def _load_kit_registry_entries(registry_path: Path) -> list[dict[str, Any]]:
         return []
 
 
-def compute_signals(
+def _compute_signals_core(
     stream_filter: str = "all",
     hours: float = 24.0,
     stream_dirs: dict[str, Path] | None = None,
@@ -1298,13 +1509,36 @@ def compute_signals(
     cache_file: Path | None = None,
     max_signals: int = 5,
     kit_scripts_dir: Path | None = None,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], dict[str, Any]]:
     now_dt = now_dt or dt.datetime.now().astimezone()
     l_path = ledger_file if ledger_file is not None else DEFAULT_LEDGER
     ep_path = episodes_file if episodes_file is not None else DEFAULT_EPISODES
     reg_path = kit_registry_file if kit_registry_file is not None else DEFAULT_KIT_REGISTRY
 
+    if use_cache and (cache_file is not None or stream_dirs is None):
+        _check_cache_target(cache_file or DEFAULT_CACHE_FILE, l_path, reg_path)
+    try:
+        ledger_rows = aggregate_ledger(load_ledger_events(l_path))
+    except Exception:
+        ledger_rows = []
+    pending = []
+    for row in ledger_rows:
+        if row.get("verdict") != "pending":
+            continue
+        eid = _safe_token(row.get("id"), "unknown-entry")
+        created_dt = parse_ts(row.get("createdAt") or row.get("updatedAt"))
+        if created_dt is None:
+            continue
+        win_h = max(1.0, float(row.get("windowHours") or 24))
+        min_calls = max(1, int(row.get("minCalls") or 200))
+        elapsed_h = round(max(0.0, (now_dt - created_dt).total_seconds() / 3600.0), 1)
+        if elapsed_h < win_h * 0.8:
+            continue
+        cutoff = (now_dt - dt.timedelta(hours=max(0.1, elapsed_h))).timestamp()
+        pending.append((eid, win_h, min_calls, elapsed_h, cutoff))
+
     stats_data, diag = _compute_stats_core(
+        count_since=tuple(cutoff for *_, cutoff in pending),
         stream_filter=stream_filter,
         hours=hours,
         stream_dirs=stream_dirs,
@@ -1338,33 +1572,8 @@ def compute_signals(
         })
 
     # 1. pending_verdict_due
-    try:
-        ledger_rows = aggregate_ledger(load_ledger_events(l_path))
-    except Exception:
-        ledger_rows = []
-    for row in ledger_rows:
-        if row.get("verdict") != "pending":
-            continue
-        eid = _safe_token(row.get("id"), "unknown-entry")
-        created_dt = parse_ts(row.get("createdAt") or row.get("updatedAt"))
-        if created_dt is None:
-            continue
-        win_h = max(1.0, float(row.get("windowHours") or 24))
-        min_calls = max(1, int(row.get("minCalls") or 200))
-        elapsed_h = round(max(0.0, (now_dt - created_dt).total_seconds() / 3600.0), 1)
-        if elapsed_h < win_h * 0.8:
-            continue
-        win_stats = compute_stats(
-            stream_filter="all",
-            hours=max(0.1, elapsed_h),
-            stream_dirs=stream_dirs,
-            now_dt=now_dt,
-            episodes_file=ep_path,
-            use_cache=use_cache,
-            cache_file=cache_file,
-            kit_scripts_dir=kit_scripts_dir,
-        )
-        actual_calls = int(win_stats["summary"]["totalCalls"])
+    for eid, win_h, min_calls, elapsed_h, cutoff in pending:
+        actual_calls = diag["windowCalls"][cutoff]
         if elapsed_h >= win_h and actual_calls >= min_calls:
             add_signal(
                 sig_id=f"pending_verdict_due:{eid}",
@@ -1601,24 +1810,93 @@ def compute_signals(
         "protectedBoundaries": list(PROTECTED_BOUNDARIES),
         "protectedBoundaryGuard": PROTECTED_BOUNDARY_GUARD,
         "signals": limited_signals,
+    }, stats_data
+
+
+def compute_signals(
+    stream_filter: str = "all",
+    hours: float = 24.0,
+    stream_dirs: dict[str, Path] | None = None,
+    now_dt: dt.datetime | None = None,
+    ledger_file: Path | None = None,
+    episodes_file: Path | None = None,
+    kit_registry_file: Path | None = None,
+    use_cache: bool = True,
+    cache_file: Path | None = None,
+    max_signals: int = 5,
+    kit_scripts_dir: Path | None = None,
+) -> dict[str, Any]:
+    signals, _ = _compute_signals_core(
+        stream_filter=stream_filter, hours=hours, stream_dirs=stream_dirs, now_dt=now_dt,
+        ledger_file=ledger_file, episodes_file=episodes_file, kit_registry_file=kit_registry_file,
+        use_cache=use_cache, cache_file=cache_file, max_signals=max_signals, kit_scripts_dir=kit_scripts_dir,
+    )
+    return signals
+
+
+_BRIEF_TASKS = {
+    "repair": "break repeated errors",
+    "duplicate": "reuse unchanged reads",
+    "empty": "wait on running job",
+    "failure": "classify failures",
+}
+
+
+def build_brief_from_stats(stats: dict[str, Any]) -> dict[str, Any] | None:
+    """Select the largest observed source of rework. Accept older public snapshots too."""
+    try:
+        summary = stats["summary"]
+        calls = summary["totalCalls"]
+        evidence = {
+            "repair": stats.get("repairLoop", {}).get("callsInLoops", 0),
+            "duplicate": stats["waste"]["duplicateCalls"],
+            "empty": stats["waste"]["emptyTail0bCount"],
+            "failure": summary.get("realFailedCalls", summary.get("failedCalls")),
+        }
+    except (TypeError, KeyError, AttributeError) as exc:
+        raise ValueError("invalid stats snapshot") from exc
+    for value in (calls, *evidence.values()):
+        if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+            raise ValueError("invalid stats counter")
+    topic = max(evidence, key=evidence.get)
+    if not evidence[topic]:
+        return None
+    return {
+        "topic": topic, "evidence": evidence, "calls": calls, "task": _BRIEF_TASKS[topic],
+        "prediction": "lower topic rate without increasing real failure rate",
     }
 
 
-def cmd_signals(args: argparse.Namespace) -> int:
-    ep_path = Path(args.episodes_file) if getattr(args, "episodes_file", None) else DEFAULT_EPISODES
-    l_path = Path(args.ledger) if getattr(args, "ledger", None) else DEFAULT_LEDGER
-    cache_path = Path(args.cache_file) if getattr(args, "cache_file", None) else DEFAULT_CACHE_FILE
-    reg_path = Path(args.kit_registry) if getattr(args, "kit_registry", None) else DEFAULT_KIT_REGISTRY
-    data = compute_signals(
-        stream_filter=args.stream,
-        hours=args.hours,
-        ledger_file=l_path,
-        episodes_file=ep_path,
-        kit_registry_file=reg_path,
-        use_cache=not bool(getattr(args, "no_cache", False)),
-        cache_file=cache_path,
-        max_signals=args.max_signals,
+def _signal_options(args: argparse.Namespace) -> dict[str, Any]:
+    return dict(
+        **_telemetry_options(args), cache_file=args.cache_file, max_signals=args.max_signals,
+        episodes_file=_input_path(args, "episodes_file", "episodes.jsonl", DEFAULT_EPISODES),
+        ledger_file=_input_path(args, "ledger", "ledger.jsonl", DEFAULT_LEDGER),
+        kit_registry_file=_input_path(args, "kit_registry", "registry.json", DEFAULT_KIT_REGISTRY),
     )
+
+
+def cmd_brief(args: argparse.Namespace) -> int:
+    signal_count = 0
+    if args.stats_json:
+        raw = sys.stdin.read() if args.stats_json == "-" else Path(args.stats_json).read_text(encoding="utf-8")
+        stats = json.loads(raw)
+    else:
+        signals, stats = _compute_signals_core(**_signal_options(args))
+        signal_count = signals["signalCount"]
+    brief = build_brief_from_stats(stats)
+    if args.json:
+        print(json.dumps(brief, ensure_ascii=False))
+    elif brief is None:
+        print(f"BRIEF: none (signals={signal_count})")
+    else:
+        print(f"BRIEF topic={brief['topic']} calls={brief['calls']} task={brief['task']} "
+              f"evidence={json.dumps(brief['evidence'])}")
+    return 0
+
+
+def cmd_signals(args: argparse.Namespace) -> int:
+    data = compute_signals(**_signal_options(args))
     if args.json:
         print(json.dumps(data, ensure_ascii=False, indent=2))
         return 0
@@ -1646,26 +1924,42 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    p_stats = sub.add_parser("stats", help="Read-only telemetry summary across configured toolcalls.jsonl streams")
-    p_stats.add_argument("--stream", default="all", help="Stream name or 'all' (default: all)")
-    p_stats.add_argument("--hours", type=float, default=24.0)
-    p_stats.add_argument("--episodes-file", default=str(DEFAULT_EPISODES))
-    p_stats.add_argument("--cache-file", default=str(DEFAULT_CACHE_FILE))
-    p_stats.add_argument("--no-cache", action="store_true")
-    p_stats.add_argument("--json", action="store_true")
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--stream", default="all", help="Stream name or 'all' (default: all)")
+    common.add_argument("--hours", type=float, default=24.0)
+    common.add_argument("--data-dir", help="Run logs root containing <stream>/<run>/toolcalls.jsonl")
+    common.add_argument("--cache-file", type=Path, help="Override cache, including for --data-dir")
+    common.add_argument("--no-cache", action="store_true", help="Skip all cache reads and writes")
+    common.add_argument("--json", action="store_true")
+
+    p_stats = sub.add_parser("stats", parents=[common], allow_abbrev=False, help="Read-only telemetry summary")
+    p_stats.add_argument("--episodes-file", type=Path)
     p_stats.set_defaults(func=cmd_stats)
 
-    p_sig = sub.add_parser("signals", help="Read-only self-evolution anomaly & pending-verdict diagnostic signals")
-    p_sig.add_argument("--stream", default="all", help="Stream name or 'all' (default: all)")
-    p_sig.add_argument("--hours", type=float, default=24.0)
-    p_sig.add_argument("--ledger", default=str(DEFAULT_LEDGER))
-    p_sig.add_argument("--episodes-file", default=str(DEFAULT_EPISODES))
-    p_sig.add_argument("--kit-registry", default=str(DEFAULT_KIT_REGISTRY))
-    p_sig.add_argument("--cache-file", default=str(DEFAULT_CACHE_FILE))
-    p_sig.add_argument("--no-cache", action="store_true")
-    p_sig.add_argument("--max-signals", type=int, default=5)
-    p_sig.add_argument("--json", action="store_true")
+    p_fail = sub.add_parser(
+        "failures", parents=[common], allow_abbrev=False, help="List or group failures without raw excerpts"
+    )
+    p_fail.add_argument("--tool", help="Exact tool name")
+    p_fail.add_argument("--kind", choices=VALID_FAILURE_KINDS, default="all")
+    p_fail.add_argument("--group-by", choices=VALID_FAILURE_GROUP_BY, default="none")
+    p_fail.add_argument("--limit", type=int, default=20)
+    p_fail.set_defaults(func=cmd_failures)
+
+    diagnostics = argparse.ArgumentParser(add_help=False, parents=[common])
+    diagnostics.add_argument("--ledger", type=Path)
+    diagnostics.add_argument("--episodes-file", type=Path)
+    diagnostics.add_argument("--kit-registry", type=Path)
+    diagnostics.add_argument("--max-signals", type=int, default=5)
+    p_sig = sub.add_parser(
+        "signals", parents=[diagnostics], allow_abbrev=False, help="Anomaly and pending-verdict diagnostics"
+    )
     p_sig.set_defaults(func=cmd_signals)
+
+    p_brief = sub.add_parser(
+        "brief", parents=[diagnostics], allow_abbrev=False, help="Summarize the main source of rework"
+    )
+    p_brief.add_argument("--stats-json", help="Read a stats snapshot from a file or '-' instead of logs")
+    p_brief.set_defaults(func=cmd_brief)
 
     p_ledger = sub.add_parser("ledger", help="Manage append-only self-evolution ledger")
     lsub = p_ledger.add_subparsers(dest="ledger_cmd", required=True)
@@ -1704,6 +1998,10 @@ def main(argv: list[str] | None = None) -> int:
     ap = build_parser()
     args = ap.parse_args(argv)
     try:
+        if hasattr(args, "hours") and (not math.isfinite(args.hours) or args.hours <= 0):
+            raise ValueError("--hours must be positive and finite")
+        if getattr(args, "max_signals", 1) < 1:
+            raise ValueError("--max-signals must be a positive integer")
         return args.func(args)
     except Exception as err:
         print(f"evo error: {err}", file=sys.stderr)

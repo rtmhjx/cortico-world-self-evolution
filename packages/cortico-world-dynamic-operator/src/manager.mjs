@@ -148,6 +148,69 @@ export class DynamicWorldManager {
     return rawCard ? normalizeExperienceCard(rawCard, worldId) : null;
   }
 
+  getDefaultTtlMs() {
+    return this.#defaultTtlMs;
+  }
+
+  setDefaultTtlMs(ttlMs) {
+    if (ttlMs !== null && (!Number.isSafeInteger(ttlMs) || ttlMs < 1)) {
+      throw new DynamicWorldError(ERR.INVALID_CONFIG, `defaultTtlMs must be a positive integer or null; got ${ttlMs}`);
+    }
+    this.#defaultTtlMs = ttlMs;
+    for (const entry of this.#mounted.values()) {
+      if (entry.state !== 'mounted' || this.isProtected(entry.id)) continue;
+      if (!entry.hasCallTtlOverride) {
+        const nextBase = this.#factoryTtl(entry.factory);
+        entry.defaultTtlMs = nextBase;
+        this.#armTtl(entry, nextBase, { forceReset: true });
+      }
+    }
+    return this;
+  }
+
+  getProtectedIds() {
+    return [...this.#protectedIds];
+  }
+
+  setProtectedIds(ids = []) {
+    this.#protectedIds = new Set(ids);
+    for (const factory of this.#factories.values()) {
+      if (factory.protected === true) this.#protectedIds.add(factory.id);
+    }
+    for (const entry of this.#mounted.values()) {
+      if (entry.state !== 'mounted') continue;
+      if (this.isProtected(entry.id)) {
+        this.#clearTtlTimer(entry);
+        entry.ttlMs = null;
+        entry.expiresAt = null;
+      } else if (entry.ttlMs === null) {
+        const nextBase = this.#factoryTtl(entry.factory);
+        entry.defaultTtlMs = nextBase;
+        this.#armTtl(entry, nextBase, { forceReset: true });
+      }
+    }
+    return this;
+  }
+
+  hasFactory(id) {
+    return this.#factories.has(id);
+  }
+
+  getFactory(id) {
+    return this.#factories.get(id) ?? null;
+  }
+
+  isMounted(id) {
+    return this.#mounted.has(id);
+  }
+
+  #factoryTtl(factory) {
+    if (factory && factory.ttlMs !== undefined && factory.ttlMs !== null) {
+      return factory.ttlMs;
+    }
+    return this.#defaultTtlMs;
+  }
+
   register(factory) {
     if (!factory || typeof factory !== 'object' || typeof factory.id !== 'string' || !factory.id.trim()) {
       throw new DynamicWorldError(ERR.INVALID_WORLD, 'World factory requires a non-empty string id');
@@ -155,12 +218,23 @@ export class DynamicWorldManager {
     if (typeof factory.create !== 'function') {
       throw new DynamicWorldError(ERR.INVALID_WORLD, `World "${factory.id}" factory requires create(ctx)`);
     }
+    if (factory.ttlMs !== undefined && factory.ttlMs !== null && (!Number.isSafeInteger(factory.ttlMs) || factory.ttlMs < 1)) {
+      throw new DynamicWorldError(ERR.INVALID_CONFIG, `World "${factory.id}" ttlMs must be a positive integer; got ${factory.ttlMs}`);
+    }
     this.#factories.set(factory.id, factory);
     if (factory.protected === true) {
       this.#protectedIds.add(factory.id);
     }
     if (factory.experienceCard) {
       this.#experienceCards.set(factory.id, normalizeExperienceCard(factory.experienceCard, factory.id));
+    }
+    const mounted = this.#mounted.get(factory.id);
+    if (mounted && mounted.state === 'mounted') {
+      mounted.factory = factory;
+      mounted.defaultTtlMs = this.#factoryTtl(factory);
+      if (!mounted.hasCallTtlOverride) {
+        this.#armTtl(mounted, mounted.defaultTtlMs, { forceReset: true });
+      }
     }
     return this;
   }
@@ -184,33 +258,54 @@ export class DynamicWorldManager {
   }
 
   listCatalog() {
-    return [...this.#factories.values()].map((f) => ({
-      id: f.id,
-      label: f.label ?? f.id,
-      summary: f.summary ?? '',
-      protected: this.isProtected(f.id),
-      mounted: this.#mounted.get(f.id)?.state === 'mounted',
-      toolNames: [...(f.toolNames ?? [])],
-      hasExperienceCard: Boolean(f.experienceCard || this.#experienceCards.has(f.id)),
-    }));
+    return [...this.#factories.values()].map((f) => {
+      const isProt = this.isProtected(f.id);
+      const mountedEntry = this.#mounted.get(f.id);
+      const ttlOverrideMs = f.ttlMs !== undefined && f.ttlMs !== null ? f.ttlMs : null;
+      const ttlMs = isProt ? null : (ttlOverrideMs ?? this.#defaultTtlMs);
+      return {
+        id: f.id,
+        label: f.label ?? f.id,
+        summary: f.summary ?? '',
+        protected: isProt,
+        mounted: mountedEntry?.state === 'mounted',
+        state: mountedEntry?.state ?? 'unmounted',
+        ttlMs,
+        ttlOverrideMs,
+        toolNames: [...(f.toolNames ?? [])],
+        hasExperienceCard: Boolean(f.experienceCard || this.#experienceCards.has(f.id)),
+      };
+    });
   }
 
   listMounted() {
+    const now = this.#now();
     return [...this.#mounted.values()]
       .sort((a, b) => a.mountSeq - b.mountSeq)
-      .map((entry) => ({
-        id: entry.id,
-        label: entry.factory.label ?? entry.id,
-        state: entry.state,
-        refCount: entry.refCount,
-        activeCalls: entry.activeCalls,
-        protected: this.isProtected(entry.id),
-        mountSeq: entry.mountSeq,
-        mountedAt: entry.mountedAt,
-        lastUsedAt: entry.lastUsedAt,
-        expiresAt: entry.expiresAt,
-        tools: entry.tools.map((t) => t.name),
-      }));
+      .map((entry) => {
+        const isProt = this.isProtected(entry.id);
+        const ttlOverrideMs = entry.factory?.ttlMs !== undefined && entry.factory?.ttlMs !== null
+          ? entry.factory.ttlMs
+          : null;
+        const remainingMs = !isProt && entry.expiresAt !== null ? Math.max(0, entry.expiresAt - now) : null;
+        return {
+          id: entry.id,
+          label: entry.factory.label ?? entry.id,
+          state: entry.state,
+          refCount: entry.refCount,
+          activeCalls: entry.activeCalls,
+          callCount: entry.callCount ?? 0,
+          protected: isProt,
+          mountSeq: entry.mountSeq,
+          mountedAt: entry.mountedAt,
+          lastUsedAt: entry.lastUsedAt,
+          ttlMs: isProt ? null : entry.ttlMs,
+          ttlOverrideMs,
+          expiresAt: entry.expiresAt,
+          remainingMs,
+          tools: entry.tools.map((t) => t.name),
+        };
+      });
   }
 
   getMetrics() {
@@ -237,7 +332,7 @@ export class DynamicWorldManager {
     }
   }
 
-  #armTtl(entry, ttlMs) {
+  #armTtl(entry, ttlMs, { forceReset = false } = {}) {
     this.#clearTtlTimer(entry);
     if (this.isProtected(entry.id)) {
       entry.ttlMs = null;
@@ -253,7 +348,7 @@ export class DynamicWorldManager {
     }
     const now = this.#now();
     const candidateDeadline = now + ttlMs;
-    if (entry.expiresAt !== null && entry.expiresAt > candidateDeadline && entry.ttlMs === ttlMs) {
+    if (!forceReset && entry.expiresAt !== null && entry.expiresAt > candidateDeadline && entry.ttlMs === ttlMs) {
       // Keep further deadline
     } else {
       entry.ttlMs = ttlMs;
@@ -441,7 +536,12 @@ export class DynamicWorldManager {
         targetEntry.refCount += 1;
         targetEntry.lastUsedAt = this.#now();
         targetEntry.pendingTtlUnmount = false;
-        const ttlMs = extraOpts.ttlMs !== undefined ? extraOpts.ttlMs : targetEntry.ttlMs;
+        if (extraOpts.ttlMs !== undefined) {
+          targetEntry.hasCallTtlOverride = true;
+        }
+        const ttlMs = extraOpts.ttlMs !== undefined
+          ? extraOpts.ttlMs
+          : (targetEntry.defaultTtlMs ?? this.#factoryTtl(targetEntry.factory));
         this.#armTtl(targetEntry, ttlMs);
       }
     };
@@ -451,7 +551,13 @@ export class DynamicWorldManager {
       existing.refCount += 1;
       existing.lastUsedAt = this.#now();
       existing.pendingTtlUnmount = false;
-      const ttlMs = opts.ttlMs !== undefined ? opts.ttlMs : existing.ttlMs;
+      existing.defaultTtlMs = this.#factoryTtl(existing.factory);
+      if (opts.ttlMs !== undefined) {
+        existing.hasCallTtlOverride = true;
+      }
+      const ttlMs = opts.ttlMs !== undefined
+        ? opts.ttlMs
+        : (existing.hasCallTtlOverride ? existing.ttlMs : existing.defaultTtlMs);
       this.#armTtl(existing, ttlMs);
       applyBurstExtras(existing);
       if (this.#inFlightMountBursts.get(id) === burstRecord) {
@@ -476,7 +582,7 @@ export class DynamicWorldManager {
     const abortController = new AbortController();
     const lease = { active: true, id: `lease_${id}_${randomUUID().slice(0, 8)}`, generation: ++this.#mountSeq };
     const host = this.#createFencedHost(id, lease, abortController.signal);
-    const defaultTtl = factory.ttlMs !== undefined ? factory.ttlMs : this.#defaultTtlMs;
+    const defaultTtl = this.#factoryTtl(factory);
     const entry = {
       id,
       factory,
@@ -484,9 +590,12 @@ export class DynamicWorldManager {
       state: 'mounting',
       refCount: 1,
       activeCalls: 0,
+      callCount: 0,
       mountSeq: lease.generation,
       mountedAt: this.#now(),
       lastUsedAt: this.#now(),
+      defaultTtlMs: defaultTtl,
+      hasCallTtlOverride: opts.ttlMs !== undefined,
       ttlMs: opts.ttlMs !== undefined ? opts.ttlMs : defaultTtl,
       expiresAt: null,
       ttlTimer: null,
@@ -499,7 +608,6 @@ export class DynamicWorldManager {
       pendingTtlUnmount: false,
       _reusedOnQueue: false,
     };
-
     try {
       const startWork = Promise.resolve().then(() => instance.start(host));
       startWork.catch(() => {});
@@ -728,6 +836,7 @@ export class DynamicWorldManager {
     }
 
     entry.activeCalls += 1;
+    entry.callCount = (entry.callCount ?? 0) + 1;
     entry.lastUsedAt = this.#now();
     this.#metrics.totalCalls += 1;
     const signal = opts.signal
@@ -742,8 +851,12 @@ export class DynamicWorldManager {
         worldId: entry.id,
         callId: opts.callId,
       });
-      if (entry.state === 'mounted' && !entry.pendingTtlUnmount && entry.ttlMs) {
-        this.#armTtl(entry, entry.ttlMs);
+      if (entry.state === 'mounted' && !entry.pendingTtlUnmount) {
+        const resetTtl = opts.ttlMs !== undefined
+          ? opts.ttlMs
+          : (entry.defaultTtlMs ?? this.#factoryTtl(entry.factory));
+        if (opts.ttlMs !== undefined) entry.hasCallTtlOverride = true;
+        if (resetTtl) this.#armTtl(entry, resetTtl);
       }
       return clampToolOutput(rawOut, opts.maxToolOutputChars ?? this.#maxToolOutputChars);
     } finally {
@@ -789,7 +902,7 @@ export class DynamicWorldManager {
     };
   }
 
-  createOperatorBridgeTool(specOverride = {}, bundledExperienceCards = []) {
+  createOperatorBridgeTool(specOverride = {}, bundledExperienceCards = [], hooks = {}) {
     return {
       name: specOverride.name ?? 'world_operator',
       description: specOverride.description ?? 'On-demand dynamic World operator bridge (catalog, mount, call, exec, unmount, status).',
@@ -812,9 +925,12 @@ export class DynamicWorldManager {
         const action = params?.action;
         const id = typeof params?.id === 'string' ? params.id.trim() : '';
         const toolName = typeof params?.tool === 'string' ? params.tool.trim() : '';
-        const card = id ? this.getExperienceCard(id) : null;
 
         try {
+          if (typeof hooks.beforeAction === 'function') {
+            await hooks.beforeAction(action, params);
+          }
+          const card = id ? this.getExperienceCard(id) : null;
           switch (action) {
             case 'catalog': {
               const catalog = this.listCatalog();
@@ -891,6 +1007,7 @@ export class DynamicWorldManager {
               throw new DynamicWorldError(ERR.INVALID_ACTION, `Unsupported world_operator action: ${String(action)}`);
           }
         } catch (error) {
+          const card = id ? this.getExperienceCard(id) : null;
           const payload = toStructuredError(error, { id, tool: toolName, experienceCard: card });
           return {
             text: JSON.stringify(payload),

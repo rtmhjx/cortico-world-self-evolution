@@ -43,6 +43,7 @@ export function createSubprocessWorldFactory({
   envPromptTemplate = '',
   experienceCard = null,
   toolNames = [],
+  ttlMs = undefined,
   protected: isProtected = false,
   transport = 'ipc',
   stopGraceMs = 1_500,
@@ -54,6 +55,7 @@ export function createSubprocessWorldFactory({
   repoRoot = undefined,
   timezone = undefined,
   secrets = undefined,
+  source = undefined,
   onProcessExit = () => {},
 } = {}) {
   if (!id || typeof id !== 'string') {
@@ -65,12 +67,18 @@ export function createSubprocessWorldFactory({
   if (transport !== 'ipc' && transport !== 'stdio') {
     throw new DynamicWorldError(ERR.INVALID_CONFIG, `Unsupported subprocess transport "${transport}" for "${id}"`);
   }
+  if (ttlMs !== undefined && ttlMs !== null && (!Number.isSafeInteger(ttlMs) || ttlMs < 1)) {
+    throw new DynamicWorldError(ERR.INVALID_CONFIG, `Subprocess world "${id}" ttlMs must be a positive integer; got ${ttlMs}`);
+  }
 
   return {
     id,
     label: label ?? id,
     summary,
+    modulePath,
     toolNames: [...toolNames],
+    ...(ttlMs !== undefined && ttlMs !== null ? { ttlMs } : {}),
+    ...(source ? { source } : {}),
     protected: isProtected === true,
     envPromptTemplate,
     experienceCard,

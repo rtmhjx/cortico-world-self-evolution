@@ -1,73 +1,45 @@
-# 自我进化 · 经验包（cortico-world-dynamic-operator v0.1.2-rc.0）
+# 自我进化 · 经验包（cortico-world-dynamic-operator v0.2.0）
 
-**cortico-world-dynamic-operator 0.1.2-rc.0** · [AGPL-3.0-only](./LICENSE) 允许合规商用。权属完整的新增部分可[另签商业许可](./LICENSES/LicenseRef-rtmhjx-Commercial.txt)。0.1.1 及更早已按 [MIT](./LICENSES/MIT.txt) 发布的内容保留原许可。 下文若使用已发布的旧版本号，安装的是对应历史版。
+**cortico-world-dynamic-operator 0.2.0** · [AGPL-3.0-only](./LICENSE) 允许合规商用。权属完整的新增部分可[另签商业许可](./LICENSES/LicenseRef-rtmhjx-Commercial.txt)。0.1.1 及更早已按 [MIT](./LICENSES/MIT.txt) 发布的内容保留原许可。 下文若使用已发布的旧版本号，安装的是对应历史版。
 
-Step 2 的可选算子桥。Cortico 只需常驻一个 `world_operator` 工具。需要外部 World 时，桥接包启动子进程，把用法、子工具签名和对应经验卡放进挂载回执。使用结束后可主动卸载，默认空闲 120 秒后自动回收。
+整包 World 按需动态加载与空闲卸载桥。Cortico 顶层只需常驻一个 `world_operator` 工具；低频或重型外部 World 平时不占顶层工具表，模型需要时按需拉起独立子进程，用完主动卸载或按空闲时长自动回收。
 
 ## 安装
 
-原生支持 Linux / macOS / Windows，使用 Node.js ≥ 24 和 Cortico World API 6。在各实例的扩展目录运行对应命令。已有 Step 1 的用户可直接安装 Step 2。
+原生支持 Linux / macOS / Windows，要求 Node.js ≥ 24 与 Cortico World API 6。在实例的 `extensions/` 目录执行：
 
 ```bash
-# Step 1 主实例必装，提供六个工作区工具和 wse
-npm install --save-exact cortico-world-self-evolution@3.1.0
+# Step 1 主实例工作区工具（可选搭配）
+npm install --save-exact cortico-world-self-evolution@3.5.5
 
-# Step 1 可选，仅在需要独立副事件流的副实例安装
-npm install --save-exact cortico-world-peer-stream@0.2.7
+# Step 1 独立副事件流（可选搭配）
+npm install --save-exact cortico-world-peer-stream@3.5.3
 
-# Step 2 可选，在需要按需挂载的实例安装
-npm install --save-exact cortico-world-dynamic-operator@0.1.1
+# Step 2 动态按需算子桥
+npm install --save-exact cortico-world-dynamic-operator@0.2.0
 ```
 
-卸载时先调用 World 的 `stop()`，再清理进程树。Linux / macOS 使用进程组，Windows 使用 `taskkill /T /F`。配套工作区的普通后台命令在 Linux 启用用户级 systemd 后可跨重载保活。Windows / macOS 后台作业随宿主进程运行。
+## WebUI 可视化立规矩（v0.2.0）
 
-## 本地试用
+启用本扩展后，直接在 Cortico WebUI 打开「自我进化 · 经验包」页面即可配置三条核心规矩，保存后立即热生效，无需重启 Cortico：
 
-在安装了桥接包的目录把示例保存为 `demo.mjs`，执行 `node demo.mjs`。这个例子用内存里的示例 World 返回固定文本，验证目录、单次调用和自动卸载。
+1. **哪些 World 留在 System（受保护白名单）**：核心工作区、记忆与消息通道留在 `protectedIds` 中，算子桥不会接管或卸载它们。
+2. **哪些 World 移入动态按需池**：自动扫描宿主 `extensions/` 下已安装的 World 扩展，展示工具数量与来源，一键切换为「留在 System / 动态按需池 / 未纳管」三态；也支持用文件选择器手动添加本地 `.mjs` / `.js` 模块入口。
+3. **空闲多久自动卸载**：支持全局默认空闲时长（`defaultTtlMs`，默认 120 秒）以及**每个动态 World 独立的空闲时长（`ttlMs`）**。倒计时归零且无在途工具调用时，自动调用 `stop()` 并清理子进程树。
 
-```js
-import { createWorld } from 'cortico-world-dynamic-operator'
+### 与 Cortico 主列表的配合步骤
 
-const world = createWorld(null, {
-  enabled: true,
-  registry: [{
-    id: 'workspace-edit',
-    label: 'Edit demo',
-    create: () => ({
-      id: 'workspace-edit',
-      async start() {},
-      async stop() {},
-      tools: () => [{
-        name: 'demo_read',
-        description: 'Read the example line',
-        parameters: { type: 'object', properties: {} },
-        handler: async () => 'Hello'
-      }]
-    })
-  }]
-})
-await world.start()
-try {
-  const [op] = world.tools()
-  for (const params of [
-    { action: 'catalog' },
-    { action: 'exec', id: 'workspace-edit', tool: 'demo_read' },
-    { action: 'status' }
-  ]) {
-    const result = JSON.parse(await op.handler(params))
-    if (!result.ok) throw new Error(JSON.stringify(result))
-    console.log(result)
-  }
-} finally {
-  await world.stop()
-}
-```
+为遵守纯 World 零侵入边界，本包不会私自改动宿主的 `deployment.json`。将某个已安装 World 移入「动态按需池」后，请到 Cortico 主扩展列表**关闭该 World 原本的常驻开关**，即可释放顶层 System 工具位，交由 `world_operator` 按需挂载。
 
-目录中的 `hasExperienceCard` 应为 `true`，执行结果包含 `Hello`，最后 `mounted` 为空。
+「实时挂载」页签可随时查看当前活跃子进程、剩余空闲秒数、引用计数与累计调用数，并支持一键测试挂载、卸载或立即清理过期实例。
 
-## 接入 Cortico
+## 规则持久化与热重读
 
-将以下示例合并到实例配置中。把 `modulePath` 换成已安装、可信的 API 6 World 入口，`id` 和 `toolNames` 应与该模块一致。示例中的浏览器模块由使用者提供。子进程通过 JSON-RPC 2.0 通信，具有宿主账户的权限。
+图形面板保存的规则默认原子写入实例 `dataDir/dynamic-operator-rules.json`（未提供 `dataDir` 时回退至 `registryPath` 同目录或纯内存运行）。每次执行 `world_operator`（`catalog` / `mount` / `exec` / `status`）或操作面板时，都会检测规则文件与外部 `registryPath` 的磁盘时间戳，自动差量同步新增、更新或停用的条目。
+
+## 配置文件与代码接入
+
+除图形界面外，也可在实例配置中直接声明内联 `registry` 或 `registryPath`，并可为单个条目设置独立 `ttlMs`：
 
 ```json
 {
@@ -80,7 +52,8 @@ try {
         {
           "id": "browser-and-network",
           "modulePath": "./worlds/browser-and-network/src/world.mjs",
-          "toolNames": ["session_status"]
+          "toolNames": ["session_status"],
+          "ttlMs": 300000
         }
       ]
     }
@@ -88,34 +61,64 @@ try {
 }
 ```
 
-内联路径相对于实例目录，缺省时依次使用仓库根目录和进程工作目录。也可以通过 `registryPath` 指向 [独立注册表](./examples/registry.example.json)，其中的模块与卡片路径相对于注册表文件。重新加载配置后，将下表中的参数交给 `world_operator`。
+`world_operator` 支持六种动作：
 
-| 操作 | 示例参数 | 检查结果 |
+| 动作 | 示例参数 | 说明 |
 |---|---|---|
-| 查看目录 | `{"action":"catalog"}` | 检查 ID、挂载状态和卡片匹配 |
-| 挂载 | `{"action":"mount","id":"browser-and-network"}` | 查看环境提示、子工具示例和经验卡 |
-| 调用 | `{"action":"call","id":"browser-and-network","tool":"session_status","args":{}}` | 检查返回值并续期 |
-| 卸载 | `{"action":"unmount","id":"browser-and-network"}` | 引用计数归零后回收 |
-| 查看状态 | `{"action":"status"}` | 查看挂载列表和统计 |
-| 单次执行 | `{"action":"exec","id":"browser-and-network","tool":"session_status"}` | 一次完成挂载、调用和释放 |
+| `catalog` | `{"action":"catalog"}` | 查看动态池目录、挂载状态、生效 `ttlMs` 与经验卡匹配 |
+| `mount` | `{"action":"mount","id":"browser-and-network"}` | 启动子进程并返回环境提示、子工具签名与经验卡 |
+| `call` | `{"action":"call","id":"browser-and-network","tool":"session_status","args":{}}` | 调用已挂载子工具并按规则续期空闲计时 |
+| `exec` | `{"action":"exec","id":"browser-and-network","tool":"session_status"}` | 单次完成挂载、调用并在引用归零后自动卸载 |
+| `unmount` | `{"action":"unmount","id":"browser-and-network"}` | 释放挂载引用，归零后停止并回收子进程 |
+| `status` | `{"action":"status"}` | 查看活跃挂载列表、剩余时间与运行计数 |
+
+## 本地最小试用
+
+```js
+import { createWorld } from 'cortico-world-dynamic-operator'
+
+const world = createWorld(null, {
+  enabled: true,
+  defaultTtlMs: 120_000,
+  registry: [{
+    id: 'workspace-edit',
+    label: 'Edit demo',
+    ttlMs: 60_000,
+    create: () => ({
+      id: 'workspace-edit',
+      async start() {},
+      async stop() {},
+      tools: () => [{
+        name: 'demo_read',
+        description: 'Read example line',
+        parameters: { type: 'object', properties: {} },
+        handler: async () => 'Hello'
+      }]
+    })
+  }]
+})
+await world.start()
+try {
+  const [op] = world.tools()
+  console.log(JSON.parse(await op.handler({ action: 'catalog' })))
+  console.log(JSON.parse(await op.handler({ action: 'exec', id: 'workspace-edit', tool: 'demo_read' })))
+} finally {
+  await world.stop()
+}
+```
 
 ## 经验卡与前缀缓存
 
-包内 [6 张经验卡](./experience-cards/index.json) 来源于 44,581 次工具调用、27,102 轮记录。每张卡估算 ≤ 350 tok。默认按 World ID 匹配，也可以指定 `experienceCardPath`，或在 `experienceCardsDir` 中提供 [自定义卡片](./examples/experience-cards/)。卡片只提供操作建议，外部工具由注册模块提供。
-
-六个核心工具加一个常驻入口，挂载和卸载时保持 `system[0]` 与 `tools[]` 字节不变。含目录的环境提示预算 ≤ 260 tok。[RFC 模拟](https://github.com/rtmhjx/cortico-world-self-evolution/blob/main/docs/RFC-DYNAMIC-WORLD-OPERATOR.md) 在 5 轮对话、2 次临时挂载下得到的前缀命中率为 3.40%（修改工具表）和 98.47%（固定入口）。
-
-如需整理自己的调用统计，请从[源码仓库](https://github.com/rtmhjx/cortico-world-self-evolution) 根目录运行可选的 `experience-distiller`。它生成汇总数据和报告。
-
-```bash
-node toolkit/experience-distiller/distill_experience.mjs --cache ../data/.toolcalls-cache.json --out ../distilled
-```
+包内自带 [6 张经验卡](./experience-cards/index.json)，单卡预算 ≤ 350 tok，挂载回执总预算默认 2,400 字符；顶层常驻环境提示 `ENV_PROMPT.md` 严格控制在 ≤ 260 tok。动态挂载与卸载期间顶层 `tools[]` 与 `system[0]` 保持不变，避免破坏大模型 KV Cache 前缀命中。
 
 ## 源码验证
 
-在仓库的 `packages/cortico-world-dynamic-operator/` 目录执行。
+WebUI 使用原生浏览器 ESM 和 CSS，无需安装构建依赖。只编辑 [webui/webui.js](./webui/webui.js) 和 [webui/webui.css](./webui/webui.css)。修改后在包目录运行 `npm run build:webui`，将两份源码逐字节复制到 `dist/`，并将源码与产物一起提交。
+
+在包目录运行以下命令进行验收。`check:webui` 只读比对两份文件。打包前 `prepack` 会检查 WebUI 和 `describe.json`，文件缺失或内容不同会阻止打包。
 
 ```bash
+npm run check:webui
 npm run describe:check
 npm test
 npm pack --dry-run

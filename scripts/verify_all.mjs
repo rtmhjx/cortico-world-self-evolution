@@ -40,8 +40,8 @@ const PACKAGES = [
     bin: { 'peer-cli': 'src/peer-cli.mjs' }, extras: ['deploy', 'assets', 'CHANGELOG.md'],
   },
   {
-    id: 'dynamic_operator', minTests: 19, prepack: true,
-    extras: ['experience-cards', 'examples', 'scripts'],
+    id: 'dynamic_operator', minTests: 24, prepack: true,
+    extras: ['webui', 'dist', 'experience-cards', 'examples', 'scripts', 'CHANGELOG.md'],
   },
 ];
 
@@ -57,7 +57,10 @@ function packageChecks(pkg) {
     add('describe_check', process.execPath, ['scripts/describe.mjs', '--check']);
     add('sync_algos', process.execPath, ['scripts/sync-algos-check.mjs']);
   }
-  if (pkg.id === 'dynamic_operator') add('describe_check', 'npm', ['run', 'describe:check']);
+  if (pkg.id === 'dynamic_operator') {
+    add('describe_check', 'npm', ['run', 'describe:check']);
+    add('webui_check', 'npm', ['run', 'check:webui']);
+  }
   add('tests', 'npm', ['test'], { minTests: pkg.minTests });
   add('pack_dry_run', 'npm', ['pack', '--dry-run', '--json'], { pkg: { ...pkg, name } });
   return commands;
@@ -109,6 +112,11 @@ function verifyPack({ cwd, pkg }, stdout) {
     assert.ok(paths.includes(manifest.cortico.icon));
   }
   if (pkg.id === 'dynamic_operator') {
+    assert.deepEqual(paths.filter(p => /^(dist|scripts|webui)\//.test(p)), [
+      'dist/webui.css', 'dist/webui.js',
+      'scripts/build-webui.mjs', 'scripts/gen-describe.mjs',
+      'webui/webui.css', 'webui/webui.js',
+    ]);
     assert.ok(paths.includes('experience-cards/index.json'));
     assert.equal(paths.filter(p => /^experience-cards\/[^/]+\.md$/.test(p)).length, 6);
   }

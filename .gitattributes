@@ -2,5 +2,7 @@
 *.md text eol=lf
 *.json text eol=lf
 *.mjs text eol=lf
+webui.js text eol=lf
+webui.css text eol=lf
 *.patch text eol=lf
 *.cmd text eol=crlf

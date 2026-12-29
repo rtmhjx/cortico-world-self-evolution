@@ -2,7 +2,7 @@ LicenseRef-rtmhjx-Commercial
 rtmhjx 组件商业许可选项 / Commercial licensing option
 
 Component: cortico-world-dynamic-operator
-First version under this policy: 0.1.2-rc.0
+First version under this policy: 0.2.0
 Previous MIT baseline: 0.1.1
 Source baseline: https://github.com/rtmhjx/cortico-world-self-evolution/tree/806aa43120a6a93ed23872a1db93665c14944d6c/packages/cortico-world-dynamic-operator
 

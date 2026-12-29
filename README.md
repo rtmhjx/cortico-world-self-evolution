@@ -3,9 +3,9 @@
 本分支的新版组件使用 [AGPL-3.0-only 或另签商业许可](LICENSING.md)。下文 npm 安装命令固定在已发布的历史 MIT 版本。新版本与旧版的区别见[版本清单](licensing.json)。贡献者请阅读 [rtmhjx CLA](CLA.md)。
 
 > **English Summary** — zero-dependency agent execution and dynamic tool-mounting workbench for **Cortico World API 6** (Node.js ≥ 24, Linux / macOS / Windows).
-> - **Packages**: [`cortico-world-self-evolution@3.5.6-rc.0`](./packages/cortico-world-self-evolution/) (6 workspace tools, line-hash edits, 10s auto-background jobs, `wse` preimage rollback, invalid-URL input guard), [`cortico-world-peer-stream@3.5.4-rc.0`](./packages/cortico-world-peer-stream/) (loopback multi-worker delegation, artifact gate, `peer-cli` heartbeat alerts, Windows `schtasks` keepalive), [`cortico-world-dynamic-operator@0.1.2-rc.0`](./packages/cortico-world-dynamic-operator/) (fixed `world_operator` bridge + 6 bundled ≤350-token experience cards).
+> - **Packages**: [`cortico-world-self-evolution@3.5.6-rc.0`](./packages/cortico-world-self-evolution/) (6 workspace tools, line-hash edits, 10s auto-background jobs, `wse` preimage rollback, invalid-URL input guard), [`cortico-world-peer-stream@3.5.4-rc.0`](./packages/cortico-world-peer-stream/) (loopback multi-worker delegation, artifact gate, `peer-cli` heartbeat alerts, Windows `schtasks` keepalive), [`cortico-world-dynamic-operator@0.2.0`](./packages/cortico-world-dynamic-operator/) (fixed `world_operator` bridge + 6 bundled ≤350-token experience cards).
 > - **Install**: `npm install --save-exact cortico-world-self-evolution@3.5.5`
-> - **Optional companions**: `npm install --save-exact cortico-world-peer-stream@3.5.3 cortico-world-dynamic-operator@0.1.1`
+> - **Optional companions**: `npm install --save-exact cortico-world-peer-stream@3.5.3 cortico-world-dynamic-operator@0.2.0`
 > - **Quick start**: Enable `"workspace": { "enabled": true }` in your Cortico instance config, reload, then run `workspace_read({"paths":["."]})` and `wse changed --limit 10` (auto-detects `stateDir` via `--config`, `$CORTICO_HOME`, or ancestor `config.json`).
 > - **Distillation data**: [`docs/DISTILLATION-44K-REPORT.md`](./docs/DISTILLATION-44K-REPORT.md) summarizes 148 cached logs, 27,102 turns, and 44,581 tool calls (765 failures) behind the 6 built-in experience cards.
 > - **Benchmarks (simulated KV cache)**: In a 5-turn, 2-mount simulation ([RFC](./docs/RFC-DYNAMIC-WORLD-OPERATOR.md)), Prefix KV Cache hit rate was `3.40%` with a dynamic tool table vs. `98.47%` with a fixed single entry; real hit rates depend on server-side caching.
@@ -21,7 +21,7 @@
 |---|---|---|
 | Step 1 必装 | [`cortico-world-self-evolution@3.5.6-rc.0`](./packages/cortico-world-self-evolution/) | 主实例。提供六个工具、`wse` 回滚命令、传输改写守卫和工作区图标。 |
 | Step 1 可选 | [`cortico-world-peer-stream@3.5.4-rc.0`](./packages/cortico-world-peer-stream/) | 副实例。接收派单、纠偏和取消指令，含结单产物门禁、心跳失联告警、Windows `schtasks` 保活脚本并经 `peer_report` 回报。 |
-| Step 2 可选 | [`cortico-world-dynamic-operator@0.1.2-rc.0`](./packages/cortico-world-dynamic-operator/) | 需要动态工具的实例。提供一个入口和 [6 张内置经验卡](./packages/cortico-world-dynamic-operator/experience-cards/)。 |
+| Step 2 可选 | [`cortico-world-dynamic-operator@0.2.0`](./packages/cortico-world-dynamic-operator/) | 需要动态工具的实例。提供一个入口、WebUI 规则与运行面板和 [6 张内置经验卡](./packages/cortico-world-dynamic-operator/experience-cards/)。 |
 | Step 2 可选 | [`experience-distiller`](./toolkit/experience-distiller/) | 仓库内的离线脚本。从本地调用统计生成脱敏报告。使用内置卡无需运行它。 |
 
 ## 安装前先确认权限
@@ -77,10 +77,10 @@ npm install --save-exact cortico-world-peer-stream@3.5.3
 在需要动态工具的实例扩展目录安装桥接包。
 
 ```bash
-npm install --save-exact cortico-world-dynamic-operator@0.1.1
+npm install --save-exact cortico-world-dynamic-operator@0.2.0
 ```
 
-在 `worlds` 下添加 `"world-operator": {"enabled": true}`，重新加载实例，调用 `world_operator({"action":"catalog"})`。初始目录为空。按 [桥接包示例](./packages/cortico-world-dynamic-operator/README.md) 注册已安装的 API 6 World 后，再查目录，选择 ID 并按 `mount → call → unmount` 操作。单次调用可用 `exec`。
+在 `worlds` 下添加 `"world-operator": {"enabled": true}`，重新加载实例，调用 `world_operator({"action":"catalog"})`。可在 WebUI 的「自我进化 · 经验包」面板扫描已安装的 World，或按 [桥接包示例](./packages/cortico-world-dynamic-operator/README.md) 手动注册。加入动态池后，再查目录，选择 ID 并按 `mount → call → unmount` 操作。单次调用可用 `exec`。
 
 这套 **6 + 1** 配置保留六个核心工具和一个常驻算子入口。挂载期间 `system[0]` 与顶层 `tools[]` 保持不变。桥接提示词含目录索引，预算 ≤ 260 tok。匹配到的经验卡随挂载回执返回，单卡预算 ≤ 350 tok。子进程通过 JSON-RPC 2.0 通信，默认空闲 120 秒后回收。
 

@@ -15,8 +15,18 @@ import {
   DEFAULT_RESERVED_TOOL_NAMES,
   DynamicWorldManager,
 } from './manager.mjs';
+import { discoverInstalledWorlds } from './discovery.mjs';
+import {
+  MANDATORY_PROTECTED_IDS,
+  RulesStore,
+  normalizeOptionalTtlMs,
+  normalizePositiveTtlMs,
+  normalizeProtectedIds,
+  normalizeWorldRuleEntry,
+  readFileStamp,
+  resolveRulesFilePath,
+} from './rules-store.mjs';
 import { createSubprocessWorldFactory } from './subprocess-host.mjs';
-
 export const ID = 'world-operator';
 export const LABEL = 'Self Evolution · Experience Pack';
 
@@ -96,6 +106,7 @@ export function defaults() {
     protectedIds: [...DEFAULT_PROTECTED_WORLDS],
     reservedToolNames: [...DEFAULT_RESERVED_TOOL_NAMES],
     registryPath: '',
+    rulesPath: '',
     experienceCardsDir: '',
     registry: [],
   };
@@ -145,6 +156,9 @@ export function resolveSettings(ctx = {}) {
     if (typeof item.create !== 'function' && (!item.modulePath || typeof item.modulePath !== 'string')) {
       throw new DynamicWorldError(ERR.INVALID_CONFIG, `Registry entry "${item.id}" requires either create() or modulePath`);
     }
+    if (item.ttlMs !== undefined && item.ttlMs !== null) {
+      assertPositiveInt(Number(item.ttlMs), `registry[${item.id}].ttlMs`);
+    }
   }
 
   const protectedIds = [...new Set([ID, 'dynamic-operator', ...raw.protectedIds.map((s) => s.trim())])];
@@ -164,6 +178,7 @@ export function resolveSettings(ctx = {}) {
     protectedIds,
     reservedToolNames,
     registryPath: typeof raw.registryPath === 'string' ? raw.registryPath.trim() : '',
+    rulesPath: typeof raw.rulesPath === 'string' ? raw.rulesPath.trim() : '',
     experienceCardsDir: typeof raw.experienceCardsDir === 'string' ? raw.experienceCardsDir.trim() : '',
     registry: [...raw.registry],
   };
@@ -261,6 +276,12 @@ function buildWorldUiConfigGroups(zh) {
 
 export class DynamicOperatorWorld {
   #bundledExperienceCards = [];
+  #inlineIds = new Set();
+  #managedIds = new Set();
+  #rulesStore = null;
+  #registryFileStamp = null;
+  #reloadChain = Promise.resolve();
+  #wasStopped = false;
 
   constructor(ctx = {}, options = {}) {
     this.id = ctx?.id || ID;
@@ -270,7 +291,35 @@ export class DynamicOperatorWorld {
     this.host = null;
     this.started = false;
     this.manager = this.#createManager();
+    this.#initRulesStore(this.settings);
     this.#loadConfiguredCatalog(this.settings, this.manager);
+    this.#applyActiveRulesSync(this.manager);
+  }
+
+  #initRulesStore(settings) {
+    const rulesFilePath = resolveRulesFilePath(this.ctx, settings);
+    this.#rulesStore = new RulesStore({
+      filePath: rulesFilePath,
+      fallback: {
+        defaultTtlMs: settings.defaultTtlMs,
+        protectedIds: settings.protectedIds,
+        mandatoryProtectedIds: [this.id, ...MANDATORY_PROTECTED_IDS],
+      },
+    });
+  }
+
+  #baseDir() {
+    return this.ctx?.botDir || this.ctx?.repoRoot || process.cwd();
+  }
+
+  #rulesBaseDir() {
+    if (this.#rulesStore?.filePath) return dirname(this.#rulesStore.filePath);
+    return this.#baseDir();
+  }
+
+  #resolvedRegistryPath(settings = this.settings) {
+    if (!settings.registryPath) return '';
+    return resolveFromBase(this.#baseDir(), settings.registryPath);
   }
 
   #createManager() {
@@ -309,8 +358,57 @@ export class DynamicOperatorWorld {
     });
   }
 
+  #buildFactoryFromEntry(item, itemBaseDir, settings, source = 'config') {
+    let card = item.experienceCard ? normalizeExperienceCard(item.experienceCard, item.id) : null;
+    if (!card && item.experienceCardPath) {
+      card = loadExperienceCardFile(resolveFromBase(itemBaseDir, item.experienceCardPath), item.id);
+    }
+    let envPromptTemplate = item.envPromptTemplate ?? '';
+    if (!envPromptTemplate && item.envPromptPath) {
+      const pPath = resolveFromBase(itemBaseDir, item.envPromptPath);
+      if (!existsSync(pPath)) {
+        throw new DynamicWorldError(ERR.INVALID_CONFIG, `envPromptPath not found for "${item.id}": "${pPath}"`);
+      }
+      envPromptTemplate = readFileSync(pPath, 'utf8');
+    }
+    const ttlMs = item.ttlMs !== undefined && item.ttlMs !== null ? Number(item.ttlMs) : undefined;
+    if (typeof item.create === 'function') {
+      return {
+        ...item,
+        ...(ttlMs !== undefined ? { ttlMs } : {}),
+        ...(envPromptTemplate ? { envPromptTemplate } : {}),
+        ...(card ? { experienceCard: card } : {}),
+        source: 'inline',
+      };
+    }
+    const modPath = resolveFromBase(itemBaseDir, item.modulePath);
+    return createSubprocessWorldFactory({
+      id: item.id,
+      label: item.label ?? item.id,
+      summary: item.summary ?? '',
+      modulePath: modPath,
+      envPromptTemplate,
+      experienceCard: card,
+      toolNames: item.toolNames ?? [],
+      ttlMs,
+      protected: item.protected === true,
+      transport: item.transport ?? settings.transport,
+      stopGraceMs: item.stopGraceMs ?? settings.stopGraceMs,
+      cwd: item.cwd ? resolveFromBase(itemBaseDir, item.cwd) : undefined,
+      env: item.env,
+      dataDir: this.ctx?.dataDir,
+      botDir: this.ctx?.botDir,
+      repoRoot: this.ctx?.repoRoot,
+      timezone: this.ctx?.timezone,
+      secrets: item.secrets,
+      source,
+    });
+  }
+
   #loadConfiguredCatalog(settings, manager) {
-    const baseDir = this.ctx?.botDir || this.ctx?.repoRoot || process.cwd();
+    const baseDir = this.#baseDir();
+    this.#inlineIds.clear();
+    this.#managedIds.clear();
 
     if (existsSync(BUNDLED_EXPERIENCE_CARDS_DIR)) {
       const bundledCards = loadExperienceCardsFromDir(BUNDLED_EXPERIENCE_CARDS_DIR);
@@ -329,66 +427,468 @@ export class DynamicOperatorWorld {
       manager.setExperienceCards(cards);
     }
 
-    const entriesToRegister = [];
-    if (settings.registryPath) {
-      const regFilePath = resolveFromBase(baseDir, settings.registryPath);
-      const loaded = loadRegistryFile(regFilePath);
+    const regPath = this.#resolvedRegistryPath(settings);
+    if (regPath) {
+      const loaded = loadRegistryFile(regPath);
+      this.#registryFileStamp = readFileStamp(regPath);
       for (const item of loaded.entries) {
-        entriesToRegister.push({ item, itemBaseDir: loaded.baseDir });
+        if (item.enabled === false) continue;
+        const factory = this.#buildFactoryFromEntry(item, loaded.baseDir, settings, 'registryFile');
+        manager.register(factory);
+        this.#managedIds.add(factory.id);
       }
-    }
-    for (const item of settings.registry) {
-      entriesToRegister.push({ item, itemBaseDir: baseDir });
+    } else {
+      this.#registryFileStamp = null;
     }
 
-    for (const { item, itemBaseDir } of entriesToRegister) {
-      let card = item.experienceCard ? normalizeExperienceCard(item.experienceCard, item.id) : null;
-      if (!card && item.experienceCardPath) {
-        card = loadExperienceCardFile(resolveFromBase(itemBaseDir, item.experienceCardPath), item.id);
-      }
-      let envPromptTemplate = item.envPromptTemplate ?? '';
-      if (!envPromptTemplate && item.envPromptPath) {
-        const pPath = resolveFromBase(itemBaseDir, item.envPromptPath);
-        if (!existsSync(pPath)) {
-          throw new DynamicWorldError(ERR.INVALID_CONFIG, `envPromptPath not found for "${item.id}": "${pPath}"`);
-        }
-        envPromptTemplate = readFileSync(pPath, 'utf8');
-      }
-      if (typeof item.create === 'function') {
-        manager.register({
-          ...item,
-          ...(envPromptTemplate ? { envPromptTemplate } : {}),
-          ...(card ? { experienceCard: card } : {}),
-        });
+    for (const item of settings.registry) {
+      if (item.enabled === false) continue;
+      const isInline = typeof item.create === 'function';
+      const factory = this.#buildFactoryFromEntry(item, baseDir, settings, isInline ? 'inline' : 'configRegistry');
+      manager.register(factory);
+      if (isInline) {
+        this.#inlineIds.add(factory.id);
       } else {
-        const modPath = resolveFromBase(itemBaseDir, item.modulePath);
-        manager.register(createSubprocessWorldFactory({
-          id: item.id,
-          label: item.label ?? item.id,
-          summary: item.summary ?? '',
-          modulePath: modPath,
-          envPromptTemplate,
-          experienceCard: card,
-          toolNames: item.toolNames ?? [],
-          protected: item.protected === true,
-          transport: item.transport ?? settings.transport,
-          stopGraceMs: item.stopGraceMs ?? settings.stopGraceMs,
-          cwd: item.cwd ? resolveFromBase(itemBaseDir, item.cwd) : undefined,
-          env: item.env,
-          dataDir: this.ctx?.dataDir,
-          botDir: this.ctx?.botDir,
-          repoRoot: this.ctx?.repoRoot,
-          timezone: this.ctx?.timezone,
-          secrets: item.secrets,
-        }));
+        this.#managedIds.add(factory.id);
       }
     }
+  }
+
+  #applyActiveRulesSync(manager) {
+    if (!this.#rulesStore?.active) return;
+    const doc = this.#rulesStore.getDocument();
+    manager.setDefaultTtlMs(doc.defaultTtlMs);
+    manager.setProtectedIds(normalizeProtectedIds(doc.protectedIds, [this.id]));
+    const rulesBase = this.#rulesBaseDir();
+    const protectedSet = new Set(manager.getProtectedIds());
+    for (const item of doc.worlds) {
+      if (this.#inlineIds.has(item.id)) continue;
+      if (item.enabled === false || protectedSet.has(item.id)) {
+        if (!manager.isMounted(item.id) && manager.hasFactory(item.id)) {
+          manager.unregister(item.id);
+          this.#managedIds.delete(item.id);
+        }
+        continue;
+      }
+      const factory = this.#buildFactoryFromEntry(item, rulesBase, this.settings, 'rules');
+      manager.register(factory);
+      this.#managedIds.add(factory.id);
+    }
+  }
+
+  #collectDesiredDynamicFactories() {
+    const baseDir = this.#baseDir();
+    const desired = new Map();
+
+    const regPath = this.#resolvedRegistryPath(this.settings);
+    if (regPath && existsSync(regPath)) {
+      const loaded = loadRegistryFile(regPath);
+      this.#registryFileStamp = readFileStamp(regPath);
+      for (const item of loaded.entries) {
+        if (this.#inlineIds.has(item.id)) continue;
+        if (item.enabled === false) {
+          desired.delete(item.id);
+          continue;
+        }
+        desired.set(item.id, this.#buildFactoryFromEntry(item, loaded.baseDir, this.settings, 'registryFile'));
+      }
+    } else {
+      this.#registryFileStamp = null;
+    }
+
+    for (const item of this.settings.registry) {
+      if (typeof item.create === 'function' || this.#inlineIds.has(item.id)) continue;
+      if (item.enabled === false) {
+        desired.delete(item.id);
+        continue;
+      }
+      desired.set(item.id, this.#buildFactoryFromEntry(item, baseDir, this.settings, 'configRegistry'));
+    }
+
+    if (this.#rulesStore?.active) {
+      const doc = this.#rulesStore.getDocument();
+      const rulesBase = this.#rulesBaseDir();
+      const protectedSet = new Set(normalizeProtectedIds(doc.protectedIds, [this.id]));
+      for (const item of doc.worlds) {
+        if (this.#inlineIds.has(item.id)) continue;
+        if (item.enabled === false || protectedSet.has(item.id)) {
+          desired.delete(item.id);
+          continue;
+        }
+        desired.set(item.id, this.#buildFactoryFromEntry(item, rulesBase, this.settings, 'rules'));
+      }
+    }
+
+    return desired;
+  }
+
+  async reloadRules({ force = false } = {}) {
+    const runReload = async () => {
+      const regPath = this.#resolvedRegistryPath(this.settings);
+      const currentRegStamp = regPath ? readFileStamp(regPath) : null;
+      const regChanged = regPath ? currentRegStamp !== this.#registryFileStamp : false;
+      const rulesChanged = this.#rulesStore ? (force || this.#rulesStore.hasDiskChanges()) : false;
+
+      if (!force && !regChanged && !rulesChanged) {
+        return { reloaded: false };
+      }
+
+      if (this.#rulesStore) {
+        this.#rulesStore.reloadFromDisk({ force });
+      }
+
+      const activeDoc = this.#rulesStore?.active ? this.#rulesStore.getDocument() : null;
+      const targetDefaultTtlMs = activeDoc ? activeDoc.defaultTtlMs : this.settings.defaultTtlMs;
+      const targetProtectedIds = activeDoc
+        ? normalizeProtectedIds(activeDoc.protectedIds, [this.id])
+        : [...this.settings.protectedIds];
+      const targetProtectedSet = new Set(targetProtectedIds);
+
+      const desired = this.#collectDesiredDynamicFactories();
+      for (const protId of targetProtectedSet) {
+        if (!this.#inlineIds.has(protId)) desired.delete(protId);
+      }
+
+      // Unmount and unregister managed entries that were removed, disabled, or moved to protected System
+      const toRemove = [...this.#managedIds].filter((id) => !this.#inlineIds.has(id) && !desired.has(id));
+      for (const id of toRemove) {
+        if (this.manager.isMounted(id)) {
+          if (this.manager.isProtected(id)) {
+            const tempProt = this.manager.getProtectedIds().filter((x) => x !== id);
+            this.manager.setProtectedIds(tempProt);
+          }
+          await this.manager.unmount(id, { force: true, releaseAll: true, reason: 'rules-reload' }).catch(() => {});
+        }
+        if (!this.manager.isMounted(id) && this.manager.hasFactory(id)) {
+          this.manager.unregister(id);
+        }
+        this.#managedIds.delete(id);
+      }
+
+      this.manager.setDefaultTtlMs(targetDefaultTtlMs);
+      this.manager.setProtectedIds(targetProtectedIds);
+
+      for (const [id, factory] of desired.entries()) {
+        this.manager.register(factory);
+        this.#managedIds.add(id);
+      }
+
+      return {
+        reloaded: true,
+        defaultTtlMs: this.manager.getDefaultTtlMs(),
+        protectedIds: this.manager.getProtectedIds(),
+        catalogCount: this.manager.listCatalog().length,
+      };
+    };
+
+    const next = this.#reloadChain.then(runReload, runReload);
+    this.#reloadChain = next.then(() => undefined, () => undefined);
+    return next;
+  }
+
+  async #syncAppliedRules() {
+    return this.reloadRules({ force: true });
+  }
+
+  #buildPooledEntriesView() {
+    const doc = this.#rulesStore.getDocument();
+    const rulesMap = new Map(doc.worlds.map((w) => [w.id, w]));
+    const catalogMap = new Map(this.manager.listCatalog().map((c) => [c.id, c]));
+    const defaultTtlMs = this.manager.getDefaultTtlMs();
+    const out = [];
+    const seen = new Set();
+
+    for (const rule of doc.worlds) {
+      seen.add(rule.id);
+      const cat = catalogMap.get(rule.id);
+      out.push({
+        ...rule,
+        source: 'rules',
+        mounted: cat?.mounted ?? false,
+        effectiveTtlMs: rule.ttlMs ?? defaultTtlMs,
+        ttlOverrideMs: rule.ttlMs ?? null,
+        hasExperienceCard: Boolean(rule.experienceCardPath || cat?.hasExperienceCard || this.manager.getExperienceCard(rule.id)),
+      });
+    }
+
+    for (const cat of catalogMap.values()) {
+      if (seen.has(cat.id)) continue;
+      const fac = this.manager.getFactory(cat.id);
+      out.push({
+        id: cat.id,
+        label: cat.label,
+        summary: cat.summary,
+        modulePath: fac?.modulePath ?? '',
+        packageName: '',
+        enabled: true,
+        ttlMs: cat.ttlOverrideMs,
+        effectiveTtlMs: cat.ttlMs,
+        ttlOverrideMs: cat.ttlOverrideMs,
+        transport: this.settings.transport,
+        toolNames: cat.toolNames,
+        experienceCardPath: '',
+        envPromptPath: '',
+        source: fac?.source ?? (this.#inlineIds.has(cat.id) ? 'inline' : 'config'),
+        readOnly: this.#inlineIds.has(cat.id),
+        mounted: cat.mounted,
+        hasExperienceCard: cat.hasExperienceCard,
+      });
+      seen.add(cat.id);
+    }
+
+    return out;
+  }
+
+  getRulesPanelState(language = 'zh') {
+    const defaultTtlMs = this.manager.getDefaultTtlMs();
+    const protectedIds = this.manager.getProtectedIds();
+    const pooled = this.#buildPooledEntriesView();
+    const discovered = discoverInstalledWorlds({
+      ctx: this.ctx,
+      language,
+      protectedIds,
+      pooledWorlds: pooled,
+      defaultTtlMs,
+      hasExperienceCard: (id) => Boolean(this.manager.getExperienceCard(id)),
+    });
+
+    const discoveredIds = new Set(discovered.map((d) => d.id));
+    const pooledActiveCount = pooled.filter((p) => p.enabled !== false && !protectedIds.includes(p.id)).length;
+    let pooledToolCount = 0;
+    for (const p of pooled) {
+      if (p.enabled === false || protectedIds.includes(p.id)) continue;
+      if (Array.isArray(p.toolNames) && p.toolNames.length > 0) {
+        pooledToolCount += p.toolNames.length;
+      } else {
+        const disc = discovered.find((d) => d.id === p.id);
+        if (disc) pooledToolCount += disc.toolCount;
+      }
+    }
+
+    return {
+      defaultTtlMs,
+      protectedIds,
+      mandatoryProtectedIds: [...new Set([this.id, ...MANDATORY_PROTECTED_IDS])],
+      rulesPath: this.#rulesStore?.filePath ?? null,
+      persisted: this.#rulesStore?.persisted ?? false,
+      discovered,
+      pooled,
+      customPooled: pooled.filter((p) => !discoveredIds.has(p.id)),
+      stats: {
+        discoveredCount: discovered.length,
+        systemCount: protectedIds.length,
+        dynamicCount: pooledActiveCount,
+        pooledToolCount,
+        mountedCount: this.manager.listMounted().length,
+      },
+    };
+  }
+
+  getRuntimePanelStatus() {
+    return {
+      defaultTtlMs: this.manager.getDefaultTtlMs(),
+      protectedIds: this.manager.getProtectedIds(),
+      catalog: this.manager.listCatalog(),
+      mounted: this.manager.listMounted(),
+      metrics: this.manager.getMetrics(),
+    };
+  }
+
+  async invokeWebUiPanel(panel, method, args = [], language = 'zh') {
+    await this.reloadRules();
+    const payload = (args && typeof args[0] === 'object' && args[0] !== null) ? args[0] : {};
+
+    if (panel === 'rules') {
+      switch (method) {
+        case 'state':
+        case 'scan':
+          return this.getRulesPanelState(language);
+
+        case 'reload':
+          await this.reloadRules({ force: true });
+          return this.getRulesPanelState(language);
+
+        case 'saveGlobal': {
+          this.#rulesStore.update((doc) => {
+            if (payload.defaultTtlMs !== undefined) {
+              doc.defaultTtlMs = normalizePositiveTtlMs(payload.defaultTtlMs, 'defaultTtlMs');
+            }
+            if (payload.protectedIds !== undefined) {
+              doc.protectedIds = normalizeProtectedIds(payload.protectedIds, [this.id]);
+              const protSet = new Set(doc.protectedIds);
+              doc.worlds = doc.worlds.filter((w) => !protSet.has(w.id));
+            }
+            return doc;
+          });
+          await this.#syncAppliedRules();
+          return this.getRulesPanelState(language);
+        }
+
+        case 'setPolicy': {
+          const targetId = typeof payload.id === 'string' ? payload.id.trim() : '';
+          const policy = typeof payload.policy === 'string' ? payload.policy.trim() : '';
+          if (!targetId) {
+            throw new DynamicWorldError(ERR.INVALID_ARGS, 'setPolicy requires non-empty "id"');
+          }
+          if (!['system', 'dynamic', 'disabled', 'unmanaged'].includes(policy)) {
+            throw new DynamicWorldError(ERR.INVALID_ARGS, `Unsupported policy "${policy}"`);
+          }
+          if ((targetId === this.id || MANDATORY_PROTECTED_IDS.includes(targetId)) && policy !== 'system') {
+            throw new DynamicWorldError(ERR.PROTECTED_WORLD, `World "${targetId}" must remain protected in System`);
+          }
+
+          const discoveredList = discoverInstalledWorlds({
+            ctx: this.ctx,
+            language,
+            protectedIds: this.manager.getProtectedIds(),
+            pooledWorlds: this.#rulesStore.getDocument().worlds,
+            defaultTtlMs: this.manager.getDefaultTtlMs(),
+          });
+          const disc = discoveredList.find((d) => d.id === targetId) ?? null;
+
+          this.#rulesStore.update((doc) => {
+            const protSet = new Set(normalizeProtectedIds(doc.protectedIds, [this.id]));
+            const existingIdx = doc.worlds.findIndex((w) => w.id === targetId);
+            const existing = existingIdx >= 0 ? doc.worlds[existingIdx] : null;
+
+            if (policy === 'system') {
+              protSet.add(targetId);
+              if (existingIdx >= 0) doc.worlds.splice(existingIdx, 1);
+            } else if (policy === 'unmanaged') {
+              protSet.delete(targetId);
+              if (existingIdx >= 0) doc.worlds.splice(existingIdx, 1);
+            } else {
+              protSet.delete(targetId);
+              const modulePath = (typeof payload.modulePath === 'string' && payload.modulePath.trim())
+                || existing?.modulePath
+                || disc?.modulePath
+                || '';
+              const nextEntry = normalizeWorldRuleEntry({
+                ...(existing ?? {}),
+                id: targetId,
+                label: payload.label ?? existing?.label ?? disc?.discoveredLabel ?? targetId,
+                summary: payload.summary ?? existing?.summary ?? disc?.discoveredSummary ?? '',
+                modulePath,
+                packageName: payload.packageName ?? existing?.packageName ?? disc?.packageName ?? '',
+                enabled: policy === 'dynamic',
+                ttlMs: payload.ttlMs !== undefined ? normalizeOptionalTtlMs(payload.ttlMs) : (existing?.ttlMs ?? null),
+                transport: payload.transport ?? existing?.transport ?? this.settings.transport,
+                toolNames: Array.isArray(payload.toolNames)
+                  ? payload.toolNames
+                  : (existing?.toolNames?.length ? existing.toolNames : (disc?.toolNames ?? [])),
+                experienceCardPath: payload.experienceCardPath ?? existing?.experienceCardPath ?? '',
+                envPromptPath: payload.envPromptPath ?? existing?.envPromptPath ?? disc?.envPromptPath ?? '',
+              });
+              if (existingIdx >= 0) doc.worlds[existingIdx] = nextEntry;
+              else doc.worlds.push(nextEntry);
+            }
+            doc.protectedIds = [...protSet];
+            return doc;
+          });
+
+          await this.#syncAppliedRules();
+          return this.getRulesPanelState(language);
+        }
+
+        case 'upsertWorld': {
+          const entry = normalizeWorldRuleEntry({
+            ...payload,
+            transport: payload.transport ?? this.settings.transport,
+          });
+          this.#rulesStore.update((doc) => {
+            doc.protectedIds = normalizeProtectedIds(
+              doc.protectedIds.filter((id) => id !== entry.id),
+              [this.id],
+            );
+            const idx = doc.worlds.findIndex((w) => w.id === entry.id);
+            if (idx >= 0) doc.worlds[idx] = entry;
+            else doc.worlds.push(entry);
+            return doc;
+          });
+          await this.#syncAppliedRules();
+          return this.getRulesPanelState(language);
+        }
+
+        case 'removeWorld': {
+          const targetId = typeof payload.id === 'string' ? payload.id.trim() : '';
+          if (!targetId) {
+            throw new DynamicWorldError(ERR.INVALID_ARGS, 'removeWorld requires non-empty "id"');
+          }
+          this.#rulesStore.update((doc) => {
+            doc.worlds = doc.worlds.filter((w) => w.id !== targetId);
+            return doc;
+          });
+          await this.#syncAppliedRules();
+          return this.getRulesPanelState(language);
+        }
+
+        default:
+          throw new DynamicWorldError(ERR.INVALID_ACTION, `Unknown rules panel method: ${String(method)}`);
+      }
+    }
+
+    if (panel === 'runtime') {
+      switch (method) {
+        case 'status':
+          return this.getRuntimePanelStatus();
+
+        case 'mount': {
+          const targetId = typeof payload.id === 'string' ? payload.id.trim() : '';
+          if (!targetId) {
+            throw new DynamicWorldError(ERR.INVALID_ARGS, 'runtime.mount requires non-empty "id"');
+          }
+          const ttlMs = payload.ttlMs !== undefined && payload.ttlMs !== null && payload.ttlMs !== ''
+            ? normalizePositiveTtlMs(payload.ttlMs, 'ttlMs')
+            : undefined;
+          const mounted = await this.manager.mount(targetId, { ...(ttlMs !== undefined ? { ttlMs } : {}) });
+          return {
+            mountedReceipt: {
+              id: mounted.id,
+              reused: mounted.reused,
+              refCount: mounted.refCount,
+              expiresAt: mounted.expiresAt,
+              tools: mounted.tools.map((t) => t.name),
+            },
+            ...this.getRuntimePanelStatus(),
+          };
+        }
+
+        case 'unmount': {
+          const targetId = typeof payload.id === 'string' ? payload.id.trim() : '';
+          if (!targetId) {
+            throw new DynamicWorldError(ERR.INVALID_ARGS, 'runtime.unmount requires non-empty "id"');
+          }
+          const unmountResult = await this.manager.unmount(targetId, {
+            force: payload.force === true,
+            releaseAll: true,
+            reason: 'webui',
+          });
+          return {
+            unmountResult,
+            ...this.getRuntimePanelStatus(),
+          };
+        }
+
+        case 'sweep': {
+          const swept = await this.manager.sweepExpired();
+          return {
+            swept,
+            ...this.getRuntimePanelStatus(),
+          };
+        }
+
+        default:
+          throw new DynamicWorldError(ERR.INVALID_ACTION, `Unknown runtime panel method: ${String(method)}`);
+      }
+    }
+
+    throw new DynamicWorldError(ERR.INVALID_ACTION, `Unknown WebUI panel: ${String(panel)}`);
   }
 
   envPromptVars() {
     const catalog = this.manager.listCatalog();
     if (catalog.length === 0) {
-      const ids = this.#bundledExperienceCards.map(card => card.id).join(', ');
+      const ids = this.#bundledExperienceCards.map((card) => card.id).join(', ');
       const guides = ids ? `用 catalog 查看内置经验卡（仅供参考） ${ids}` : '';
       return { 'operator.catalog': `桥已就绪，尚未注册 World。${guides}` };
     }
@@ -413,7 +913,6 @@ export class DynamicOperatorWorld {
   environmentPrompt() {
     const rendered = renderPromptTemplate(ENV_PROMPT_TEMPLATE, this.envPromptVars());
     if (estimateTokens(rendered) <= MAX_ENV_PROMPT_TOKENS) return rendered;
-    // Hard safety cap so even exotic char mixtures never exceed 260 tokens
     let trimmed = rendered;
     while (trimmed.length > 32 && estimateTokens(trimmed) > MAX_ENV_PROMPT_TOKENS) {
       trimmed = truncateText(trimmed, Math.floor(trimmed.length * 0.9), '…');
@@ -422,7 +921,15 @@ export class DynamicOperatorWorld {
   }
 
   tools() {
-    return [this.manager.createOperatorBridgeTool(TOOL_SPECS[0], this.#bundledExperienceCards)];
+    return [
+      this.manager.createOperatorBridgeTool(TOOL_SPECS[0], this.#bundledExperienceCards, {
+        beforeAction: async (action) => {
+          if (action === 'catalog' || action === 'mount' || action === 'exec' || action === 'status') {
+            await this.reloadRules();
+          }
+        },
+      }),
+    ];
   }
 
   webUi(language = 'zh') {
@@ -446,6 +953,25 @@ export class DynamicOperatorWorld {
         { label: zh ? '活跃挂载' : 'Mounted', value: mountedCount, tone: mountedCount > 0 ? 'on' : 'plain' },
         { label: zh ? '拦截回调' : 'Fenced', value: metrics.interceptedCallbacks, tone: 'plain' },
       ],
+      panels: [
+        {
+          id: 'rules',
+          title: zh ? '规矩与池化' : 'Rules & Pooling',
+          description: zh
+            ? '配置常驻 System 保护名单、动态按需池与每个 World 独立的空闲卸载时长。'
+            : 'Manage System-protected Worlds, dynamic on-demand pooling, and per-World idle TTL.',
+          getMethods: ['state'],
+        },
+        {
+          id: 'runtime',
+          title: zh ? '实时挂载' : 'Live Runtime',
+          description: zh
+            ? '查看当前已挂载子进程、剩余空闲倒计时，手动测试挂载与回收。'
+            : 'Inspect active mounted subprocesses, remaining idle TTL, and manually mount or reclaim.',
+          getMethods: ['status'],
+        },
+      ],
+      invoke: (panel, method, args) => this.invokeWebUiPanel(panel, method, args, language),
       config: buildWorldUiConfigGroups(zh),
       promptDocs: [
         {
@@ -471,16 +997,17 @@ export class DynamicOperatorWorld {
     this.settings = resolveSettings(this.ctx);
     this.host = host ?? this.defaultHost ?? null;
     if (this.started) return;
-    // Recreate manager cleanly if restarted after a previous stop()
     if (this.#wasStopped) {
       this.manager = this.#createManager();
+      this.#initRulesStore(this.settings);
       this.#loadConfiguredCatalog(this.settings, this.manager);
+      this.#applyActiveRulesSync(this.manager);
       this.#wasStopped = false;
+    } else {
+      await this.reloadRules();
     }
     this.started = true;
   }
-
-  #wasStopped = false;
 
   async stop() {
     this.started = false;
@@ -504,6 +1031,7 @@ export function createWorld(hostOrCtx, config = undefined) {
       dataDir: config?.dataDir,
       botDir: config?.botDir,
       repoRoot: config?.repoRoot,
+      extensionsDir: config?.extensionsDir,
       timezone: config?.timezone,
     };
     return new DynamicOperatorWorld(ctx, { defaultHost: hostOrCtx ?? null });
@@ -541,5 +1069,7 @@ export {
   DynamicWorldError,
   DynamicWorldManager,
   ERR,
+  RulesStore,
   createSubprocessWorldFactory,
+  discoverInstalledWorlds,
 };

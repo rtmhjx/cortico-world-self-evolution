@@ -19,7 +19,7 @@
       "name": "cortico-world-dynamic-operator",
       "path": "packages/cortico-world-dynamic-operator",
       "previousVersion": "0.1.1",
-      "firstVersion": "0.1.2-rc.0",
+      "firstVersion": "0.2.0",
       "mitSha256": "9989e269052de521a5ed843dc4b64f06c5026c400557a35ce041422d3afcdb6b"
     }
   ],

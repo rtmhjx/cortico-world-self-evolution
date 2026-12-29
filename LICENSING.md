@@ -10,7 +10,7 @@
 |---|---|---|
 | [cortico-world-self-evolution](packages/cortico-world-self-evolution/package.json) | `3.5.5` | `3.5.6-rc.0` |
 | [cortico-world-peer-stream](packages/cortico-world-peer-stream/package.json) | `3.5.3` | `3.5.4-rc.0` |
-| [cortico-world-dynamic-operator](packages/cortico-world-dynamic-operator/package.json) | `0.1.1` | `0.1.2-rc.0` |
+| [cortico-world-dynamic-operator](packages/cortico-world-dynamic-operator/package.json) | `0.1.1` | `0.2.0` |
 
 ## 如何使用
 

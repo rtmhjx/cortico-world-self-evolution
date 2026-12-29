@@ -1,14 +1,16 @@
 {
   "name": "cortico-world-dynamic-operator",
-  "version": "0.1.2-rc.0",
+  "version": "0.2.0",
   "type": "module",
-  "description": "Zero-dependency Cortico World API 6 dynamic operator bridge and Experience Card injector for on-demand world mounting, subprocess isolation, and weak-model parity.",
+  "description": "Zero-dependency Cortico World API 6 dynamic operator bridge and Experience Card injector with native WebUI rules & runtime panels, per-world idle TTL, zero-restart hot reload, and installed World discovery.",
   "main": "./src/world.mjs",
   "exports": {
     ".": "./src/world.mjs",
     "./manager": "./src/manager.mjs",
     "./subprocess": "./src/subprocess-host.mjs",
-    "./experience-cards": "./src/experience-cards.mjs"
+    "./experience-cards": "./src/experience-cards.mjs",
+    "./rules-store": "./src/rules-store.mjs",
+    "./discovery": "./src/discovery.mjs"
   },
   "engines": {
     "node": ">=24"
@@ -31,36 +33,43 @@
     "api": 6,
     "displayName": "自我进化 · 经验包",
     "describe": "describe.json",
+    "webUiClient": "dist/webui.js",
+    "webUiStyle": "dist/webui.css",
     "tags": [
       "internal-state"
     ],
     "locales": {
       "zh": {
         "displayName": "自我进化 · 经验包",
-        "description": "零修改核心的按需 World 算子桥：将低频外部 World 收敛为单一 world_operator 工具，结合子进程沙箱与三段式 Experience Card 经验卡实现 KV Cache 保活与中弱模型平权。"
+        "description": "按需动态加载与空闲卸载桥：提供可视化规矩面板管理常驻 System 白名单、动态按需池与独立空闲超时，结合子进程隔离与经验卡保护前缀缓存。"
       },
       "en": {
         "displayName": "Self Evolution · Experience Pack",
-        "description": "Zero-core-patch on-demand World bridge: collapses heavy optional Worlds into a single world_operator tool with subprocess isolation, KV Cache preservation, and 3-part Experience Cards for weak-model parity."
+        "description": "On-demand World bridge with visual WebUI rules & runtime panels, per-World idle TTL, zero-restart hot reload, subprocess isolation, and Experience Cards."
       }
     }
   },
   "files": [
     "src",
+    "webui",
+    "dist",
     "experience-cards",
     "examples",
     "scripts",
     "ENV_PROMPT.md",
     "describe.json",
+    "CHANGELOG.md",
     "LICENSE",
     "README.md",
     "LICENSES"
   ],
   "scripts": {
     "test": "node --test test/*.test.mjs",
+    "build:webui": "node scripts/build-webui.mjs",
+    "check:webui": "node scripts/build-webui.mjs --check",
     "describe": "node scripts/gen-describe.mjs",
     "describe:check": "node scripts/gen-describe.mjs --check",
-    "prepack": "npm run describe:check"
+    "prepack": "npm run check:webui && npm run describe:check"
   },
   "license": "(AGPL-3.0-only OR LicenseRef-rtmhjx-Commercial)",
   "author": "rtmhjx (https://github.com/rtmhjx)",
