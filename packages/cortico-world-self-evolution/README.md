@@ -24,9 +24,9 @@
 1. **单独安装本包即可运行（必装核心）**：只需在主脑 Cortico 安装 `cortico-world-self-evolution`，无需其他 World 即可直接使用全套 6 个工作区工具与 `wse` 回滚 CLI。
 2. **副事件流 World（可选，仅双脑/多脑派单需要）**：[`cortico-world-peer-stream`](https://www.npmjs.com/package/cortico-world-peer-stream) — 仅在需要「主脑 + 独立副事件流（Worker Stream）」并行派单与 `peer_report` 汇报时，安装到副脑 Cortico 实例上。
 3. **Cortico Core 运行时补丁（可选，推荐）**：不打补丁也能在原版 Cortico 上正常运行本 World；若希望获得「>600 字纯文本回执折叠保留首行锚点」、「按工具放宽 `maxResultChars`（如 `workspace_read` 42KB）」、「传输完整性 `integrity` 透传」及「300s 截断明示提示」，可从完整仓库应用 [`runtime-patches/`](https://github.com/rtmhjx/cortico-world-self-evolution/tree/main/runtime-patches) 中的补丁。
-4. 按需热加载扩展（可选）：`cortico-world-hot-change`，通过单一入口 `world_hot_change` 按需挂载与空闲卸载外部 World，内置 6 张经验卡，仓库另附 `toolkit/experience-distiller/`。
-5. **完全体配齐指南（按需冷读）**：想把 Step 1–3 全家桶（`cortico-world-peer-stream`、`cortico-world-hot-change`、`cortico-self-mem`、`cortico-self-evo`、`cortico-swarm-cli` 与 `runtime-patches/`）配齐的 bot，读 [`skills/full-stack-setup/SKILL.md`](./skills/full-stack-setup/SKILL.md)——内含 6 包地图、跨平台装配自检与中/弱模型适配清单。
-6. **默认原则 · 重工程先找现成 World**：缺能力时先把 Cortico 扩展市场（[`Pal-AI-Lab/cortico-extensions`](https://github.com/Pal-AI-Lab/cortico-extensions) 的 `catalog.json`，含 `schema` / `sticky` / `packages`）和 npm 搜一遍，优先用 `cortico-world-hot-change` 热挂载或拆解复用现成 World，别急着从零手搓；细则见 `skills/full-stack-setup/SKILL.md` 第 0.5 节。
+4. 按需热加载扩展（可选）：`cortico-world-dynamic-operator@0.2.0`，通过单一入口 `world_operator` 按需挂载与空闲卸载外部 World，内置 6 张经验卡，仓库另附 `toolkit/experience-distiller/`。
+5. **完全体配齐指南（按需冷读）**：想把 Step 1–3 全家桶（`cortico-world-peer-stream`、`cortico-world-dynamic-operator`、`cortico-self-mem`、`cortico-self-evo`、`cortico-swarm-cli` 与 `runtime-patches/`）配齐的 bot，读 [`skills/full-stack-setup/SKILL.md`](./skills/full-stack-setup/SKILL.md)——内含 6 包地图、跨平台装配自检与中/弱模型适配清单。
+6. **默认原则 · 重工程先找现成 World**：缺能力时先把 Cortico 扩展市场（[`Pal-AI-Lab/cortico-extensions`](https://github.com/Pal-AI-Lab/cortico-extensions) 的 `catalog.json`，含 `schema` / `sticky` / `packages`）和 npm 搜一遍，优先用 `cortico-world-dynamic-operator` 热挂载或拆解复用现成 World，别急着从零手搓；细则见 `skills/full-stack-setup/SKILL.md` 第 0.5 节。
 
 ## Highlights
 
@@ -36,7 +36,7 @@
 - **Persistent stateful REPL sessions** (`shell`, `powershell`, `python`, `node`, or named sessions) via `workspace_run.session` + `workspace_job(action:"input")`.
 - **Syntax checks** across 13 code/config extensions. `wse changed` lists pending operations. `wse undo` checks the current contents before reverting. Use `--force` to discard later edits to a committed file.
 - **Single-point `.env` secret redaction** on tool receipts and background notifications.
-- **Market-first default (3.5.4)**: for heavy engineering work, search the Cortico extension market (`Pal-AI-Lab/cortico-extensions` `catalog.json`) or npm for an existing World first — hot-mount it with `cortico-world-hot-change` or reuse its code before hand-rolling from scratch.
+- **Market-first default (3.5.4)**: for heavy engineering work, search the Cortico extension market (`Pal-AI-Lab/cortico-extensions` `catalog.json`) or npm for an existing World first — hot-mount it with `cortico-world-dynamic-operator` or reuse its code before hand-rolling from scratch.
 
 ## Install & Configure
 
@@ -69,7 +69,7 @@ Full Step 1 + Step 2 bundle (including `cortico-world-peer-stream`, Cortico Core
 
 ## 3.5.4 更新要点
 
-- **默认原则：重工程先找现成 World**（`skills/full-stack-setup/SKILL.md` 第 0.5 节、`skills/workspace/SKILL.md` 第 5 节）：重工程先去 Cortico 扩展市场（`Pal-AI-Lab/cortico-extensions` 的 `catalog.json`）或 npm 搜现成 World，优先评估用 `cortico-world-hot-change` 热挂载或拆解复用，别急着从零手搓。
+- **默认原则：重工程先找现成 World**（`skills/full-stack-setup/SKILL.md` 第 0.5 节、`skills/workspace/SKILL.md` 第 5 节）：重工程先去 Cortico 扩展市场（`Pal-AI-Lab/cortico-extensions` 的 `catalog.json`）或 npm 搜现成 World，优先评估用 `cortico-world-dynamic-operator` 热挂载或拆解复用，别急着从零手搓。
 - `ENV_PROMPT.md` 加一行薄提醒（渲染后仍 ≤400 字符），`describe.json` 已同步。
 
 ## 排障

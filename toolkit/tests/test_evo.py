@@ -11,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 TOOLKIT_ROOT = Path(__file__).resolve().parent.parent
 EVO_DIR = TOOLKIT_ROOT / "evo"
@@ -483,6 +484,156 @@ class EvoCliTest(unittest.TestCase):
             self.assertEqual(dormant_ids, ["kit_dormant:old-unused"])
             for s in sig_noisy["signals"]:
                 self.assertIn("CONSTITUTION.md", s["protectedBoundaryGuard"])
+
+    def test_ledger_list_status_filters_limit_and_text_output(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="evo-ledger-filter-") as td:
+            ledger_path = Path(td) / "ledger.jsonl"
+            specs = [
+                ("evo-flt-open", "Open item", None),
+                ("evo-flt-pass", "Pass item", "pass"),
+                ("evo-flt-part", "Partial item", "partial"),
+                ("evo-flt-fail", "Fail item", "fail"),
+                ("evo-flt-roll", "Rolled back item", "rolled_back"),
+            ]
+            for eid, title, result in specs:
+                r_add = run_evo(
+                    "ledger", "add",
+                    "--ledger", str(ledger_path),
+                    "--id", eid,
+                    "--title", title,
+                    "--source", "self_log",
+                    "--evidence", "unit evidence",
+                    "--artifact", "/tmp/fake-artifact",
+                    "--prediction", "expected gain",
+                )
+                self.assertEqual(r_add.returncode, 0, r_add.stderr)
+                if result is not None:
+                    r_ver = run_evo(
+                        "ledger", "verdict",
+                        "--ledger", str(ledger_path),
+                        "--id", eid,
+                        "--result", result,
+                        "--metrics-json", '{"ok":true}',
+                    )
+                    self.assertEqual(r_ver.returncode, 0, r_ver.stderr)
+
+            expected_by_status = {
+                "open": ["evo-flt-open"],
+                "passed": ["evo-flt-pass"],
+                "partial": ["evo-flt-part"],
+                "failed": ["evo-flt-fail"],
+                "rolled_back": ["evo-flt-roll"],
+                "all": [eid for eid, _, _ in specs],
+            }
+            for status_filter, expected_ids in expected_by_status.items():
+                r_list = run_evo("ledger", "list", "--ledger", str(ledger_path), "--status", status_filter, "--json")
+                self.assertEqual(r_list.returncode, 0, r_list.stderr)
+                payload = json.loads(r_list.stdout)
+                self.assertEqual(payload["count"], len(expected_ids), status_filter)
+                self.assertEqual([it["id"] for it in payload["items"]], expected_ids, status_filter)
+
+            # --limit slices trailing items after status filtering
+            r_lim = run_evo("ledger", "list", "--ledger", str(ledger_path), "--status", "all", "--limit", "2", "--json")
+            self.assertEqual(r_lim.returncode, 0, r_lim.stderr)
+            lim_data = json.loads(r_lim.stdout)
+            self.assertEqual([it["id"] for it in lim_data["items"]], ["evo-flt-fail", "evo-flt-roll"])
+
+            # Non-JSON text output for matching entries and empty ledger
+            r_txt = run_evo("ledger", "list", "--ledger", str(ledger_path), "--status", "rolled_back")
+            self.assertEqual(r_txt.returncode, 0, r_txt.stderr)
+            self.assertIn("[rolled_back]", r_txt.stdout)
+            self.assertIn("Rolled back item", r_txt.stdout)
+
+            empty_ledger = Path(td) / "empty-ledger.jsonl"
+            r_empty = run_evo("ledger", "list", "--ledger", str(empty_ledger), "--status", "failed")
+            self.assertEqual(r_empty.returncode, 0, r_empty.stderr)
+            self.assertIn("(no ledger entries matching status=failed", r_empty.stdout)
+
+            # Non-object --metrics-json and empty string must fail cleanly
+            for bad_metrics in ("[]", "   "):
+                r_bad = run_evo(
+                    "ledger", "verdict",
+                    "--ledger", str(ledger_path),
+                    "--id", "evo-flt-open",
+                    "--result", "fail",
+                    "--metrics-json", bad_metrics,
+                )
+                self.assertNotEqual(r_bad.returncode, 0, f"expected failure for metrics={bad_metrics!r}")
+
+    def test_corrupt_json_line_graceful_degradation(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="evo-corrupt-") as td:
+            tmp_dir = Path(td)
+            now = dt.datetime.now().astimezone()
+            ts_iso = now.isoformat()
+            cutoff = now - dt.timedelta(hours=24)
+
+            # 1. Episodes JSONL: corrupt JSON, non-dict JSON, and missing taskId are skipped cleanly.
+            ep_path = tmp_dir / "episodes.jsonl"
+            ep_lines = [
+                json.dumps({"event": "dispatch", "taskId": "task-ok-1", "target": "worker-a", "ts": ts_iso}),
+                "{corrupt-json-line",
+                "[1, 2, 3]",
+                json.dumps({"event": "finish", "target": "worker-a", "ts": ts_iso}),
+                json.dumps({"event": "finish", "taskId": "task-ok-1", "target": "worker-a", "outcome": "pass", "wallSec": 12.5, "ts": ts_iso}),
+            ]
+            ep_path.write_text("\n".join(ep_lines) + "\n", encoding="utf-8")
+            ep_stats = evo_mod.compute_episode_stats(ep_path, cutoff)
+            self.assertEqual(ep_stats["total"], 1)
+            self.assertEqual(ep_stats["byOutcome"], {"pass": 1})
+            self.assertEqual(ep_stats["byTarget"], {"worker-a": 1})
+
+            # 2. Toolcalls JSONL: corrupt JSON, invalid UTF-8 bytes, and non-dict lines are skipped cleanly.
+            run_dir = tmp_dir / "runs" / "r-corrupt"
+            run_dir.mkdir(parents=True)
+            tc_path = run_dir / "toolcalls.jsonl"
+            tc_bytes = b"".join([
+                (json.dumps({"ts": ts_iso, "tool": "workspace_read", "ok": True, "receipt": "ok"}) + "\n").encode("utf-8"),
+                b"{truncated-json\n",
+                b"\xff\xfe{not-utf8\n",
+                b"[1,2,3]\n",
+                (json.dumps({"ts": ts_iso, "tool": "workspace_edit", "ok": False, "receipt": "WORKSPACE_EDIT_NOT_FOUND"}) + "\n").encode("utf-8"),
+            ])
+            tc_path.write_bytes(tc_bytes)
+            rows = list(evo_mod.iter_toolcalls_single_file(tc_path))
+            self.assertEqual(len(rows), 2)
+            self.assertEqual([r[2]["tool"] for r in rows], ["workspace_read", "workspace_edit"])
+
+            # 3. Ledger JSONL: loader fails closed, while compute_signals degrades gracefully without crashing.
+            bad_ledger = tmp_dir / "bad-ledger.jsonl"
+            bad_ledger.write_text(
+                json.dumps({
+                    "event": "propose",
+                    "id": "evo-ok-before-bad",
+                    "ts": (now - dt.timedelta(hours=48)).isoformat(),
+                    "title": "Valid row",
+                    "source": "self_log",
+                    "windowHours": 12,
+                    "minCalls": 10,
+                    "verdict": "pending",
+                }) + "\n{broken-ledger-line\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(RuntimeError) as ctx:
+                evo_mod.load_ledger_events(bad_ledger)
+            self.assertIn("Malformed JSONL", str(ctx.exception))
+
+            sig_out = evo_mod.compute_signals(
+                hours=24.0,
+                now_dt=now,
+                stream_dirs={"main": tmp_dir / "runs"},
+                ledger_file=bad_ledger,
+                episodes_file=ep_path,
+                kit_registry_file=tmp_dir / "missing-registry.json",
+                use_cache=False,
+            )
+            self.assertEqual([s for s in sig_out["signals"] if s["category"] == "pending_verdict_due"], [])
+
+            # 4. EVO_STREAMS_JSON pointing at a corrupt JSON file falls back to default streams.
+            bad_streams = tmp_dir / "bad-streams.json"
+            bad_streams.write_text("{not-valid-json", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"EVO_STREAMS_JSON": str(bad_streams)}, clear=False):
+                streams = evo_mod.default_stream_run_dirs()
+            self.assertEqual(sorted(streams.keys()), ["main", "worker-a", "worker-b"])
 
 
 class FailureRateOutlierThresholdTest(unittest.TestCase):

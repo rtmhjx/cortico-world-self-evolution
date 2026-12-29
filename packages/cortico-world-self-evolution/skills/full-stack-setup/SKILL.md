@@ -17,7 +17,7 @@ description: 按需冷技能：把已挂载的单包 cortico-world-self-evolutio
 
 - 碰到重工程（补齐一大块能力、接一类外部服务、要动工具面）时**先别从零写**：先去 **Cortico 扩展市场**（`Pal-AI-Lab/cortico-extensions` 的 `catalog.json`，字段 `schema` / `sticky` / `packages`）或 **npm**（`npm search cortico-world`）搜现成 World。
 - 挑包只看三件事：① 能力覆盖（能不能顶上、还缺哪块）② 风险标签（`sticky` 里的 `sensitive-data` / `injection-risk` / `unsafe` 与它要的宿主权限）③ 是否还活着（`version` / `published` / `deprecated`）。
-- 能用就优先：用 `cortico-world-hot-change` 的 `world_hot_change` 按需热挂载（空闲自动卸载，不必常驻），或者把它的源码拆开复用（拆解复用比从零手搓省得多）。热挂前先确认来源与许可证。
+- 能用就优先：用 `cortico-world-dynamic-operator@0.2.0` 的 `world_operator` 按需热挂载（空闲自动卸载，不必常驻），或者把它的源码拆开复用（拆解复用比从零手搓省得多）。热挂前先确认来源与许可证。
 - 只有「确实找不到」「评估后不划算或不合规」「要自己改」才从零手搓——动手前把查过什么、为什么不用交代清楚。
 
 ## 1. 全家桶 6 包地图（按需分步装，不必一口吃成胖子）
@@ -26,7 +26,7 @@ description: 按需冷技能：把已挂载的单包 cortico-world-self-evolutio
 |---|---|---|---|---|
 | Step 1（已装） | `cortico-world-self-evolution` | 宿主机工作区 6 工具 + `wse` 前像回滚 | 当前实例 | `workspace_read/edit/write/search/run/job`、`wse` |
 | Step 2 | `cortico-world-peer-stream` | 副事件流回环桥（主脑派单、副流汇报） | 副实例 | `peer-cli`、`peer_report` 工具 |
-| Step 3 | `cortico-world-hot-change` | 单入口按需热挂载外部 World | 主实例 | `world_hot_change` 工具 |
+| Step 3 | `cortico-world-dynamic-operator`（`@0.2.0`，旧称 `cortico-world-hot-change`） | 单入口按需热挂载外部 World | 主实例 | `world_operator` 工具 |
 | Step 3 | `cortico-self-mem` | Git + SQLite WAL/FTS5 记忆引擎 | 主实例 | `mem_*` 工具、`self-mem` CLI |
 | Step 3 | `cortico-self-evo` | 亚 2ms 反射路由 + 进化账本自动回滚 + 脱敏审计 | 主实例 | `self-evo` CLI |
 | Step 3 | `cortico-swarm-cli` | 跨平台蜂群脚手架（init / up / status / board / down） | 任意 | `cortico-swarm` CLI |
@@ -51,29 +51,29 @@ description: 按需冷技能：把已挂载的单包 cortico-world-self-evolutio
 
 ### Step 3 · 按需热加载 + 记忆与反射闭环
 
-- **`cortico-world-hot-change`**：顶层只常驻一个 `world_hot_change` 工具，按需 `catalog / mount / call / exec / unmount / status` 挂载低频外部 World；空闲 TTL 默认 120 秒（可按 World 单独设 `ttlMs`），另有 `hold` / `holdMaxMs`（默认 30 分钟）与子 World 的 `busy` 租约，避免长回合场景被当空闲卸载。规则在 WebUI 或 `hot-change-rules.json` 里改，保存即热生效，不用重启。
+- **`cortico-world-dynamic-operator`（`@0.2.0`）**：顶层只常驻一个 `world_operator` 工具，按需 `catalog / mount / call / exec / unmount / status` 挂载低频外部 World；空闲 TTL 默认 120 秒（可按 World 单独设 `ttlMs`）。规则在 WebUI「自我进化 · 经验包」面板或 `dynamic-operator-rules.json` 里改，保存即热生效，不用重启。
 - **`cortico-self-mem`**：Git + SQLite WAL/FTS5 陈述性记忆引擎 —— L0 原话底库、L1..Ln 笔记与便签、按窗口账本、常驻 `SELF.md` 画布；CLI 有 `self-mem search / recall / timeline / bench / serve`，HTTP 服务默认只绑 `127.0.0.1`（`SELF_MEM_*` 环境变量配置）。
 - **`cortico-self-evo`**：程序性反射核 —— 精准门控 + 冷却预算 + 亚 2ms（p95 < 2.0ms）的确定性反射路由；`EvoLedger` 先预注册假设、基线快照哈希与回滚阈值，经反事实 `compare` 达标才 `accepted`，任一指标回归即自动回滚并标 `rolled_back`；`self-evo audit` 一条命令出脱敏诊断 Markdown / JSON（自动剥目录与敏感参数）。
 - **`cortico-swarm-cli`**：跨平台蜂群脚手架 —— `cortico-swarm init / doctor / up / status / dispatch / worktree / board / down`；默认只绑 `127.0.0.1`，默认并发上限 3 节点（1 主脑 + 2 副流），令牌随机 32 字节 hex 写入 `.secrets/`（POSIX 0600）。
 
 #### 可选运行时增强：`runtime-patches/`
 
-针对 `cortico@0.2.21` 的三联补丁：**不打补丁也能跑，打了体验更顺**（回执折叠保留首行锚点、放宽工具级 `maxResultChars`、透传 `integrity`、截断显式提示、反射尾钩）。
+针对 `cortico@0.2.21`（兼容 `0.2.19+` 基线）的增强补丁与设计文档：**不打补丁也能跑，打了体验更顺**（回执折叠保留首行锚点、放宽工具级 `maxResultChars`、透传 `integrity`、截断显式提示，以及动态重载前缀设计说明）。
 
-| 顺序 | 补丁 | 作用 |
+| 顺序 | 文件 | 作用 |
 |---|---|---|
 | 1 | `01-host-synergy.patch` | 长回执折叠时保留 160 字符首行锚点；放宽 `LARGE_RESULT_WARN_CHARS = 16_000` 并尊重工具级 `maxResultChars`；向工具上下文透传 `integrity`（`clean` / `resynced`） |
 | 2 | `02-incomplete-truncation-hint.patch` | 上游流 `status === 'incomplete'` 截断时，给最后一条已执行工具回执追加显式截断提示（JSON 用 `_cortico_round_hint` 保持合法） |
-| 3 | `03-self-evo-request-tail-hook.patch` | 零耦合 `SelfEvoHook`（`beforeRequest` / `afterTool`）：只在请求尾部附加瞬态提示，校验 `system` 前缀不变，异常 fail-open |
+| 3 | `03-dynamic-reload-prefix-design.md` | 设计说明（非 `.patch`）：`POST /api/session/reload-prefix` + `MainLoop.reloadSystemPrefix()` 原地热刷新系统前缀，无需重启或清空会话历史 |
+
+> 注：`03-self-evo-request-tail-hook.patch` 不在本仓 `runtime-patches/` 内（仅存于独立配套仓/历史参考）；本仓实际可应用的补丁为 `01-host-synergy.patch` 与 `02-incomplete-truncation-hint.patch`，详见 [`runtime-patches/PATCHES.md`](https://github.com/rtmhjx/cortico-world-self-evolution/blob/main/runtime-patches/PATCHES.md)。
 
 ```bash
-# 应用顺序固定 01 -> 02 -> 03
+# 应用顺序固定 01 -> 02
 git apply runtime-patches/01-host-synergy.patch
 git apply runtime-patches/02-incomplete-truncation-hint.patch
-git apply runtime-patches/03-self-evo-request-tail-hook.patch
 
-# 回滚严格逆序 03 -> 02 -> 01
-git apply -R runtime-patches/03-self-evo-request-tail-hook.patch
+# 回滚严格逆序 02 -> 01
 git apply -R runtime-patches/02-incomplete-truncation-hint.patch
 git apply -R runtime-patches/01-host-synergy.patch
 
@@ -101,7 +101,7 @@ python3 --version  # 可选：只有个别附带的 Python 工具脚本用得到
 # A. npm 安装（各包装进对应实例的 extensions/ 目录）
 npm install --save-exact cortico-world-self-evolution@3.5.5
 npm install --save-exact cortico-world-peer-stream
-npm install --save-exact cortico-world-hot-change
+npm install --save-exact cortico-world-dynamic-operator@0.2.0
 npm install --save-exact cortico-self-mem
 npm install --save-exact cortico-self-evo
 npm install --save-exact cortico-swarm-cli
@@ -127,7 +127,7 @@ cd cortico-swarm && npm run demo
   - 验收：`peer-cli status --token-file <dataDir>/peer-stream.token --compact` 能读到副流状态；主脑派一单 smoke 任务，收到 `peer_report` 回执。
   - 回调探活：主脑侧要确实能收回调（Windows headless 副实例见第 4 节 `callback-receiver`）。
 - **Step 3（按需装）**
-  - `hot-change`：装好后在 WebUI「World扩展自由热加载」立三条规矩（留 System 的白名单、动态池、空闲 TTL），再把对应 World 的常驻开关关掉；验收：`world_hot_change {action:"catalog"}` 能看到条目，`{action:"exec","id":"...","tool":"..."}` 一次跑通，`status` 的 `mounted` 里能看到 `held` / `busy` 字段。
+  - `dynamic-operator`：装好后在 WebUI「自我进化 · 经验包」立三条规矩（留 System 的白名单、动态池、空闲 TTL），再把对应 World 的常驻开关关掉；验收：`world_operator {action:"catalog"}` 能看到条目，`{action:"exec","id":"...","tool":"..."}` 一次跑通，`status` 可见活跃挂载、剩余空闲秒数与引用计数。
   - `self-mem`：`node bin/self-mem.mjs doctor --json` → `self-mem bench --json` → `self-mem search --dir <dataDir> --query "..." --scope all`。
   - `self-evo`：`self-evo lint` → `self-evo observe --demo` → `self-evo audit --input <diagnostics.json> --out ./audit-report.md`（报告已自动脱敏）。
   - `cortico-swarm-cli`：`cortico-swarm init --dir ./my-swarm` → `doctor --dir ./my-swarm --json` → `up --dir ./my-swarm --mode mock --json` → `status --dir ./my-swarm --json` → `down --dir ./my-swarm --json`（`orphans=0`）。看板用 `cortico-swarm board --dir ./my-swarm --host 127.0.0.1 --port <port>`，只读，非 GET / HEAD 一律 405。

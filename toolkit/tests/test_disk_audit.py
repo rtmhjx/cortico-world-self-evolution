@@ -996,6 +996,183 @@ class TestDiskAuditPerfPriorityAndExtensions(unittest.TestCase):
             self.assertIn("incomplete_top_dirs:", out)
             self.assertIn(str(root / "alpha"), out)
 
+    def test_disk_audit_path_env_fallback_and_precedence(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="disk-audit-envpath-") as td:
+            base = Path(td)
+            dir_path = base / "via-path"
+            dir_root = base / "via-root"
+            dir_roots_a = base / "via-roots-a"
+            dir_roots_b = base / "via-roots-b"
+            dir_cli = base / "via-cli"
+            _write_sized(dir_path / "a.bin", 120)
+            _write_sized(dir_root / "b.bin", 230)
+            _write_sized(dir_roots_a / "c.bin", 340)
+            _write_sized(dir_roots_b / "d.bin", 450)
+            _write_sized(dir_cli / "e.bin", 560)
+
+            # 1. DISK_AUDIT_PATH alone acts as fallback root & mount.
+            res_path = subprocess.run(
+                [sys.executable, "-B", str(SCRIPT_PATH), "--min-mb", "0", "--json"],
+                capture_output=True,
+                text=True,
+                env=_clean_env({"DISK_AUDIT_PATH": str(dir_path)}),
+                timeout=15,
+            )
+            self.assertEqual(res_path.returncode, 0, res_path.stderr)
+            data_path = json.loads(res_path.stdout)
+            self.assertEqual(data_path["scan_roots"], [str(dir_path)])
+            self.assertEqual(data_path["mount"], str(dir_path))
+            self.assertEqual(data_path["scan"]["bytes_scanned"], 120)
+
+            # 2. DISK_AUDIT_ROOT takes precedence over DISK_AUDIT_PATH.
+            res_root = subprocess.run(
+                [sys.executable, "-B", str(SCRIPT_PATH), "--min-mb", "0", "--json"],
+                capture_output=True,
+                text=True,
+                env=_clean_env({
+                    "DISK_AUDIT_ROOT": str(dir_root),
+                    "DISK_AUDIT_PATH": str(dir_path),
+                }),
+                timeout=15,
+            )
+            self.assertEqual(res_root.returncode, 0, res_root.stderr)
+            data_root = json.loads(res_root.stdout)
+            self.assertEqual(data_root["scan_roots"], [str(dir_root)])
+            self.assertEqual(data_root["mount"], str(dir_root))
+            self.assertEqual(data_root["scan"]["bytes_scanned"], 230)
+
+            # 3. DISK_AUDIT_ROOTS takes precedence over both DISK_AUDIT_ROOT and DISK_AUDIT_PATH.
+            res_roots = subprocess.run(
+                [sys.executable, "-B", str(SCRIPT_PATH), "--min-mb", "0", "--json"],
+                capture_output=True,
+                text=True,
+                env=_clean_env({
+                    "DISK_AUDIT_ROOTS": os.pathsep.join([str(dir_roots_a), str(dir_roots_b)]),
+                    "DISK_AUDIT_ROOT": str(dir_root),
+                    "DISK_AUDIT_PATH": str(dir_path),
+                }),
+                timeout=15,
+            )
+            self.assertEqual(res_roots.returncode, 0, res_roots.stderr)
+            data_roots = json.loads(res_roots.stdout)
+            self.assertEqual(sorted(data_roots["scan_roots"]), sorted([str(dir_roots_a), str(dir_roots_b)]))
+            self.assertEqual(data_roots["scan"]["bytes_scanned"], 340 + 450)
+
+            # 4. Explicit --root overrides DISK_AUDIT_PATH.
+            res_cli = subprocess.run(
+                [sys.executable, "-B", str(SCRIPT_PATH), "--root", str(dir_cli), "--min-mb", "0", "--json"],
+                capture_output=True,
+                text=True,
+                env=_clean_env({"DISK_AUDIT_PATH": str(dir_path)}),
+                timeout=15,
+            )
+            self.assertEqual(res_cli.returncode, 0, res_cli.stderr)
+            data_cli = json.loads(res_cli.stdout)
+            self.assertEqual(data_cli["scan_roots"], [str(dir_cli)])
+            self.assertEqual(data_cli["mount"], str(dir_cli))
+            self.assertEqual(data_cli["scan"]["bytes_scanned"], 560)
+
+    def test_dual_priority_queue_with_root_excludes(self) -> None:
+        mod = _load_mod()
+        with tempfile.TemporaryDirectory(prefix="disk-audit-prio-excl-") as td:
+            backing = Path(td)
+            home_name = "home"
+            home_dir = "/" + home_name
+            _write_sized(backing / "usr" / "share" / "doc.txt", 500)
+            _write_sized(backing / "tmp" / "junk.bin", 600)
+            _write_sized(backing / "etc" / "conf.ini", 100)
+            _write_sized(backing / "snap" / "pkg" / "a.bin", 200)
+            _write_sized(backing / home_name / "sample" / "Documents" / "big.bin", 4096)
+            _write_sized(backing / "var" / "log" / "sys.log", 800)
+            _write_sized(backing / "opt" / "app.bin", 300)
+
+            real_dev = os.stat(backing).st_dev
+            orig_scandir = os.scandir
+            visited: list[str] = []
+
+            def _to_backing(vpath: str) -> Path:
+                rel = vpath.lstrip("/")
+                return backing / rel if rel else backing
+
+            class _VirtEntry:
+                def __init__(self, real_entry: os.DirEntry[str], vparent: str):
+                    self._e = real_entry
+                    self.name = real_entry.name
+                    self.path = f"/{real_entry.name}" if vparent == "/" else f"{vparent}/{real_entry.name}"
+
+                def is_symlink(self) -> bool:
+                    return self._e.is_symlink()
+
+                def is_dir(self, follow_symlinks: bool = False) -> bool:
+                    return self._e.is_dir(follow_symlinks=follow_symlinks)
+
+                def is_file(self, follow_symlinks: bool = False) -> bool:
+                    return self._e.is_file(follow_symlinks=follow_symlinks)
+
+                def stat(self, follow_symlinks: bool = False):
+                    return self._e.stat(follow_symlinks=follow_symlinks)
+
+            class _VirtScanCtx:
+                def __init__(self, vpath: str):
+                    visited.append(vpath)
+                    self._vpath = vpath
+                    self._ctx = orig_scandir(_to_backing(vpath))
+
+                def __enter__(self):
+                    it = self._ctx.__enter__()
+                    # Deliberately yield low-priority dirs first to prove q_hi beats scandir order.
+                    raw = sorted(list(it), key=lambda e: (0 if e.name in ("usr", "tmp", "etc", "snap") else 1, e.name))
+                    return iter([_VirtEntry(e, self._vpath) for e in raw])
+
+                def __exit__(self, exc_type, exc, tb):
+                    return self._ctx.__exit__(exc_type, exc, tb)
+
+            fake_root_stat = type("_RootStat", (), {"st_dev": real_dev})()
+            excludes = [home_dir, "/usr"]
+            with (
+                mock.patch.object(mod.os, "scandir", side_effect=lambda p: _VirtScanCtx(str(p))),
+                mock.patch.object(mod.os, "stat", return_value=fake_root_stat),
+                mock.patch.object(mod.os.path, "exists", return_value=True),
+                mock.patch.object(mod.os.path, "isdir", return_value=True),
+                mock.patch.object(mod.shutil, "disk_usage", return_value=_FakeUsage(10_000, 6_000, 4_000)),
+            ):
+                # 1. Full scan with one high-prio and one low-prio root excluded.
+                data_full = mod.audit_disk_usage(root="/", exclude=excludes, min_mb=0, timeout_sec=0)
+
+            self.assertFalse(data_full["scan"]["timed_out"])
+            self.assertEqual(data_full["scan"]["excluded_skipped"], 2)
+            self.assertEqual(data_full["limits"]["exclude"], sorted(excludes))
+            self.assertNotIn(home_dir, visited)
+            self.assertNotIn(home_dir + "/sample", visited)
+            self.assertNotIn("/usr", visited)
+            hi_indices = [visited.index(p) for p in ("/var", "/var/log", "/opt")]
+            lo_indices = [visited.index(p) for p in ("/tmp", "/etc", "/snap")]
+            self.assertLess(max(hi_indices), min(lo_indices), f"remaining q_hi must finish before q_lo: {visited}")
+            self.assertEqual(data_full["scan"]["bytes_scanned"], 800 + 300 + 600 + 100 + 200)
+
+            # 2. Timed-out scan stopping right after remaining q_hi (4 dirs: /, /opt, /var, /var/log).
+            visited.clear()
+            ticks = iter([0.0] + [0.1] * 4 + [5.0] * 10)
+            with (
+                mock.patch.object(mod.os, "scandir", side_effect=lambda p: _VirtScanCtx(str(p))),
+                mock.patch.object(mod.os, "stat", return_value=fake_root_stat),
+                mock.patch.object(mod.os.path, "exists", return_value=True),
+                mock.patch.object(mod.os.path, "isdir", return_value=True),
+                mock.patch.object(mod.shutil, "disk_usage", return_value=_FakeUsage(10_000, 6_000, 4_000)),
+            ):
+                data_to = mod.audit_disk_usage(
+                    root="/",
+                    exclude=excludes,
+                    min_mb=0,
+                    timeout_sec=1.0,
+                    monotonic_fn=lambda: next(ticks, 5.0),
+                )
+
+            self.assertTrue(data_to["scan"]["timed_out"])
+            self.assertEqual(data_to["scan"]["excluded_skipped"], 2)
+            self.assertEqual(data_to["scan"]["incomplete_top_dirs"], ["/etc", "/snap", "/tmp"])
+            self.assertEqual(data_to["scan"]["bytes_scanned"], 800 + 300)
+
 
 if __name__ == "__main__":
     unittest.main()

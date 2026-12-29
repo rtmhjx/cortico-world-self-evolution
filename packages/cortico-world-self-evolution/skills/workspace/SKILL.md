@@ -52,4 +52,4 @@ wse undo <path-or-id>             # 原子恢复到变更前状态（同时记�
 ## 5. 完整版配齐入口
 
 - 当用户要求配齐完整版自我进化（蜂群 / 多流 / 热加载 / 自我记忆与反思）时，读 [`skills/full-stack-setup/SKILL.md`](../full-stack-setup/SKILL.md)。
-- **默认原则 · 重工程先找现成**：缺能力时先去 Cortico 扩展市场（`Pal-AI-Lab/cortico-extensions` 的 `catalog.json`）或 npm 搜现成 World，优先评估用 `cortico-world-hot-change` 热挂载或拆解复用，别急着从零手搓（细则见 full-stack-setup 指南 0.5 节）。
+- **默认原则 · 重工程先找现成**：缺能力时先去 Cortico 扩展市场（`Pal-AI-Lab/cortico-extensions` 的 `catalog.json`）或 npm 搜现成 World，优先评估用 `cortico-world-dynamic-operator` 热挂载或拆解复用，别急着从零手搓（细则见 full-stack-setup 指南 0.5 节）。
