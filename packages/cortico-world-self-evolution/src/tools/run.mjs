@@ -6,6 +6,7 @@ import { DEFAULT_MAX_LOG_BYTES, readLogView } from '../io/proc.mjs';
 import { ensureSessionManager, parseSessionSpec } from '../io/sessions.mjs';
 import { DEFAULT_WAIT_SEC, MAX_WAIT_SEC } from '../config.mjs';
 import { assertRunInputClean } from '../io/transport-guard.mjs';
+import { detectShellGluing, formatShellGluingSummary } from '../io/verify.mjs';
 
 const DEFAULT_OUTPUT_BYTES = 10 * 1024;
 const DEFAULT_OK_OUTPUT_BYTES = 2560;
@@ -18,6 +19,14 @@ const fmtDur = ms => (ms < 1000 ? `${Math.max(0, Math.round(ms))}ms` : `${(ms / 
 const fmtSec = s => (s === 0 || s >= 1 ? `${Math.round(s * 10) / 10}s` : `${Math.round(s * 1000)}ms`);
 const fmtSize = b => (b < 1024 ? `${b}B` : b < 1048576 ? `${(b / 1024).toFixed(1).replace(/\.0$/, '')}KB` : `${(b / 1048576).toFixed(1).replace(/\.0$/, '')}MB`);
 const shQuote = s => `'${String(s).replace(/'/g, `'\\''`)}'`;
+
+function formatBlockedShellGluingReceipt(label, hits) {
+  const first = hits[0];
+  const head = label
+    ? `RUN blocked (${label}, precheck, code=${first.code}, 0ms)`
+    : `RUN blocked (precheck, code=${first.code}, 0ms)`;
+  return [capAnchor(head), first.slimHint ?? first.hint, formatShellGluingSummary(hits)].join('\n');
+}
 
 const PY_SYNTAX_ERR_RE = /^(?:SyntaxError|IndentationError|TabError):/;
 const PY_FILE_FRAME_RE = /^\s*File "([^"\n]+)", line \d+(?:,\s*in\s+([^\n]+))?\s*$/;
@@ -257,6 +266,18 @@ async function runSteps(steps, baseCwd, opts) {
     return { label, invocation: inv, hintScript: invocationHintText(st), stdin: st.stdin, cwd: st.cwd !== undefined ? resolvePath(baseCwd, st.cwd) : baseCwd, maxChars: st.maxOutputChars };
   });
 
+  for (let i = 0; i < parsed.length; i++) {
+    const stepScript = parsed[i].invocation.script;
+    if (typeof stepScript !== 'string') continue;
+    const glue = detectShellGluing(stepScript, { isInlineShell: true, checkPipes: true });
+    if (glue.hit) {
+      const blockingHits = glue.hits.filter(h => h.blocking !== false);
+      if (blockingHits.length > 0) {
+        return formatBlockedShellGluingReceipt(`step ${i + 1}/${parsed.length} ${parsed[i].label}`, blockingHits);
+      }
+    }
+  }
+
   const { jobManager, env, waitSec, timeoutMs, outputBudget, explicitBudget, maxLogBytes, loginShell, useScope, signal } = opts;
   const startedAt = performance.now();
   const done = [];
@@ -380,12 +401,26 @@ export async function workspaceRun(args = {}, ctx = {}) {
     if (stdin !== undefined) {
       throw new TypeError('session does not support stdin (persistent sessions never send EOF); embed data in script via a quoted heredoc (e.g. <<\'EOF\') or use workspace_job(action="input")');
     }
+    if (spec.lang === 'bash' && typeof script === 'string' && command === undefined && cmdArgs === undefined) {
+      const glue = detectShellGluing(script, { isInlineShell: true, checkPipes: true });
+      if (glue.hit) {
+        const blockingHits = glue.hits.filter(h => h.blocking !== false);
+        if (blockingHits.length > 0) return formatBlockedShellGluingReceipt('', blockingHits);
+      }
+    }
     res = await sessionManager.run({
       session, ...invocation({ script, command, args: cmdArgs }, '', spec.lang),
       cwd: workDir, explicitCwd: cwd !== undefined, env: cleanEnv, waitSec, timeoutMs: effTimeoutMs, maxLogBytes, loginShell, signal,
     });
   } else {
     if (!jobManager) throw new Error('WORKSPACE_JOBS_UNAVAILABLE');
+    if (typeof script === 'string' && command === undefined && cmdArgs === undefined) {
+      const glue = detectShellGluing(script, { isInlineShell: true, checkPipes: true });
+      if (glue.hit) {
+        const blockingHits = glue.hits.filter(h => h.blocking !== false);
+        if (blockingHits.length > 0) return formatBlockedShellGluingReceipt('', blockingHits);
+      }
+    }
     res = await jobManager.runWithWait({
       ...invocation({ script, command, args: cmdArgs }), stdin, cwd: workDir, env: cleanEnv,
       waitSec, timeoutMs: effTimeoutMs, maxLogBytes, loginShell, useScope, signal,
