@@ -79,7 +79,7 @@ test('runWithWait backgrounds and persists after waitSec, and wait supports unti
     waitSec: 0,
     useScope: false,
   });
-  for (let i = 0; i < 40 && finishedEvents.length === 0; i++) await sleep(20);
+  await t.waitFor(() => assert.equal(finishedEvents.length, 1), { interval: 20, timeout: 5000 });
   assert.equal(finishedEvents.length, 1);
   assert.equal(finishedEvents[0].id, bg2.id);
   assert.equal(finishedEvents[0].code, 2);
@@ -165,11 +165,10 @@ test('scanLogForRegex handles invalid UTF-8 (0xff) and >64KB multi-byte logs acr
     waitSec: 0,
     useScope: false,
   });
-  for (let i = 0; i < 40; i++) {
+  await t.waitFor(async () => {
     const st = await stat(bgLarge.logPath).catch(() => null);
-    if (st && st.size >= 75014) break;
-    await sleep(25);
-  }
+    assert.ok(st && st.size >= 75014);
+  }, { interval: 25, timeout: 5000 });
   const s1 = await jm.wait(bgLarge.id, { waitSec: 3, until: '^STEP1$' });
   assert.equal(s1.matched, true);
   assert.equal(s1.matchedLine, 'STEP1');
@@ -323,12 +322,17 @@ test('systemd-service jobs survive JobManager.dispose() reload, support post-rel
   // 3) Job that exits during reload gap (before next JobManager constructs) converges with real code, NOT lost_after_restart
   const jm3 = new JobManager({ stateDir });
   t.after(() => jm3.dispose({ cancelAll: true }));
-  const gapBg = await jm3.runWithWait({ script: 'sleep 0.08; echo GAP_DONE; exit 7', waitSec: 0, useScope: true });
+  const gapRelease = join(stateDir, 'gap-release');
+  const gapBg = await jm3.runWithWait({
+    script: `i=0; while [ ! -f ${JSON.stringify(gapRelease)} ] && [ $i -lt 500 ]; do sleep 0.02; i=$((i+1)); done; echo GAP_DONE; exit 7`,
+    waitSec: 0,
+    useScope: true,
+  });
   t.after(() => cleanupSystemdService(gapBg.unit));
   await jm3.dispose();
-  await t.waitFor(async () => assert.notEqual((await inspectSystemdService(gapBg.unit))?.state, 'running'),
-    { interval: 20, timeout: 3000 });
-
+  await writeFile(gapRelease, '');
+  await t.waitFor(async () => assert.equal((await inspectSystemdService(gapBg.unit))?.state, 'exited'),
+    { interval: 20, timeout: 5000 });
   const jm4 = new JobManager({ stateDir });
   t.after(() => jm4.dispose({ cancelAll: true }));
   const gapListed = jm4.list().find(j => j.id === gapBg.id);
@@ -481,7 +485,7 @@ test('surviving systemd-service watcher emits single done event via injectable p
     cleanupService: async () => true,
     killTree: async () => true,
   });
-  for (let i = 0; i < 20 && polls === 0; i++) await sleep(10);
+  await t.waitFor(() => assert.ok(polls >= 1), { interval: 10, timeout: 3000 });
   assert.ok(polls >= 1);
   await jm2.dispose();
   const pollsAtDispose = polls;
@@ -580,8 +584,9 @@ test('surviving systemd-service jobs fire onEvent on natural exit after real dis
   const jm1 = new JobManager({ stateDir });
   t.after(() => jm1.dispose({ cancelAll: true }));
 
+  const wakeRelease = join(stateDir, 'wake-release');
   const bg = await jm1.runWithWait({
-    script: 'sleep 0.25; echo REAL_SURVIVE_WAKE; exit 11',
+    script: `i=0; while [ ! -f ${JSON.stringify(wakeRelease)} ] && [ $i -lt 500 ]; do sleep 0.02; i=$((i+1)); done; echo REAL_SURVIVE_WAKE; exit 11`,
     waitSec: 0,
     useScope: true,
   });
@@ -591,8 +596,9 @@ test('surviving systemd-service jobs fire onEvent on natural exit after real dis
   const events = [];
   const jm2 = new JobManager({ stateDir, onEvent: rec => events.push(rec) });
   t.after(() => jm2.dispose({ cancelAll: true }));
+  await writeFile(wakeRelease, '');
 
-  for (let i = 0; i < 60 && events.length === 0; i++) await sleep(25);
+  await t.waitFor(() => assert.equal(events.length, 1), { interval: 25, timeout: 5000 });
   assert.equal(events.length, 1);
   assert.equal(events[0].id, bg.id);
   assert.equal(events[0].status, 'done');
@@ -601,4 +607,95 @@ test('surviving systemd-service jobs fire onEvent on natural exit after real dis
 
   await sleep(120);
   assert.equal(events.length, 1);
+});
+
+test('dispose() awaits in-flight #finalize persistence and watcher cleanup so reload never sees lost_after_restart', async t => {
+  const stateDir = makeTempDir(t);
+  const jobsDir = join(stateDir, 'jobs');
+  const logsDir = join(stateDir, 'logs');
+  mkdirSync(jobsDir, { recursive: true });
+  mkdirSync(logsDir, { recursive: true });
+
+  const logPath = join(logsDir, 'j1-race01.log');
+  await writeFile(logPath, 'done-output\n', 'utf8');
+  await writeFile(join(jobsDir, 'j1-race01.json'), JSON.stringify({
+    id: 'j1-race01',
+    pid: 9999991,
+    backend: 'systemd-service',
+    unit: 'wse-j1-race01.service',
+    logPath,
+    status: 'running',
+    startedAt: Date.now() - 100,
+  }, null, 2));
+
+  let unitState = 'running';
+  let cleanupStarted;
+  let releaseCleanup;
+  const cleanupStartedPromise = new Promise(r => { cleanupStarted = r; });
+  const cleanupGate = new Promise(r => { releaseCleanup = r; });
+
+  const jm1 = new JobManager({
+    stateDir,
+    pollMs: 10,
+    inspectServiceSync: () => ({ state: unitState, pid: 9999991, code: null, signal: null, reason: null, startTimestampMonotonic: 0, exitTimestampMonotonic: 0 }),
+    inspectService: async () => (unitState === 'running'
+      ? { state: 'running', pid: 9999991, code: null, signal: null, reason: null, startTimestampMonotonic: 0, exitTimestampMonotonic: 0 }
+      : unitState === 'exited'
+        ? { state: 'exited', pid: 0, code: 7, signal: null, reason: null, startTimestampMonotonic: 1000, exitTimestampMonotonic: 51000 }
+        : { state: 'missing', pid: 0, code: null, signal: null, reason: null, startTimestampMonotonic: 0, exitTimestampMonotonic: 0 }),
+    cleanupService: async () => {
+      unitState = 'missing';
+      cleanupStarted();
+      await cleanupGate;
+      return true;
+    },
+    killTree: async () => true,
+  });
+  t.after(() => jm1.dispose());
+
+  // Trigger exited state and pause while cleanupService has already removed the unit
+  unitState = 'exited';
+  await cleanupStartedPromise;
+
+  // dispose() must NOT detach while cleanup/finalization is in flight; it must wait for persisted code=7
+  const disposePromise = jm1.dispose();
+  await sleep(30);
+  releaseCleanup();
+  await disposePromise;
+
+  const persisted = JSON.parse(await readFile(join(jobsDir, 'j1-race01.json'), 'utf8'));
+  assert.equal(persisted.status, 'done');
+  assert.equal(persisted.code, 7);
+  assert.equal(persisted.reason, undefined);
+
+  // Reloading after dispose() sees the persisted real exit code, never lost_after_restart
+  const jm2 = new JobManager({
+    stateDir,
+    inspectServiceSync: () => ({ state: 'missing', pid: 0, code: null, signal: null, reason: null, startTimestampMonotonic: 0, exitTimestampMonotonic: 0 }),
+    inspectService: async () => ({ state: 'missing', pid: 0, code: null, signal: null, reason: null, startTimestampMonotonic: 0, exitTimestampMonotonic: 0 }),
+  });
+  t.after(() => jm2.dispose());
+  const view = jm2.list().find(j => j.id === 'j1-race01');
+  assert.equal(view.status, 'done');
+  assert.equal(view.code, 7);
+  assert.equal(view.reason, undefined);
+
+  // Real systemd-service smoke: fast exit racing with dispose() must always preserve real exit code 7
+  if (await probeSystemdService()) {
+    for (let i = 0; i < 3; i++) {
+      const realDir = makeTempDir(t);
+      const rjm1 = new JobManager({ stateDir: realDir });
+      const bg = await rjm1.runWithWait({ script: 'sleep 0.04; echo FAST_RACE; exit 7', waitSec: 0, useScope: true });
+      t.after(() => cleanupSystemdService(bg.unit));
+      await rjm1.dispose();
+      await t.waitFor(async () => assert.notEqual((await inspectSystemdService(bg.unit))?.state, 'running'),
+        { interval: 20, timeout: 5000 });
+      const rjm2 = new JobManager({ stateDir: realDir });
+      t.after(() => rjm2.dispose({ cancelAll: true }));
+      const rec = rjm2.list().find(j => j.id === bg.id);
+      assert.equal(rec.status, 'done');
+      assert.equal(rec.code, 7);
+      assert.equal(rec.reason, undefined);
+    }
+  }
 });

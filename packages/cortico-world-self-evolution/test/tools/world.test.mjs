@@ -423,7 +423,11 @@ test('World reload preserves running systemd-service jobs and allows wait/cancel
   assert.match(waited, /WORLD_RELOAD_OK/);
 
   // Surviving systemd-service job also pushes completion wake event automatically without calling wait()
-  const bgNotifyOut = await w2.handlers.get('workspace_run')({ script: 'sleep 0.25; echo WORLD_RELOAD_AUTO_WAKE; exit 6', wait: 0 });
+  const wakeRelease = join(stateDir, 'world-wake-release');
+  const bgNotifyOut = await w2.handlers.get('workspace_run')({
+    script: `i=0; while [ ! -f ${JSON.stringify(wakeRelease)} ] && [ $i -lt 500 ]; do sleep 0.02; i=$((i+1)); done; echo WORLD_RELOAD_AUTO_WAKE; exit 6`,
+    wait: 0,
+  });
   const notifyJobId = bgNotifyOut.match(/^RUN bg id=(\S+)/)[1];
   t.after(async () => {
     const rec = JSON.parse(await readFile(join(stateDir, 'wse-state', 'jobs', `${notifyJobId}.json`), 'utf8').catch(() => '{}'));
@@ -435,9 +439,9 @@ test('World reload preserves running systemd-service jobs and allows wait/cancel
   const w3 = createWorld({ rootDir, stateDir, envDir, useScope: true });
   t.after(() => w3.stop({ cancelAll: true }));
   await w3.start({ pushEvent: async e => reloadEvents.push(e) });
+  await writeFile(wakeRelease, '');
 
-  for (let i = 0; i < 60 && reloadEvents.length === 0; i++) await sleep(25);
-  assert.equal(reloadEvents.length, 1);
+  await t.waitFor(() => assert.equal(reloadEvents.length, 1), { interval: 25, timeout: 5000 });
   assert.equal(reloadEvents[0].meta.jobId, notifyJobId);
   assert.equal(reloadEvents[0].meta.code, 6);
   assert.match(reloadEvents[0].text, new RegExp(`^JOB ${notifyJobId} done exit=6 \\(`));

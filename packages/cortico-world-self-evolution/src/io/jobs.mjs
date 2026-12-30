@@ -467,6 +467,7 @@ export class JobManager {
     let polling = false;
     let pollTick = 0;
     let resolved = false;
+    let settling = false;
     let stopReason = null;
     let stopPromise = null;
     let resolveDone;
@@ -519,7 +520,9 @@ export class JobManager {
     };
 
     const detach = () => {
+      if (resolved || settling || active.detached || stopReason) return false;
       settle({ detached: true });
+      return true;
     };
 
     const checkLogLimit = () => {
@@ -554,6 +557,8 @@ export class JobManager {
             return;
           }
           if (info?.state === 'exited') {
+            settling = true;
+            clearWatchers();
             await Promise.resolve(this.#cleanupService(rec.unit)).catch(() => {});
             const finalRec = buildSystemdFinalRecord(latest, info, statLogBytesSync(latest.logPath, latest.logBytes ?? 0));
             settle({
@@ -678,9 +683,12 @@ export class JobManager {
         logBytes: res.logBytes ?? 0,
         logLimitExceeded: Boolean(res.logLimitExceeded),
       });
-      this.running.delete(id);
-      if (prev.stdinPath) await unlink(prev.stdinPath).catch(() => {});
-      await this.#persist(finalRec).catch(() => {});
+      try {
+        if (prev.stdinPath) await unlink(prev.stdinPath).catch(() => {});
+        await this.#persist(finalRec).catch(() => {});
+      } finally {
+        this.running.delete(id);
+      }
       if (active) {
         const hadWaiters = active.waiters.size > 0;
         for (const wake of active.waiters) wake();
