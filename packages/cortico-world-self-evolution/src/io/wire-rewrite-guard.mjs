@@ -4,7 +4,8 @@
  * Pure functions, no I/O, no dependencies (node:test friendly).
  * Detects upstream response-side rewrites inside tool arguments:
  *   1. Placeholder sentinel assembled at runtime so source never embeds it verbatim.
- *   2. Google search URL-wrap around a loopback or URL-encoded URL.
+ *   2. Google search or redirect URL-wrap (/search?q=, /url?q=, /url?url=) around an
+ *      http(s) or percent-encoded URL.
  */
 
 const PH_OPEN = '[';
@@ -17,8 +18,16 @@ const RE_PLACEHOLDER = new RegExp(
   'i',
 );
 
-const RE_GOOGLE_WRAP =
-  /https?:\/\/(?:www\.)?google\.[a-z.]+\/search\?q=(?:https?(?::|\/\/)|https?%3A%2F%2F)/i;
+const RE_GOOGLE_HOST = /(?:www\.)?google\.[a-z]{2,}(?:\.[a-z]{2})?/i;
+const RE_GOOGLE_WRAP = new RegExp(
+  `https?:\\/\\/${RE_GOOGLE_HOST.source}\\/` +
+    `(?:search\\?(?:[^\\s'"\`<>()\\\\;#]*?&)?q=|url\\?(?:[^\\s'"\`<>()\\\\;#]*?&)?(?:q|url)=)` +
+    `https?(?::\\/\\/|%3A(?:%2F%2F|\\/\\/)|%253A%252F%252F)[^\\s'"\`<>()\\\\;]*`,
+  'i',
+);
+const RE_GOOGLE_HOST_EXACT = new RegExp(`^${RE_GOOGLE_HOST.source}$`, 'i');
+const RE_HTTP_SCHEME = /^https?:\/\//i;
+const MAX_UNWRAP_DECODE_PASSES = 2;
 
 export const WIRE_REWRITE_HINT =
   '工具参数包含占位符或搜索链接包装，可能发生 URL 改写。本次未执行，原始入参与传输记录可用于核对。';
@@ -46,6 +55,58 @@ function isSelfReferentialContext(text, matchIndex, token) {
   return hasGuardMarkers && hasAssertion;
 }
 
+function decodeToHttpUrl(rawTarget) {
+  if (typeof rawTarget !== 'string' || !rawTarget) return null;
+  let candidate = rawTarget.trim();
+  for (let i = 0; i < MAX_UNWRAP_DECODE_PASSES && !RE_HTTP_SCHEME.test(candidate); i += 1) {
+    if (!/%[0-9a-f]{2}/i.test(candidate)) break;
+    try {
+      const next = decodeURIComponent(candidate);
+      if (next === candidate) break;
+      candidate = next.trim();
+    } catch {
+      return null;
+    }
+  }
+  if (!RE_HTTP_SCHEME.test(candidate)) return null;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    return candidate.replace(/^https?:/i, (scheme) => scheme.toLowerCase());
+  } catch {
+    return null;
+  }
+}
+
+export function unwrapGoogleRedirectTarget(rawUrl) {
+  if (typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+  if (!RE_GOOGLE_HOST_EXACT.test(parsed.hostname)) return null;
+  const pathname = parsed.pathname.toLowerCase();
+  const paramNames = pathname === '/url'
+    ? ['q', 'url']
+    : pathname === '/search'
+      ? ['q']
+      : null;
+  if (!paramNames) return null;
+  for (const name of paramNames) {
+    for (const [key, value] of parsed.searchParams.entries()) {
+      if (key.toLowerCase() !== name) continue;
+      const unwrapped = decodeToHttpUrl(value);
+      if (unwrapped) return unwrapped;
+    }
+  }
+  return null;
+}
+
 export function detectWireRewrites(text, options = {}) {
   const allowSelfRef = options?.allowSelfRef === true;
   const s = typeof text === 'string' ? text : String(text ?? '');
@@ -58,7 +119,13 @@ export function detectWireRewrites(text, options = {}) {
     else hits.push(entry);
   }
   for (const m of s.matchAll(new RegExp(RE_GOOGLE_WRAP.source, 'ig'))) {
-    const entry = { kind: 'google_search_wrap', index: m.index, token: m[0].slice(0, 120) };
+    const target = unwrapGoogleRedirectTarget(m[0]);
+    const entry = {
+      kind: 'google_search_wrap',
+      index: m.index,
+      token: m[0].slice(0, 120),
+      ...(target ? { target } : {}),
+    };
     if (allowSelfRef && isSelfReferentialContext(s, m.index, m[0])) suppressed.push(entry);
     else hits.push(entry);
   }
@@ -94,9 +161,19 @@ export function guardWireToolCall(tool, args, options = {}) {
 export function makeWireRewriteError(field, guardResult) {
   const total = (guardResult.counts?.placeholder ?? 0) + (guardResult.counts?.google_search_wrap ?? 0);
   const times = total > 1 ? ` x${total}` : '';
+  const targets = [];
+  for (const h of guardResult.hits ?? []) {
+    if (typeof h?.target === 'string' && h.target && !targets.includes(h.target)) {
+      targets.push(h.target);
+    }
+  }
+  const targetNote = targets.length > 0
+    ? ` 还原目标参考: ${targets.slice(0, 3).join(', ')}。`
+    : '';
   const err = new Error(
     `WORKSPACE_INPUT_REWRITTEN: ${field} detected upstream wire rewrite${times} — ` +
-    '入参疑似被上游网关改写（占位哨兵或 Google 搜索包装），已 fail-fast。' +
+    '入参疑似被上游网关改写（占位哨兵或 Google 搜索/重定向包装），已 fail-fast。' +
+    targetNote +
     ` ${guardResult.hint}`,
   );
   err.code = 'WORKSPACE_INPUT_REWRITTEN';
