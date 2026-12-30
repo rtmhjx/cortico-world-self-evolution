@@ -241,7 +241,8 @@ test('Step 1 + Step 2 E2E: default preloaded cards, catalog -> mount -> call/exe
     assert.match(mounted.receipt, /\[World ENV_PROMPT\]/);
     assert.match(mounted.receipt, /\[Sub-Tools & 1-Shot Example\]/);
     assert.match(mounted.receipt, /\[Experience Card\]/);
-    assert.match(mounted.receipt, /workspace_continue/);
+    assert.doesNotMatch(mounted.receipt, /workspace_continue|Do NOT:|Never /);
+    assert.match(mounted.receipt, /workspace_job/);
     assert.match(mounted.receipt, /action="wait"/);
 
     // 3. call -> executes in isolated subprocess (distinct PID)

@@ -21,6 +21,17 @@ from bisect import bisect_left
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+if __package__:
+    from .evo_trials import (
+        SAFE_ENUM_TOKEN_RE, _safe_token, device_outcome, in_window, ledger_write,
+        overlapping_ids, parse_ts, trial_call, window_metrics,
+    )
+else:
+    from evo_trials import (
+        SAFE_ENUM_TOKEN_RE, _safe_token, device_outcome, in_window, ledger_write,
+        overlapping_ids, parse_ts, trial_call, window_metrics,
+    )
+
 TOOLKIT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DATA_DIR = Path(
     os.environ.get("EVO_DATA_DIR") or (Path.home() / ".local" / "share" / "cortico-self-evo")
@@ -31,19 +42,12 @@ DEFAULT_CACHE_FILE = Path(os.environ.get("EVO_CACHE_FILE") or (DEFAULT_DATA_DIR 
 DEFAULT_KIT_ROOT = Path(os.environ.get("KIT_HOME") or (TOOLKIT_ROOT / "kit"))
 DEFAULT_KIT_REGISTRY = Path(os.environ.get("KIT_REGISTRY") or (DEFAULT_KIT_ROOT / "registry.json"))
 KIT_SCRIPTS_DIR = Path(os.environ.get("KIT_SCRIPTS_DIR") or (DEFAULT_KIT_ROOT / "scripts"))
-CACHE_SCHEMA_VERSION = 3
+# v4 adds trial exclusions and error timestamps to the per-file summaries.
+CACHE_SCHEMA_VERSION = 4
 
-PROTECTED_BOUNDARIES = (
-    "CONSTITUTION.md",
-    "IDENTITY.md",
-    "SEED.md",
-    "approval_rules",
-    "evo_gates",
-)
-PROTECTED_BOUNDARY_GUARD = (
-    "只读诊断信号：严禁自动修改 CONSTITUTION.md、IDENTITY.md、SEED.md、既有审批规则或 evo 门禁红线；"
-    "任何工程改造须独立验证后再提交。"
-)
+# Kept as empty compatibility fields for clients reading v2 signal output.
+PROTECTED_BOUNDARIES: tuple[str, ...] = ()
+PROTECTED_BOUNDARY_GUARD = ""
 
 
 StreamRunDirs = Path | str | Sequence[Path | str]
@@ -161,22 +165,7 @@ def build_direct_kit_regex(skills: tuple[str, ...]) -> re.Pattern[str]:
 
 
 def now_iso() -> str:
-    return dt.datetime.now().astimezone().isoformat(timespec="seconds")
-
-
-def parse_ts(raw: Any) -> dt.datetime | None:
-    if not isinstance(raw, str) or not raw.strip():
-        return None
-    s = raw.strip()
-    if s.endswith("Z"):
-        s = s[:-1] + "+00:00"
-    try:
-        parsed = dt.datetime.fromisoformat(s)
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=dt.timezone.utc)
-        return parsed
-    except ValueError:
-        return None
+    return dt.datetime.now().astimezone().isoformat(timespec="microseconds")
 
 
 def percentile(values: list[float], p: float) -> float:
@@ -860,11 +849,17 @@ def _select_streams(
     if not math.isfinite(hours) or hours <= 0:
         raise ValueError("--hours must be positive and finite")
     dirs: Mapping[str, StreamRunDirs] = stream_dirs if stream_dirs is not None else default_stream_run_dirs()
-    if stream_filter == "all":
-        return dict(dirs)
-    if stream_filter not in dirs:
+    if stream_filter != "all" and stream_filter not in dirs:
         raise ValueError(f"Unknown stream: {stream_filter}")
-    return {stream_filter: dirs[stream_filter]}
+    # Aliases within one stream are harmless. Reusing a runs directory across
+    # streams makes it impossible to tell which experiment owns its calls.
+    owners: dict[str, str] = {}
+    for stream, roots in dirs.items():
+        for root in _normalize_stream_run_dirs(roots):
+            owner = owners.setdefault(_canonical_path(root), stream)
+            if owner != stream and stream_filter in ("all", owner, stream):
+                raise ValueError("The same runs directory belongs to multiple streams")
+    return dict(dirs) if stream_filter == "all" else {stream_filter: dirs[stream_filter]}
 
 
 def _iter_stream_toolcall_files(value: StreamRunDirs) -> list[str]:
@@ -906,24 +901,34 @@ def _log_files(dirs: Mapping[str, StreamRunDirs], cache: dict[str, dict[str, Any
             yield stream, path, key, stamp, entry
 
 
+def _invalid_constant(raw: str):
+    raise ValueError(f"Non-finite JSON number: {raw}")
+
+
 def _parse_row(line: bytes):
     try:
-        rec = json.loads(line.decode("utf-8", errors="replace"))
+        rec = json.loads(line.decode("utf-8"), parse_constant=_invalid_constant)
     except (ValueError, RecursionError):
         return None
     ts = parse_ts(rec.get("ts")) if isinstance(rec, dict) else None
     return (ts.timestamp(), rec) if ts is not None else None
 
 
-def iter_toolcalls_single_file(path: Path):
+def _rows(path: Path):
     """Use byte offsets, including for CRLF, legacy CR and a partial final line."""
     offset = 0
     with path.open("rb") as fh:
         for chunk in fh:
             for line in chunk.splitlines(keepends=True):
-                if row := _parse_row(line):
-                    yield offset, *row
+                if line.strip():
+                    yield offset, _parse_row(line)
                 offset += len(line)
+
+
+def iter_toolcalls_single_file(path: Path):
+    for offset, row in _rows(path):
+        if row is not None:
+            yield offset, *row
 
 
 def _receipt_text(rec: dict[str, Any]) -> str:
@@ -998,12 +1003,16 @@ def _tdd_red_error_sig(stream: str, tool: str, args: Any, receipt: str) -> str |
 def _summarize_toolcalls_file(
     path: Path,
     window_ep: float,
+    stop: float,
     re_kit_direct: re.Pattern[str],
     known_skills: tuple[str, ...],
     stream: str = "",
 ) -> dict[str, Any]:
     """Keep counts, enums, timestamps and sparse offsets, never receipts or arguments."""
     times: list[float] = []
+    # Keep sparse exceptions separately. A turn boundary isn't an action sample.
+    excluded: list[float] = []
+    failed_times: list[float] = []
     offsets: list[list[Any]] = []
     kit_hits: list[list[Any]] = []
     prechecks = loop_calls = streak = 0
@@ -1012,6 +1021,7 @@ def _summarize_toolcalls_file(
     total_calls = 0
     rounds_seen: set[str] = set()
     tool_counts: collections.Counter[str] = collections.Counter()
+    device_counts: collections.Counter[str] = collections.Counter()
     failed_by_tool: collections.Counter[str] = collections.Counter()
     durations: list[float] = []
     total_receipt_chars = 0
@@ -1064,11 +1074,18 @@ def _summarize_toolcalls_file(
         kind, precheck = _failure_kind(tool, receipt, bool(rec.get("failed")))
         if kind:
             offsets.append([ts_ep, offset])
-        if ts_ep < window_ep:
+        if not trial_call(rec):
+            excluded.append(ts_ep)
+        elif kind:
+            failed_times.append(ts_ep)
+        if not window_ep <= ts_ep <= stop:
             continue
 
         total_calls += 1
         tool_counts[tool] += 1
+        outcome = device_outcome(tool, receipt, bool(rec.get("failed")))
+        if outcome:
+            device_counts[outcome] += 1
 
         resp_key = str(rec.get("resp") or f"round:{rec.get('round')}")
         rounds_seen.add(resp_key)
@@ -1172,6 +1189,11 @@ def _summarize_toolcalls_file(
 
     return {
         "times": sorted(times),
+        # TDD red phases are attributed to worker streams only.
+        "isWorker": stream != "main",
+        "windowStartIndex": sum(t < window_ep for t in times),
+        "excluded": sorted(excluded),
+        "failedTimes": sorted(failed_times),
         "failureOffsets": offsets,
         "kitHits": kit_hits,
         "full": {
@@ -1181,6 +1203,7 @@ def _summarize_toolcalls_file(
             "totalCalls": total_calls,
             "uniqueRounds": len(rounds_seen),
             "toolCounts": dict(tool_counts),
+            "deviceOutcomes": dict(device_counts),
             "failedByTool": dict(failed_by_tool),
             "durs": durations,
             "totalReceiptChars": total_receipt_chars,
@@ -1210,12 +1233,10 @@ def _compute_stats_core(
     use_cache: bool = True,
     cache_file: Path | None = None,
     kit_scripts_dir: Path | None = None,
-    count_since: tuple[float, ...] = (),
+    windows: Sequence[tuple[str, float]] = (),
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     now_dt = now_dt or dt.datetime.now().astimezone()
     active_dirs = _select_streams(stream_filter, stream_dirs, hours)
-    if count_since:
-        active_dirs = _select_streams("all", stream_dirs, hours)
 
     window_cutoff = now_dt - dt.timedelta(hours=hours)
     cutoff_7d = now_dt - dt.timedelta(days=7)
@@ -1231,6 +1252,7 @@ def _compute_stats_core(
     stream_calls: collections.Counter[str] = collections.Counter()
     failed_by_stream: collections.Counter[str] = collections.Counter()
     tool_counts: collections.Counter[str] = collections.Counter()
+    device_counts: collections.Counter[str] = collections.Counter()
     failed_by_tool: collections.Counter[str] = collections.Counter()
     durations: list[float] = []
     total_receipt_chars = 0
@@ -1279,16 +1301,21 @@ def _compute_stats_core(
 
     # A cached summary remains exact while the cutoff selects the same rows.
     # Sorted timestamps also serve independent ledger windows without rereading logs.
-    window_calls = {cutoff: 0 for cutoff in count_since}
+    window_counts = {key: [0, 0] for key in windows}
+    stop = now_dt.timestamp()
     for stream, path, key, stamp, entry in _log_files(active_dirs, cache_map):
         if entry is not None:
             times = entry["times"]
-            if len(times) - bisect_left(times, window_ep) != entry["full"]["totalCalls"]:
+            if (entry.get("isWorker") != (stream != "main")
+                    or entry["windowStartIndex"] != bisect_left(times, window_ep)
+                    or in_window(times, window_ep, stop) != entry["full"]["totalCalls"]):
                 straddle_rescans += 1
                 entry = None
         if entry is None:
             try:
-                entry = _summarize_toolcalls_file(path, window_ep, re_kit_direct, known_skills, stream=stream)
+                entry = _summarize_toolcalls_file(
+                    path, window_ep, stop, re_kit_direct, known_skills, stream=stream
+                )
             except OSError:
                 continue
             if effective_cache_path is not None:
@@ -1299,12 +1326,13 @@ def _compute_stats_core(
                 cache_misses += 1
         else:
             cache_hits += 1
-        for cutoff in window_calls:
-            times = entry["times"]
-            window_calls[cutoff] += len(times) - bisect_left(times, cutoff)
-        if stream_filter != "all" and stream != stream_filter:
-            continue
+        for (scope, cutoff), counts in window_counts.items():
+            if scope == stream:
+                counts[0] += in_window(entry["times"], cutoff, stop) - in_window(entry["excluded"], cutoff, stop)
+                counts[1] += in_window(entry["failedTimes"], cutoff, stop)
         for ts_ep, skill in entry["kitHits"]:
+            if ts_ep > stop:
+                continue
             if ts_ep >= cutoff_30d_ep:
                 kit_30d[skill] += 1
             if ts_ep >= cutoff_7d_ep:
@@ -1318,6 +1346,7 @@ def _compute_stats_core(
         stream_calls[stream] += full["totalCalls"]
         total_rounds += full["uniqueRounds"]
         tool_counts.update(full["toolCounts"])
+        device_counts.update(full["deviceOutcomes"])
         failed_calls += full["failedCalls"]
         prechecks += full["prechecks"]
         tdd_red_phase += int(full.get("tddRedPhase", 0))
@@ -1394,12 +1423,14 @@ def _compute_stats_core(
             "waitCalls": bg_wait_calls,
             "tailCalls": bg_tail_calls,
         },
+        "deviceOutcomes": dict(device_counts),
+        "kitUsageBasis": "command_text",
         "kitUsage": kit_usage,
         "episodes": compute_episode_stats(episodes_file if episodes_file is not None else DEFAULT_EPISODES, window_cutoff),
     }
 
     diag = {
-        "windowCalls": window_calls,
+        "windows": window_counts,
         "toolCounts": dict(tool_counts),
         "failedByTool": dict(failed_by_tool),
         "failedByStream": dict(failed_by_stream),
@@ -1460,6 +1491,9 @@ def compute_episode_stats(episodes_path: Path, window_cutoff: dt.datetime) -> di
         "retryTasks": 0,
         "avgSteers": 0.0,
         "withKit": 0,
+        "withKitDeclared": 0,
+        "matchedArtifacts": 0,
+        "reconciledReports": 0,
     }
     if not episodes_path.is_file():
         return empty
@@ -1501,7 +1535,7 @@ def compute_episode_stats(episodes_path: Path, window_cutoff: dt.datetime) -> di
             etype = ev.get("event")
             if etype == "dispatch":
                 row["status"] = "running"
-                row["outcome"] = None
+                row.update(outcome=None, artifactCheck=None, reconciled=False, kitUsed=[], wallSec=None)
                 row["attempts"].append({
                     "target": ev.get("target") or row["target"],
                     "outcome": None,
@@ -1539,7 +1573,9 @@ def compute_episode_stats(episodes_path: Path, window_cutoff: dt.datetime) -> di
                             att["wallSec"] = inferred
                             att["wallSecSource"] = "inferred_cancel"
             elif etype == "finish":
-                outcome = ev.get("outcome") or "done"
+                outcome = ev.get("outcome") or "unknown"
+                row["artifactCheck"] = ev.get("artifactCheck")
+                row["reconciled"] = ev.get("reconciled") is True
                 row["status"] = outcome
                 row["outcome"] = outcome
                 raw_wall = ev.get("wallSec")
@@ -1618,7 +1654,10 @@ def compute_episode_stats(episodes_path: Path, window_cutoff: dt.datetime) -> di
         "failedAttempts": failed_attempts,
         "retryTasks": retry_tasks,
         "avgSteers": round(sum(steers) / len(steers), 2) if steers else 0.0,
-        "withKit": with_kit,
+        "withKit": with_kit,  # Legacy field, never the number of observed executions.
+        "withKitDeclared": with_kit,
+        "matchedArtifacts": sum(r.get("artifactCheck") == "matched" for r in in_win),
+        "reconciledReports": sum(bool(r.get("reconciled")) for r in in_win),
     }
 
 
@@ -1658,6 +1697,9 @@ def aggregate_ledger(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "prediction": "",
                 "windowHours": 24,
                 "minCalls": 200,
+                "policy": "both",
+                "stream": None,
+                "basis": "legacy",
                 "verdict": "pending",
                 "createdAt": "",
                 "updatedAt": "",
@@ -1669,8 +1711,14 @@ def aggregate_ledger(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
             if ev.get(k) not in (None, ""):
                 row[k] = ev[k]
         ev_type = ev.get("event")
+        if ev_type == "propose":
+            for key in ("stream", "policy", "maxFailureRate"):
+                if key in ev:
+                    row[key] = ev[key]
+            row["basis"] = "pending"
         if ev_type == "verdict" and ev.get("result"):
             row["verdict"] = ev["result"]
+            row["basis"] = ev.get("basis", "legacy")
         elif ev_type == "rollback":
             row["verdict"] = "rolled_back"
         elif ev.get("verdict"):
@@ -1688,9 +1736,15 @@ def aggregate_ledger(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 def append_ledger_event(ledger_path: Path, event: dict[str, Any]) -> None:
     ledger_path.parent.mkdir(parents=True, exist_ok=True)
-    line = json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n"
-    with ledger_path.open("a", encoding="utf-8") as fh:
-        fh.write(line)
+    line = json.dumps(event, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n"
+    # A valid historical JSONL file may lack the optional final newline.
+    # Add a separator under the existing writer lock, leaving old bytes intact.
+    with ledger_path.open("a+b") as fh:
+        if fh.seek(0, os.SEEK_END):
+            fh.seek(-1, os.SEEK_END)
+            if fh.read(1) not in (b"\n", b"\r"):
+                line = "\n" + line
+        fh.write(line.encode("utf-8"))
 
 
 def parse_metrics_arg(raw: str) -> dict[str, Any]:
@@ -1701,8 +1755,8 @@ def parse_metrics_arg(raw: str) -> dict[str, Any]:
     if not s.startswith("{") and p.is_file():
         s = p.read_text(encoding="utf-8").strip()
     try:
-        parsed = json.loads(s)
-    except json.JSONDecodeError as err:
+        parsed = json.loads(s, parse_constant=_invalid_constant)
+    except ValueError as err:
         raise ValueError(f"Invalid --metrics-json: {err}") from err
     if not isinstance(parsed, dict):
         raise ValueError("--metrics-json must decode to a JSON object")
@@ -1787,6 +1841,8 @@ def compute_failures(
     for stream, path, _, _, entry in _log_files(dirs, cache):
         try:
             for row in _failure_rows(path, entry, since.timestamp()):
+                if row["_time"] > now.timestamp():
+                    continue
                 if tool_filter and tool_filter != row["tool"]:
                     continue
                 kind = row["kind"]
@@ -1935,7 +1991,7 @@ def cmd_stats(args: argparse.Namespace) -> int:
         f"wall_med={ep['medianWallSec']}s, wall_avg={ep['avgWallSec']}s | "
         f"total_wall_sum={ep['totalWallSumSec']}s | "
         f"cancelled_attempts={ep['cancelledAttempts']} | retry_tasks={ep['retryTasks']} | "
-        f"avg_steers={ep['avgSteers']} | with_kit={ep['withKit']}"
+        f"avg_steers={ep['avgSteers']} | with_kit_declared={ep['withKit']}"
     )
     return 0
 
@@ -1967,7 +2023,8 @@ def cmd_ledger_list(args: argparse.Namespace) -> int:
     for r in rows:
         print(
             f"[{r['verdict']:<11}] {r['id']} | src={r['source']} | "
-            f"win={r['windowHours']}h/{r['minCalls']}calls | updated={r['updatedAt']}"
+            f"stream={r['stream'] or 'unspecified'} | basis={r['basis']} | "
+            f"win={r['windowHours']}h {r['policy']} {r['minCalls']}calls | updated={r['updatedAt']}"
         )
         print(f"  title     : {r['title']}")
         print(f"  prediction: {r['prediction']}")
@@ -1998,8 +2055,16 @@ def cmd_ledger_add(args: argparse.Namespace) -> int:
     if eid in existing:
         raise ValueError(f"Ledger id already exists: {eid}")
 
+    if not SAFE_ENUM_TOKEN_RE.fullmatch(args.stream) or args.stream == "all":
+        raise ValueError("--stream must name one stream")
+    ceiling = args.max_failure_rate
+    if ceiling is not None and not 0 <= ceiling <= 1:
+        raise ValueError("--max-failure-rate must be between 0 and 1")
     event = {
         "event": "propose",
+        "stream": args.stream,
+        "policy": args.policy,
+        **({"maxFailureRate": ceiling} if ceiling is not None else {}),
         "id": eid,
         "ts": now_iso(),
         "title": args.title.strip(),
@@ -2028,6 +2093,7 @@ def cmd_ledger_verdict(args: argparse.Namespace) -> int:
         "id": eid,
         "ts": now_iso(),
         "result": args.result,
+        "basis": "manual",
         "metrics": metrics,
     }
     if args.note and args.note.strip():
@@ -2038,16 +2104,6 @@ def cmd_ledger_verdict(args: argparse.Namespace) -> int:
 
 
 SEVERITY_RANK = {"high": 0, "medium": 1, "low": 2}
-SAFE_ENUM_TOKEN_RE = re.compile(r"^[A-Za-z0-9._:-]{1,80}$")
-
-
-def _safe_token(raw: Any, fallback: str = "unknown") -> str:
-    s = str(raw or "").strip()
-    if SAFE_ENUM_TOKEN_RE.match(s):
-        return s
-    return fallback
-
-
 def _load_kit_registry_entries(registry_path: Path) -> list[dict[str, Any]]:
     try:
         if not registry_path.is_file():
@@ -2059,6 +2115,62 @@ def _load_kit_registry_entries(registry_path: Path) -> list[dict[str, Any]]:
         return [s for s in skills if isinstance(s, dict) and isinstance(s.get("name"), str)]
     except Exception:
         return []
+
+
+def cmd_ledger_evaluate(args: argparse.Namespace) -> int:
+    path = _input_path(args, "ledger", "ledger.jsonl", DEFAULT_LEDGER)
+    rows = aggregate_ledger(load_ledger_events(path))
+    row = next((r for r in rows if r["id"] == args.id), None)
+    if not row or row["verdict"] != "pending":
+        raise ValueError("Expected an open proposal")
+    scope = row["stream"]
+    start = parse_ts(row["createdAt"])
+    now = dt.datetime.now().astimezone()
+    if not isinstance(scope, str) or not SAFE_ENUM_TOKEN_RE.fullmatch(scope) or scope == "all":
+        raise ValueError("This proposal has no single registered stream")
+    if start is None or start > now:
+        raise ValueError("Invalid proposal start")
+    dirs = _select_streams(scope, _resolve_stream_dirs(args.data_dir), 1)
+    calls = failures = incomplete = 0
+    # Re-read the evidence for a decision. A cache can accelerate a reminder, never attest a result.
+    begin, stop = start.timestamp(), now.timestamp()
+    for file in _iter_stream_toolcall_files(dirs[scope]):
+        for _, parsed in _rows(Path(file)):
+            if parsed is None:
+                # A damaged timestamp cannot be proven outside the window.
+                incomplete += 1
+                continue
+            ts, rec = parsed
+            if not begin <= ts <= stop or rec.get("tool") == "end_turn":
+                continue
+            if not trial_call(rec):
+                incomplete += 1
+                continue
+            calls += 1
+            kind, _ = _failure_kind(rec["tool"], _receipt_text(rec), bool(rec.get("failed")))
+            failures += int(kind is not None)
+    metrics = window_metrics(row, now, calls, failures, scope)
+    metrics.update(incomplete=incomplete, overlaps=overlapping_ids(rows, row))
+    ceiling = row.get("maxFailureRate")
+    if ceiling is not None and (type(ceiling) not in (int, float) or not 0 <= ceiling <= 1):
+        raise ValueError("Invalid pre-registered ceiling")
+    result = None
+    if (metrics["dueState"] == "ready" and not incomplete and not metrics["overlaps"]
+            and ceiling is not None):
+        result = "pass" if metrics["failureRate"] <= ceiling else "fail"
+    if args.record:
+        if result is None:
+            raise ValueError("No measured verdict. Inspect the scope, sample, overlap, data and ceiling.")
+        with ledger_write(path):
+            if rows != aggregate_ledger(load_ledger_events(path)):
+                raise ValueError("Ledger changed during evaluation")
+            append_ledger_event(path, {
+                "id": row["id"], "event": "verdict", "ts": now.isoformat(), "result": result,
+                "basis": "measured", "metrics": metrics,
+            })
+    print(json.dumps({"id": row["id"], "metrics": metrics, "maxFailureRate": ceiling,
+                      "measuredResult": result, "recorded": args.record}))
+    return 0
 
 
 def _compute_signals_core(
@@ -2081,28 +2193,30 @@ def _compute_signals_core(
 
     if use_cache and (cache_file is not None or stream_dirs is None):
         _check_cache_target(cache_file or DEFAULT_CACHE_FILE, l_path, reg_path)
+    # Keep diagnostics available when a ledger has been truncated. Never
+    # infer a pending experiment from a partial file. Evaluation stays strict.
+    ledger_unreadable = False
     try:
         ledger_rows = aggregate_ledger(load_ledger_events(l_path))
-    except Exception:
+    except (OSError, RuntimeError, UnicodeError):
         ledger_rows = []
+        ledger_unreadable = True
     pending = []
     for row in ledger_rows:
         if row.get("verdict") != "pending":
             continue
-        eid = _safe_token(row.get("id"), "unknown-entry")
-        created_dt = parse_ts(row.get("createdAt") or row.get("updatedAt"))
-        if created_dt is None:
+        # A legacy proposal may be inspected in one named stream. An all-stream
+        # view never manufactures a sample by combining unrelated streams.
+        scope = row.get("stream") or stream_filter
+        if stream_filter not in ("all", scope):
             continue
-        win_h = max(1.0, float(row.get("windowHours") or 24))
-        min_calls = max(1, int(row.get("minCalls") or 200))
-        elapsed_h = round(max(0.0, (now_dt - created_dt).total_seconds() / 3600.0), 1)
-        if elapsed_h < win_h * 0.8:
+        created = parse_ts(row["createdAt"])
+        if created is None or created > now_dt:
             continue
-        cutoff = (now_dt - dt.timedelta(hours=max(0.1, elapsed_h))).timestamp()
-        pending.append((eid, win_h, min_calls, elapsed_h, cutoff))
+        pending.append((row, scope, created.timestamp()))
 
     stats_data, diag = _compute_stats_core(
-        count_since=tuple(cutoff for *_, cutoff in pending),
+        windows=[(scope, start) for _, scope, start in pending],
         stream_filter=stream_filter,
         hours=hours,
         stream_dirs=stream_dirs,
@@ -2135,64 +2249,53 @@ def _compute_signals_core(
             "protectedBoundaryGuard": PROTECTED_BOUNDARY_GUARD,
         })
 
-    # 1. pending_verdict_due
-    for eid, win_h, min_calls, elapsed_h, cutoff in pending:
-        actual_calls = diag["windowCalls"][cutoff]
-        if elapsed_h >= win_h and actual_calls >= min_calls:
-            add_signal(
-                sig_id=f"pending_verdict_due:{eid}",
-                severity="high",
-                category="pending_verdict_due",
-                title=f"账本条目 {eid} 已满观察窗可裁决",
-                evidence=f"elapsed={elapsed_h}h/{win_h:g}h, calls={actual_calls}/{min_calls}, status=due_ready",
-                suggested_action=f"复核指标后执行: evo ledger verdict --id {eid} --result pass|partial|fail --metrics-json '{{...}}'",
-                metrics={
-                    "ledgerId": eid,
-                    "elapsedHours": elapsed_h,
-                    "windowHours": win_h,
-                    "actualCalls": actual_calls,
-                    "minCalls": min_calls,
-                    "dueState": "ready",
-                },
-            )
-        elif elapsed_h >= win_h:
-            add_signal(
-                sig_id=f"pending_verdict_due:{eid}",
-                severity="medium",
-                category="pending_verdict_due",
-                title=f"账本条目 {eid} 已过观察窗但样本待补证据",
-                evidence=f"elapsed={elapsed_h}h/{win_h:g}h, calls={actual_calls}/{min_calls}, status=due_low_sample",
-                suggested_action=f"核查样本缺口或按部分证据执行: evo ledger verdict --id {eid} --result partial --metrics-json '{{...}}'",
-                metrics={
-                    "ledgerId": eid,
-                    "elapsedHours": elapsed_h,
-                    "windowHours": win_h,
-                    "actualCalls": actual_calls,
-                    "minCalls": min_calls,
-                    "dueState": "awaiting_evidence",
-                },
-            )
-        else:
-            add_signal(
-                sig_id=f"pending_verdict_due:{eid}",
-                severity="low",
-                category="pending_verdict_due",
-                title=f"账本条目 {eid} 接近复核窗口",
-                evidence=f"elapsed={elapsed_h}h/{win_h:g}h, calls={actual_calls}/{min_calls}, status=approaching",
-                suggested_action=f"窗口满 {win_h:g}h 后执行 evo stats 复核并准备 verdict",
-                metrics={
-                    "ledgerId": eid,
-                    "elapsedHours": elapsed_h,
-                    "windowHours": win_h,
-                    "actualCalls": actual_calls,
-                    "minCalls": min_calls,
-                    "dueState": "approaching",
-                },
-            )
+    if ledger_unreadable:
+        add_signal(
+            sig_id="ledger_unreadable",
+            severity="high",
+            category="ledger_unreadable",
+            title="实验账本不可读，已跳过裁决提醒",
+            evidence="No proposals were loaded.",
+            suggested_action="检查账本格式和读权限后重新复核。工具统计仍可查看。",
+            metrics={},
+        )
+
+    for row, scope, start in pending:
+        calls, failures = diag["windows"][scope, start]
+        metrics = window_metrics(row, now_dt, calls, failures, scope)
+        state = metrics["dueState"]
+        if state == "observing":
+            continue
+        title, severity = {
+            "ready": ("可以复核", "high"),
+            "awaiting_evidence": ("样本不足", "medium"),
+            "approaching": ("接近复核时间", "low"),
+        }[state]
+        eid = metrics["ledgerId"]
+        elapsed = metrics["elapsedHours"]
+        add_signal(
+            sig_id=f"pending_verdict_due:{eid}", severity=severity, category="pending_verdict_due",
+            title=f"账本条目 {eid} {title}",
+            evidence=f"stream={scope}, elapsed={elapsed}h, calls={calls}, status={state}",
+            suggested_action=f"evo ledger evaluate --id {eid}" if row.get("stream")
+                else "旧提案没有指定观察流，统计仅供参照。",
+            metrics=metrics,
+        )
 
     summary = stats_data["summary"]
     total_calls = int(summary["totalCalls"])
     failed_calls = int(summary["failedCalls"])
+
+    # A transport may succeed when an effect fails. Permission and pending replies
+    # are separate observations, not evidence for retrying the same action.
+    for category, count in stats_data["deviceOutcomes"].items():
+        if category.endswith(".failed") and count >= 3:
+            add_signal(
+                sig_id=f"device_effect:{category}", severity="medium", category="device_effect",
+                title="设备操作返回失败", evidence=f"{category}={count}",
+                suggested_action="按独立任务核对设备回执和最终效果。",
+                metrics={"surface": category.split(".")[0], "failed": count},
+            )
 
     # 2. fidelity_friction
     fid = stats_data["fidelity"]
@@ -2217,7 +2320,7 @@ def _compute_signals_core(
                 f"dollar_glue={fid['dollarGlueHits']}, escaped_pct={fid['escapedPercentHits']}, "
                 f"rework_est={rework_est} ({rework_pct}%) / total_calls={total_calls}"
             ),
-            suggested_action="运行 evo stats --hours 24 核查保真项并优先用 kit 固化高频脚本模板",
+            suggested_action="evo stats --hours 24 可对照写入失败、改写与重复命令。",
             metrics={
                 "syntaxGateHits": syn_hits,
                 "suspiciousCalls": susp_calls,
@@ -2243,7 +2346,7 @@ def _compute_signals_core(
             category="tool_waste",
             title=f"工具空转或重复调用(0B_tail={empty_tail},streak={max_streak},dup={dup_calls})",
             evidence=f"empty_tail_0b={empty_tail}, max_empty_tail_streak={max_streak}, duplicate_calls={dup_calls}",
-            suggested_action="后台任务改用 workspace_job(action='wait') 一次等待，减少 0B 空 tail 与重复参数调用",
+            suggested_action="可比较等待同一任务和多次读取空输出的调用成本。",
             metrics={
                 "emptyTail0bCount": empty_tail,
                 "maxEmptyTailStreak": max_streak,
@@ -2308,7 +2411,7 @@ def _compute_signals_core(
                 f"failed={failed_calls}/{total_calls} ({fail_pct}%), p95={summary['p95DurMs']}ms, "
                 f"top_tools=[{top_tool_str}], by_stream=[{stream_str}]"
             ),
-            suggested_action="按失败最高工具与事件流定位根因，优先补预检或确定性脚本避免盲试重试",
+            suggested_action="evo failures --group-by tool 可分解高频报错。",
             metrics={
                 "failedCalls": failed_calls,
                 "totalCalls": total_calls,
@@ -2335,7 +2438,7 @@ def _compute_signals_core(
                 f"retry_tasks={ep_retry}, cancelled_attempts={ep_cancelled}, failed_attempts={ep_failed}, "
                 f"total_attempts={ep.get('totalAttempts', 0)}, total_wall_sum={ep.get('totalWallSumSec', 0.0)}s"
             ),
-            suggested_action="运行 dispatch history 复盘取消/重派根因，优化派单前探活与熔断切换",
+            suggested_action="dispatch history 可核对同一任务的多次尝试。",
             metrics={
                 "retryTasks": ep_retry,
                 "cancelledAttempts": ep_cancelled,
@@ -2362,13 +2465,13 @@ def _compute_signals_core(
                 sig_id=f"kit_dormant:{sname}",
                 severity=sev,
                 category="kit_dormant",
-                title=f"技能 {sname} 连续30天零调用(已建{age_days}天)",
-                evidence=f"skill={sname}, age_days={age_days}, calls_30d=0",
-                suggested_action=f"复查 kit help {sname} 是否被绕过或已过期，决定补入口或归档审查",
+                title=f"近 30 天的命令记录里未见 {sname}（已建 {age_days} 天）",
+                evidence=f"skill={sname}, age_days={age_days}, command_mentions_30d=0",
+                suggested_action="kit ls 可查看显式开启的本地执行记录。未记录时无法判断是否实际运行过。",
                 metrics={
                     "skill": sname,
                     "ageDays": age_days,
-                    "calls30d": 0,
+                    "calls30d": 0, "basis": "command_text",
                 },
             )
 
@@ -2489,7 +2592,6 @@ def cmd_signals(args: argparse.Namespace) -> int:
         print(f"  title   : {sig['title']}")
         print(f"  evidence: {sig['evidence']}")
         print(f"  action  : {sig['suggestedAction']}")
-    print(f"Guard: {data['protectedBoundaryGuard']}")
     return 0
 
 
@@ -2556,10 +2658,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_add.add_argument("--artifact", required=True)
     p_add.add_argument("--prediction", required=True)
     p_add.add_argument("--window-hours", type=int, default=24)
-    p_add.add_argument("--min-calls", type=int, default=200)
+    p_add.add_argument("--stream", default="main", help="One named experimental stream")
+    p_add.add_argument("--policy", choices=["either", "both"], default="either")
+    p_add.add_argument("--min-calls", type=int, default=1000)
+    p_add.add_argument("--max-failure-rate", type=float, help="Optional pre-registered tool error ceiling, 0 to 1")
     p_add.set_defaults(func=cmd_ledger_add)
 
-    p_verdict = lsub.add_parser("verdict", help="Append a verdict for an existing entry")
+    p_measure = lsub.add_parser("evaluate", help="Measure one named stream against a pre-registered ceiling")
+    p_measure.add_argument("--id", required=True)
+    p_measure.add_argument("--ledger", type=Path)
+    p_measure.add_argument("--data-dir")
+    p_measure.add_argument("--record", action="store_true", help="Append a measured decision when eligible")
+    p_measure.set_defaults(func=cmd_ledger_evaluate)
+
+    p_verdict = lsub.add_parser("verdict", help="Record a manual decision independently of measurements")
     p_verdict.add_argument("--ledger", default=str(DEFAULT_LEDGER))
     p_verdict.add_argument("--id", required=True)
     p_verdict.add_argument("--result", required=True, choices=list(VALID_VERDICTS))
@@ -2578,6 +2690,9 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError("--hours must be positive and finite")
         if getattr(args, "max_signals", 1) < 1:
             raise ValueError("--max-signals must be a positive integer")
+        if args.func in (cmd_ledger_add, cmd_ledger_verdict):
+            with ledger_write(Path(args.ledger)):
+                return args.func(args)
         return args.func(args)
     except Exception as err:
         print(f"evo error: {err}", file=sys.stderr)

@@ -18,6 +18,7 @@ test('artifact-gate: valid files and non-empty dir pass on done', () => {
     const res = verifyReportArtifacts([f, d], { status: 'done', verifyArtifacts: true });
     assert.equal(res.ok, true);
     assert.equal(res.skipped, false);
+    assert.deepEqual(res.artifactCheck, { declared: 2, checked: 2, verification: 'local_nonempty' });
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -56,6 +57,7 @@ test('artifact-gate: non-local refs ignored alongside real file', () => {
       { status: 'done' },
     );
     assert.equal(res.ok, true);
+    assert.deepEqual(res.artifactCheck, { declared: 5, checked: 1, verification: 'partial' });
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -65,6 +67,7 @@ test('artifact-gate: non-done statuses and verifyArtifacts=false do not block', 
   for (const st of ['progress', 'need_decision', 'blocked', 'failed']) {
     const res = verifyReportArtifacts(['/tmp/missing-gate'], { status: st });
     assert.equal(res.skipped, true);
+    assert.equal(res.artifactCheck.verification, 'not_requested');
   }
   const off = verifyReportArtifacts(['/tmp/missing-gate'], { status: 'done', verifyArtifacts: false });
   assert.equal(off.skipped, true);
@@ -89,7 +92,7 @@ function makeTempDir() {
   return dir;
 }
 
-async function startMockMainBrain() {
+async function startMockMainBrain(reply) {
   const received = [];
   const server = createServer(async (req, res) => {
     const chunks = [];
@@ -102,7 +105,7 @@ async function startMockMainBrain() {
     }
     received.push(body);
     res.writeHead(201, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ id: body?.id, state: 'accepted', server_seq: received.length }));
+    res.end(JSON.stringify(reply ?? { id: body?.id, state: 'accepted', server_seq: received.length }));
   });
   await new Promise((resolveListen) => server.listen(0, '127.0.0.1', resolveListen));
   cleanup.push(() => new Promise((resolveClose) => {
@@ -178,6 +181,8 @@ describe('artifact-gate E2E via PeerStreamWorld', () => {
     assert.equal(p1.ok, false);
     assert.equal(p1.error, 'ARTIFACT_VERIFICATION_FAILED');
     assert.deepEqual(p1.missing, [targetFile]);
+    assert.equal(p1.phase, 'blocked');
+    assert.equal(p1.outcome, 'rejected');
     assert.equal(brain.received.length, 0, 'blocked done must send 0 callbacks');
 
     const statusAfterBlock = await getStatus(world, inboundToken);
@@ -200,6 +205,10 @@ describe('artifact-gate E2E via PeerStreamWorld', () => {
     assert.equal(p2.ok, true);
     assert.equal(p2.status, 'done');
     assert.equal(p2.seq, 1);
+    assert.equal(p2.phase, 'accepted');
+    assert.equal(p2.outcome, 'pending');
+    assert.deepEqual(p2.artifactCheck, { declared: 1, checked: 1, verification: 'local_nonempty' });
+    assert.match(brain.received[0].text, /artifactCheck: local_nonempty [(]1[/]1[)]/);
     assert.equal(p2.reportSeq, 1);
     assert.equal(brain.received.length, 1);
 
@@ -269,6 +278,9 @@ describe('artifact-gate E2E via PeerStreamWorld', () => {
     const p1 = JSON.parse(r1);
     assert.equal(p1.ok, true);
     assert.equal(p1.status, 'done');
+    assert.equal(p1.artifactCheck.verification, 'disabled');
+    assert.equal(p1.outcome, 'pending');
+    assert.match(tool.parameters.properties.artifacts.description, /未启用/);
     assert.equal(p1.reportSeq, 1);
     assert.equal(brain.received.length, 1);
     assert.equal(world.store.state.tasks[taskId].status, 'done');
@@ -301,6 +313,15 @@ describe('artifact-gate E2E via PeerStreamWorld', () => {
     const r2 = JSON.parse(await tool.handler(args));
     assert.equal(r2.ok, true);
     assert.equal(r2.idempotent, true);
+    assert.deepEqual(r2, { ...r1, idempotent: true });
+
+    // Existing journals still replay, without inventing an artifact check.
+    const [committed] = Object.values(world.store.state.tasks[taskId].committedReports);
+    for (const key of ['phase', 'outcome', 'artifactCheck']) delete committed.receipt[key];
+    const legacy = JSON.parse(await tool.handler(args));
+    assert.equal(legacy.phase, 'accepted');
+    assert.equal(legacy.outcome, 'pending');
+    assert.equal(legacy.artifactCheck, undefined);
     assert.equal(r2.reportSeq, 1);
     assert.equal(brain.received.length, 1);
   });
@@ -359,4 +380,36 @@ test('artifact-gate E2E: rejection returns nextReportSeq, keeps reportSeq unadva
   assert.equal(world.store.state.tasks[taskId].lastReportSeq, 1);
 });
 
+});
+
+test('done with no files or only references is accepted without invented verification', async () => {
+  const inboundToken = 'demo-inbound';
+  const brain = await startMockMainBrain();
+  const { world } = await startWorld({ callbackUrl: brain.url, inboundToken });
+  const [tool] = world.tools();
+  for (const [verification, artifacts] of [['none', []], ['references', ['note:example', 'relative.txt']]]) {
+    const taskId = 'evidence-' + verification;
+    await dispatchTask(world, inboundToken, taskId);
+    const res = JSON.parse(await tool.handler({ taskId, status: 'done', summary: 'done', artifacts }));
+    assert.deepEqual(res.artifactCheck, { declared: artifacts.length, checked: 0, verification });
+    assert.equal(res.phase, 'accepted');
+    assert.equal(res.outcome, 'pending');
+  }
+});
+
+test('a rejected callback inside a 2xx response cannot close the task', async () => {
+  const inboundToken = 'demo-inbound';
+  const brain = await startMockMainBrain({ ok: false, error: 'DECLINED' });
+  const { world } = await startWorld({ callbackUrl: brain.url, inboundToken });
+  const taskId = 'callback-declined';
+  await dispatchTask(world, inboundToken, taskId);
+  const [tool] = world.tools();
+  const result = await tool.handler({ taskId, status: 'done', summary: 'done' });
+  assert.equal(result.failed, true);
+  const payload = JSON.parse(result.text);
+  assert.equal(payload.status, 201);
+  assert.equal(payload.phase, 'blocked');
+  assert.equal(payload.outcome, 'rejected');
+  assert.equal(payload.error, 'DECLINED');
+  assert.equal(world.store.activeTask().taskId, taskId);
 });

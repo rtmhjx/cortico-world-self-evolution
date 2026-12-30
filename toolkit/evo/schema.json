@@ -58,6 +58,20 @@
     },
     "note": {
       "type": "string"
+    },
+    "stream": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9._:-]{1,80}$",
+      "not": {"const": "all"}
+    },
+    "policy": {
+      "enum": ["either", "both"]
+    },
+    "basis": {
+      "enum": ["manual", "measured"]
+    },
+    "maxFailureRate": {
+      "type": "number", "minimum": 0, "maximum": 1
     }
   }
 }

@@ -105,9 +105,9 @@ test('3-part mount receipt assembly injects Experience Card and strictly respect
   assert.match(normal.text, /\[World ENV_PROMPT\]/);
   assert.match(normal.text, /\[Sub-Tools & 1-Shot Example\]/);
   assert.match(normal.text, /search_web\(query!:string/);
-  assert.match(normal.text, /1-shot:/);
+  assert.match(normal.text, /1-shot: world_operator.*"action":"exec"/);
   assert.match(normal.text, /\[Experience Card\]/);
-  assert.match(normal.text, /Do NOT:/);
+  assert.match(normal.text, /Pitfall:/);
 
   // Oversized ENV_PROMPT (4000 chars) gets trimmed while protecting signatures & card under maxChars: 900
   const budgeted = assembleMountReceipt({

@@ -151,6 +151,8 @@ describe('callback timeout default + same-reportSeq idempotent retry', () => {
     const p1 = JSON.parse(r1.text);
     assert.equal(p1.error, 'CALLBACK_TIMEOUT');
     assert.equal(p1.retryable, true);
+    assert.equal(p1.phase, 'unknown');
+    assert.equal(p1.outcome, 'unknown');
     assert.equal(p1.retryReportSeq, 1);
 
     const r2 = await tool.handler(args);

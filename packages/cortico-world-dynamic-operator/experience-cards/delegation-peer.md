@@ -3,25 +3,21 @@ worldId: delegation-peer
 title: Peer Delegation & Handoff
 ---
 ## When to Use
-Subtask dispatch (`dispatch`/`steer`/`cancel`) and worker callbacks (`peer_report`).
+A dispatch, steer, cancellation or peer report.
 
 ## Anti-Patterns
-- Never dispatch blindly; `502`/`504` drops waste minutes with zero output.
-- Never call `peer_report` after `cancel`/`STALE_EPOCH`, or reuse callback IDs.
-- Never burn the last hop debugging; save partial files and hand off cleanly.
-- Never retry identical prompts on a failing worker; failover target.
+- A late report can refer to a previous assignment.
+- A timeout leaves delivery unknown.
 
 ## Pre-Flight Checks
-- Check `/v1/status` IDLE + `/api/status` ready and `--probe-llm` first.
-- On boot, digest `unreadSteers`, `epoch`, and `taskId`.
+- Task ID, assignment revision, epoch, hop and next report sequence in the event.
 
 ## Golden Recipe
-Bad: blind `dispatch` | Good: `dispatch status && dispatch send --to worker-a --task <id> --brief ./BRIEF.md --probe-llm` -> `peer_report({ status: "done" })`
+`progress` with `awaitingAsync=true` suspends idle reminders while a background task runs. Replaying the same report with the same sequence is idempotent after commit.
 
 ## Exit Rule
-Halt on `cancel`/`STALE_EPOCH`; send `progress(awaitingAsync=true)` while waiting, `done`/`failed` at end.
+`done` is the worker's statement. `accepted` confirms receipt. Artifact checks cover local existence and size.
 
 ## Error Hints
-- `ERR_UPSTREAM_502_504`: Cancel stalled attempt, keep artifacts, failover worker.
-- `TASK_TERMINAL_CANCELLED`: Stop immediately; skip `peer_report`.
-- `ID_PAYLOAD_CONFLICT`: Scope IDs by `epoch` and `seq`.
+- `STALE_EPOCH`: The assignment changed.
+- `CALLBACK_TIMEOUT`: The receiver may already have recorded that report.

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
+import { formatHop } from './protocol.mjs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -15,7 +16,7 @@ const DEFAULT_STALE_WARN_SEC = 3600;
 const DEFAULT_STALE_CRIT_SEC = 86400;
 const TERMINAL_STATUSES = new Set(['done', 'failed', 'cancelled', 'blocked']);
 const BOOLEAN_FLAGS = new Set(['compact', 'help', 'h', 'all', 'awaiting-async']);
-const USAGE_TEXT = 'Usage: peer-cli.mjs <status|peers|dispatch|steer|cancel|wait|report> [--worker ALIAS] [--workers-file FILE] [--all] [--compact] [--stale-warn-sec SEC] [--stale-crit-sec SEC] [--task-id ID] [--text TEXT | --text-file FILE] [--goal TEXT] [--acceptance ITEM] [--expected-epoch N|auto] [--expected-rev N] [--assignment-rev N] [--epoch N] [--hop N] [--max-hops N] [--report-seq N] [--status STATUS] [--summary TEXT] [--ref REF] [--workdir DIR] [--timeout SEC] [--poll-ms MS] [--url URL] [--token-file FILE] [--env-file FILE]';
+const USAGE_TEXT = 'Usage: peer-cli.mjs <status|peers|dispatch|steer|revise|cancel|wait|report> [--worker ALIAS] [--workers-file FILE] [--all] [--compact] [--stale-warn-sec SEC] [--stale-crit-sec SEC] [--task-id ID] [--text TEXT | --text-file FILE] [--goal TEXT] [--acceptance ITEM] [--expected-epoch N|auto] [--expected-rev N] [--expected-report-seq N] [--assignment-rev N] [--epoch N] [--hop N] [--max-hops N] [--report-seq N] [--status STATUS] [--summary TEXT] [--ref REF] [--workdir DIR] [--timeout SEC] [--poll-ms MS] [--url URL] [--token-file FILE] [--env-file FILE]';
 function cliError(code, message) {
   return Object.assign(new Error(message), { code });
 }
@@ -321,11 +322,13 @@ export function formatCompactStatus(data, heartbeatOpts = undefined) {
   let status = baseStatus;
   if (data.needsContinue) {
     status = `${baseStatus}(needs_continue)`;
+  } else if (baseStatus === 'running' && (data.awaitingDecision || active?.awaitingDecision)) {
+    status = 'running(need_decision)';
   } else if (baseStatus === 'running' && (data.awaitingAsync || active?.awaitingAsync)) {
     status = 'running(awaiting_async)';
   }
   const phase = data.runPhase?.state || 'unknown';
-  const hop = active ? `${active.hop}/${active.maxHops}` : '-';
+  const hop = active ? formatHop(active.hop, active.maxHops) : '-';
   const epoch = data.epoch ?? 0;
   const assignmentRev = active?.assignmentRev ?? data.assignmentRev ?? 0;
   const lastReportSeq = active?.lastReportSeq ?? data.lastReportSeq ?? 0;
@@ -364,7 +367,7 @@ function formatCompactAction(data) {
   const taskId = task.taskId || 'unknown';
   const status = task.status || 'unknown';
   const epoch = task.epoch ?? data.epoch ?? 0;
-  const hop = task.hop !== undefined && task.maxHops !== undefined ? `${task.hop}/${task.maxHops}` : '-';
+  const hop = task.hop !== undefined && task.maxHops !== undefined ? formatHop(task.hop, task.maxHops) : '-';
   const trigger = data.trigger ?? 'none';
   const alreadyTerminal = Boolean(data.alreadyTerminal);
   return `ok=${Boolean(data.ok)} task=${taskId} status=${status} epoch=${epoch} hop=${hop} trigger=${trigger} alreadyTerminal=${alreadyTerminal}`;
@@ -400,7 +403,7 @@ async function resolveAutoExpectedEpoch({ command, taskId, baseUrl, token, timeo
     throw cliError(data?.error || 'STATUS_FAILED', data?.message || `Failed to fetch status (HTTP ${res.status})`);
   }
   const active = data.activeTask ?? null;
-  if (command === 'dispatch') {
+  if (command === 'dispatch' || command === 'revise') {
     if (active !== null) {
       throw cliError('WORKER_BUSY', `Worker is busy running task ${active.taskId || data.activeTaskId || 'unknown'} (status=${active.status || 'running'})`);
     }
@@ -431,7 +434,7 @@ export async function runCli(argv, { env = process.env, stdout = process.stdout,
       writeLine(stdout, USAGE_TEXT);
       return 0;
     }
-    if (!command || !['status', 'peers', 'dispatch', 'steer', 'cancel', 'wait', 'report'].includes(command)) {
+    if (!command || !['status', 'peers', 'dispatch', 'steer', 'revise', 'cancel', 'wait', 'report'].includes(command)) {
       throw cliError('USAGE', USAGE_TEXT);
     }
 
@@ -483,6 +486,10 @@ export async function runCli(argv, { env = process.env, stdout = process.stdout,
       }
       const deadline = Date.now() + Math.round(timeoutSec * 1000);
       let targetId = opts['task-id'] || opts.task || positionals[0] || '';
+      // Pin the wait to the submitted assignment or the first status sample.
+      // A later revision may finish under the same taskId.
+      let epoch = opts['expected-epoch'] === 'auto' ? undefined : readOptionalInt(opts['expected-epoch'], 'expected-epoch');
+      let rev = readOptionalInt(opts['expected-rev'] ?? opts['expected-assignment-rev'], 'expected-rev');
       const statusUrl = new URL('/v1/status', baseUrl);
 
       while (true) {
@@ -507,6 +514,23 @@ export async function runCli(argv, { env = process.env, stdout = process.stdout,
         if (!task) {
           writeOut(stderr, { ok: false, error: 'TASK_NOT_FOUND', taskId: targetId, message: `Task not found: ${targetId}` });
           return 1;
+        }
+        epoch ??= task.epoch;
+        rev ??= task.assignmentRev;
+        if (epoch !== task.epoch || (rev !== task.assignmentRev && task.status !== 'cancelled')) {
+          writeOut(stderr, {
+            ok: false, error: epoch !== task.epoch ? 'STALE_EPOCH' : 'STALE_ASSIGNMENT_REV',
+            taskId: targetId, epoch: task.epoch, assignmentRev: task.assignmentRev,
+          });
+          return 1;
+        }
+        if (task.status === 'running' && task.awaitingDecision) {
+          writeOut(stdout, {
+            ok: true, reason: 'need_decision', taskId: task.taskId, status: task.status,
+            assignmentRev: task.assignmentRev, epoch: task.epoch, hop: task.hop,
+            lastReportSeq: task.lastReportSeq, needsContinue: false, task,
+          });
+          return 0;
         }
         if (TERMINAL_STATUSES.has(task.status)) {
           writeOut(stdout, {
@@ -571,7 +595,7 @@ export async function runCli(argv, { env = process.env, stdout = process.stdout,
     let path = '/v1/status';
     let body;
 
-    if (command === 'dispatch' || command === 'steer') {
+    if (command === 'dispatch' || command === 'steer' || command === 'revise') {
       method = 'POST';
       path = '/v1/tasks';
       if (opts['text-file'] !== undefined && opts.text !== undefined) {
@@ -598,6 +622,7 @@ export async function runCli(argv, { env = process.env, stdout = process.stdout,
         ...(maxHops !== undefined ? { maxHops } : {}),
         ...(expectedEpoch !== undefined ? { expectedEpoch } : {}),
         ...(expectedAssignmentRev !== undefined ? { expectedAssignmentRev } : {}),
+        expectedReportSeq: readOptionalInt(opts['expected-report-seq'], 'expected-report-seq'),
         ...(opts.goal !== undefined ? { goal: opts.goal } : {}),
         ...(opts.acceptance.length ? { acceptance: opts.acceptance } : {}),
         ...(opts.refs.length ? { refs: opts.refs } : {}),
@@ -619,6 +644,7 @@ export async function runCli(argv, { env = process.env, stdout = process.stdout,
         ...(taskId ? { taskId } : {}),
         ...(expectedEpoch !== undefined ? { expectedEpoch } : {}),
         ...(expectedAssignmentRev !== undefined ? { expectedAssignmentRev } : {}),
+        expectedReportSeq: readOptionalInt(opts['expected-report-seq'], 'expected-report-seq'),
         ...(text ? { text } : {}),
       };
     } else if (command === 'report') {
@@ -658,14 +684,14 @@ export async function runCli(argv, { env = process.env, stdout = process.stdout,
       writeLine(stdout, formatCompactStatus(data, heartbeatOpts));
       return 0;
     }
-    if ((command === 'dispatch' || command === 'steer' || command === 'cancel') && opts.compact) {
+    if ((command === 'dispatch' || command === 'steer' || command === 'revise' || command === 'cancel') && opts.compact) {
       writeLine(stdout, formatCompactAction(data));
       return 0;
     }
     if (command === 'report' && opts.compact) {
       writeLine(
         stdout,
-        `ok=${Boolean(data.ok)} idempotent=${Boolean(data.idempotent)} task=${data.taskId || 'unknown'} status=${data.status || 'unknown'} assignmentRev=${data.assignmentRev ?? 0} epoch=${data.epoch ?? 0} hop=${data.hop ?? 0} reportSeq=${data.reportSeq ?? data.seq ?? 0}`,
+        `ok=${Boolean(data.ok)} idempotent=${Boolean(data.idempotent)} task=${data.taskId || 'unknown'} status=${data.status || 'unknown'} assignmentRev=${data.assignmentRev ?? 0} epoch=${data.epoch ?? 0} hop=${data.hop ?? 0} reportSeq=${data.reportSeq ?? data.seq ?? 0} phase=${data.phase ?? 'unknown'} outcome=${data.outcome ?? 'unknown'}`,
       );
       return 0;
     }

@@ -201,7 +201,8 @@ class TelemetryTest(unittest.TestCase):
                 mock.patch.object(evo, "iter_toolcalls_single_file", wraps=evo.iter_toolcalls_single_file) as scan:
             cold = self.cli(*opts, "--json")
             self.assertEqual(core.call_count, 1)
-            self.assertEqual(scan.call_count, 2)
+            # A filtered reminder does not scan an unrelated stream.
+            self.assertEqual(scan.call_count, 1)
         self.assertEqual(json.loads(cold)["calls"], 6)
         self.assertEqual(json.loads(cold)["evidence"]["failure"], 4)
         self.assertEqual(cold, self.cli(*opts, "--json", "--no-cache"))
@@ -213,7 +214,7 @@ class TelemetryTest(unittest.TestCase):
         self.assertEqual(sig, evo.compute_signals(**sig_opts, use_cache=False))
         windows = {s["metrics"]["ledgerId"]: s["metrics"]["actualCalls"]
                    for s in sig["signals"] if s["category"] == "pending_verdict_due"}
-        self.assertEqual(windows, {"item-5": 6, "item-36": 10})
+        self.assertEqual(windows, {"item-5": 5, "item-36": 7})
 
     def test_brief_repeated_codes_reset_and_snapshot_input(self):
         self.write(self.log, [self.row(i, "RUN exit=3") for i in (7, 6, 5, 4)]

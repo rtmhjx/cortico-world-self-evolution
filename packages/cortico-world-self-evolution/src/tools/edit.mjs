@@ -53,17 +53,34 @@ function receiptBackupLine(critical, displayPath, preimage) {
   return preimage?.id ? `preimage: id=${preimage.id} (wse undo ${preimage.id})` : null;
 }
 
+/** Resolve the operation once, before taking the path lock. Old callers
+ * use append. Contradictory instructions have no unambiguous write intent. */
+function isAppend({ mode, append }) {
+  if (append !== undefined && typeof append !== 'boolean') throw new TypeError('append must be a boolean');
+  if (mode === undefined) return append ?? false;
+  if (mode !== 'append' && mode !== 'replace') throw new TypeError('mode must be append or replace');
+  if (append !== undefined && (mode === 'append') !== append) {
+    throw new TypeError('WORKSPACE_MODE_CONFLICT: mode and append disagree');
+  }
+  return mode === 'append';
+}
+
 /** Create or atomically replace/append a file, run syntax check, and flag critical paths. */
 export async function workspaceWrite(args = {}, ctx = {}) {
   assertCleanTransport(ctx);
   const signal = ctx?.signal;
   signal?.throwIfAborted();
 
-  const { path, text, append = false, exec, executable, overwrite, version } = args;
+  const { path, text = args.content, exec, executable, overwrite, version } = args;
   const targetPath = resolvePath(ctx?.rootDir, path);
   const displayPath = path.trim();
-  if (typeof text !== 'string') throw new TypeError('text must be a string');
-  if (typeof append !== 'boolean') throw new TypeError('append must be a boolean');
+  if (args.text !== undefined && args.content !== undefined) throw new TypeError('pass either text or content');
+  if (typeof text !== 'string') {
+    const alias = ['body', 'code', 'data', 'newText', 'value', 'contents', 'fileContent', 'payload'].find(k => args[k] !== undefined);
+    const tip = alias ? 'rename "' + alias + '" to "text"' : 'expected { path, text: "..." }';
+    throw new TypeError('text must be a string. ' + tip);
+  }
+  const append = isAppend(args);
   if (exec !== undefined && typeof exec !== 'boolean') throw new TypeError('exec must be a boolean');
   if (executable !== undefined && typeof executable !== 'boolean') throw new TypeError('executable must be a boolean');
   if (overwrite !== undefined && typeof overwrite !== 'boolean') throw new TypeError('overwrite must be a boolean');

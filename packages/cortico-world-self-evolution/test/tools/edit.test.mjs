@@ -17,6 +17,42 @@ async function makeCtx(t) {
   return { rootDir, stateDir };
 }
 
+test('legacy callers can supply content alone without shadowing the declared text', async t => {
+  const ctx = await makeCtx(t);
+  const path = 'notes.txt';
+  await workspaceWrite({ path, content: '甲' }, ctx);
+  await workspaceWrite({ path, content: '乙', mode: 'append' }, ctx);
+  const before = await readJournal(ctx.stateDir);
+  for (const args of [{ text: '', content: '丙' }, { text: '丁', content: '' }]) {
+    await assert.rejects(workspaceWrite({ path, ...args }, ctx), /either text or content/);
+  }
+  assert.equal(await readFile(join(ctx.rootDir, path), 'utf8'), '甲乙');
+  assert.deepEqual(await readJournal(ctx.stateDir), before);
+});
+
+test('named writes preserve original bytes when appending and reject disputed intent before any mutation', async t => {
+  const ctx = await makeCtx(t);
+  const path = 'log.md';
+  const file = join(ctx.rootDir, path);
+  const write = (text, args) => workspaceWrite({ path, text, ...args }, ctx);
+  const original = '第一行\r\n🙂\r\n';
+  await write(original, { mode: 'replace' });
+  assert.match(await write('校验完成\n', { mode: 'append' }), /\bappended\b/);
+  assert.deepEqual(await readFile(file), Buffer.from(original + '校验完成\n'));
+  const before = await readJournal(ctx.stateDir);
+  for (const args of [{ mode: 'append', append: false }, { mode: 'replace', append: true },
+    { mode: 'add' }, { mode: null }, { mode: 'append', append: 'yes' }]) {
+    await assert.rejects(write('wrong', args), /mode|append/);
+  }
+  assert.deepEqual(await readJournal(ctx.stateDir), before);
+  assert.equal(await readFile(file, 'utf8'), original + '校验完成\n');
+  await write('new', { mode: 'replace', append: false });
+  await write(' end', { append: true });
+  assert.equal(await readFile(file, 'utf8'), 'new end');
+  await write('single');
+  assert.equal(await readFile(file, 'utf8'), 'single');
+});
+
 test('workspaceWrite supports create/replace/append/exec, ignores legacy overwrite, runs syntax gate, and flags critical paths', async t => {
   const ctx = await makeCtx(t);
 

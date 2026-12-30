@@ -3,22 +3,20 @@
   "title": "Isolated Browser Session Operator",
   "whenToUse": "Dynamic JS-rendered pages or authenticated workflows that static HTTP fetch cannot read.",
   "antiPatterns": [
-    "NEVER attach to any host user browser debug port or reuse personal user-data-dir profiles; always use an isolated profile directory and dedicated port (e.g. 9351).",
-    "NEVER click raw coordinates or submit forms without inspecting the active page snapshot first.",
-    "NEVER leave a browser session mounted idle after finishing extraction."
+    "An isolated profile has separate cookies and session state.",
+    "Coordinates can change after navigation or a layout update."
   ],
   "preFlightChecks": [
-    "Confirm URL uses http:// or https:// before navigating.",
-    "Check session_status first if cookies or an existing isolated session are expected."
+    "Current session, active page and permissions."
   ],
-  "goldenRecipe": "mount(\"browser-session\") -> call(session_open, { url }) -> call(session_extract, {}) -> unmount(\"browser-session\")",
+  "goldenRecipe": "A persistent mount keeps a session available across session_open and session_extract.",
   "oneShot": {
     "tool": "session_status",
     "args": {}
   },
-  "exitRule": "Call world_operator({ action: \"unmount\", id: \"browser-session\" }) immediately after obtaining the result so the child browser process group is reclaimed.",
+  "exitRule": "Unmount releases one reference. Idle reclamation depends on the configured TTL and active leases.",
   "errorHints": {
-    "ERR_WORLD_START_TIMEOUT": "Browser startup exceeded startTimeoutMs; retry mount once or verify browser binary path in configuration.",
-    "ERR_WORLD_UNMOUNTING": "Previous browser instance is draining; wait briefly before mounting again."
+    "ERR_WORLD_START_TIMEOUT": "Browser startup exceeded startTimeoutMs.",
+    "ERR_WORLD_UNMOUNTING": "The previous browser instance is still draining."
   }
 }

@@ -131,7 +131,7 @@ test('workspaceSearch backgrounds after wait, writes the full result, wakes on c
   t.after(() => jobs.dispose({ cancelAll: true }));
 
   const bg = await workspaceSearch({ pattern: 'slow-result', wait: 0.02 }, { rootDir: root, rgBin: [process.execPath, slowRg], jobManager: jobs });
-  assert.match(bg, /^SEARCH bg id=\S+ \(running >20ms, path=\., will auto-wake on exit\)/);
+  assert.match(bg, /^SEARCH bg id=\S+ \(running >20ms, path=\., outcome=pending\)/);
   const id = bg.match(/^SEARCH bg id=(\S+)/)[1];
   const logPath = bg.match(/^log: (.+)$/m)[1];
   for (let i = 0; i < 150 && events.length === 0; i++) await sleep(20);

@@ -133,7 +133,7 @@ test('workspaceRun backgrounds after wait seconds and honors legacy aliases (wai
   }, ctx);
   const bgHead = bg.split('\n')[0];
   assert.ok(bgHead.length <= 160);
-  const m = bgHead.match(/^RUN bg id=(\S+) pid=(\d+) \(running >\d+(?:ms|s), will auto-wake on exit\)$/);
+  const m = bgHead.match(/^RUN bg id=(\S+) pid=(\d+) \(running >\d+(?:ms|s), outcome=pending\)$/);
   assert.ok(m, `unexpected bg header: ${bgHead}`);
   assert.match(bg, /^log: .+$/m);
 

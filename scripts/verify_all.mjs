@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * One-click repository verification runner for Cortico Self Evolution (Step 1 + Step 2).
+ * One-click repository verification runner for Cortico Self Evolution (Step 4).
  * Executes all package tests, manifest checks, npm pack dry-runs, toolkit tests,
  * Step 2 E2E integration tests, and the full-repo privacy/hygiene gate sequentially.
  */
@@ -36,11 +36,11 @@ const PACKAGES = [
     bin: { wse: 'bin/wse.mjs' }, extras: ['assets', 'bin', 'skills', 'CHANGELOG.md'],
   },
   {
-    id: 'peer_stream', minTests: 68, prepack: true,
+    id: 'peer_stream', minTests: 70, prepack: true,
     bin: { 'peer-cli': 'src/peer-cli.mjs' }, extras: ['deploy', 'assets', 'CHANGELOG.md'],
   },
   {
-    id: 'dynamic_operator', minTests: 24, prepack: true,
+    id: 'dynamic_operator', minTests: 27, prepack: true,
     extras: ['webui', 'dist', 'experience-cards', 'examples', 'scripts', 'CHANGELOG.md'],
   },
 ];
@@ -209,6 +209,13 @@ function main() {
       args: ['test'],
     },
     {
+      name: 'workspace_profile',
+      minTests: 6,
+      cwd: BUNDLE_DIR,
+      cmd: process.execPath,
+      args: ['--test', 'tests/workspace-profile.test.mjs'],
+    },
+    {
       name: 'e2e_step2_equalization',
       minTests: 3,
       cwd: BUNDLE_DIR,
@@ -302,7 +309,7 @@ function main() {
   const header = `${pad('CHECK', col1)} | ${pad('STATUS', col2)} | ${pad('TIME', col3)} | DETAIL`;
   const sep = `${'-'.repeat(col1)}-+-${'-'.repeat(col2)}-+-${'-'.repeat(col3)}-+----------------------------------------`;
 
-  console.log('=== Cortico Self Evolution (Step 1 + Step 2) Verification ===');
+  console.log('=== Cortico Self Evolution (Step 4) Verification ===');
   console.log(header);
   console.log(sep);
   for (const r of results) {

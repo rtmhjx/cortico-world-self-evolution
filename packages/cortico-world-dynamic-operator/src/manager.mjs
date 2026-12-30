@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto';
+import { BRIDGE_SPEC, bridgeReply, childStatus } from './bridge.mjs';
 import { DynamicWorldError, ERR, toStructuredError } from './errors.mjs';
 import {
   assembleMountReceipt,
+  formatExperienceCard,
   estimateTokens,
   normalizeExperienceCard,
   renderPromptTemplate,
@@ -225,12 +227,11 @@ export class DynamicWorldManager {
     if (factory.protected === true) {
       this.#protectedIds.add(factory.id);
     }
-    if (factory.experienceCard) {
-      this.#experienceCards.set(factory.id, normalizeExperienceCard(factory.experienceCard, factory.id));
-    }
+    // Factory guides shadow the package/user collection only while registered.
     const mounted = this.#mounted.get(factory.id);
     if (mounted && mounted.state === 'mounted') {
       mounted.factory = factory;
+      mounted.experienceCard = this.getExperienceCard(factory.id);
       mounted.defaultTtlMs = this.#factoryTtl(factory);
       if (!mounted.hasCallTtlOverride) {
         this.#armTtl(mounted, mounted.defaultTtlMs, { forceReset: true });
@@ -256,6 +257,10 @@ export class DynamicWorldManager {
   isProtected(id) {
     return this.#protectedIds.has(id) || this.#factories.get(id)?.protected === true;
   }
+
+  get catalogSize() { return this.#factories.size; }
+
+  catalogIds() { return this.#factories.keys(); }
 
   listCatalog() {
     return [...this.#factories.values()].map((f) => {
@@ -334,76 +339,65 @@ export class DynamicWorldManager {
 
   #armTtl(entry, ttlMs, { forceReset = false } = {}) {
     this.#clearTtlTimer(entry);
-    if (this.isProtected(entry.id)) {
+    entry.pendingTtlUnmount = false;
+    if (this.isProtected(entry.id) || !(ttlMs > 0)) {
       entry.ttlMs = null;
       entry.expiresAt = null;
       return;
     }
-    if (ttlMs === null || ttlMs === undefined || ttlMs <= 0) {
-      if (ttlMs === null) {
-        entry.ttlMs = null;
-        entry.expiresAt = null;
-      }
-      return;
-    }
     const now = this.#now();
-    const candidateDeadline = now + ttlMs;
-    if (!forceReset && entry.expiresAt !== null && entry.expiresAt > candidateDeadline && entry.ttlMs === ttlMs) {
-      // Keep further deadline
-    } else {
-      entry.ttlMs = ttlMs;
-      entry.expiresAt = candidateDeadline;
-    }
-    const delay = Math.max(0, entry.expiresAt - now);
+    const previous = !forceReset && entry.ttlMs === ttlMs ? entry.expiresAt : null;
+    entry.ttlMs = ttlMs;
+    entry.expiresAt = Math.max(now + ttlMs, previous ?? 0);
+    this.#scheduleCheck(entry, entry.expiresAt);
+  }
+
+  #scheduleCheck(entry, deadline) {
+    // Node clamps overflowing delays to 1 ms. Long leases use multiple
+    // waits while keeping their declared duration and absolute deadline.
+    const delay = Math.max(0, Math.min(deadline - this.#now(), 2_147_483_647));
     const timer = setTimeout(() => {
       if (entry.ttlTimer !== timer) return;
       entry.ttlTimer = null;
-      void this.#onTtlExpired(entry).catch(() => {});
+      void this.#checkExpiry(entry).catch(() => {});
     }, delay);
     timer.unref?.();
     entry.ttlTimer = timer;
   }
 
-  async #onTtlExpired(entry) {
-    if (this.#disposed || this.isProtected(entry.id)) return;
-    if (this.#mounted.get(entry.id) !== entry) return;
-    if (entry.state !== 'mounted') return;
-    if (entry.expiresAt !== null && this.#now() < entry.expiresAt) {
-      this.#armTtl(entry, entry.expiresAt - this.#now());
+  async #checkExpiry(entry, reason = 'ttl') {
+    // The timer, manual sweep and final active call share one expiry path.
+    // An intervening renewal changes the timer. A remount changes the entry.
+    const ticket = entry.ttlTimer;
+    const current = () => !this.#disposed && this.#mounted.get(entry.id) === entry &&
+      entry.state === 'mounted' && !this.isProtected(entry.id) && entry.ttlTimer === ticket;
+    if (!current()) return;
+    if (entry.expiresAt === null) return;
+    if (this.#now() < entry.expiresAt) {
+      if (!ticket) this.#scheduleCheck(entry, entry.expiresAt);
       return;
     }
-    if (entry.activeCalls > 0) {
-      entry.pendingTtlUnmount = true;
-      return;
-    }
-    const res = await this.unmount(entry.id, { releaseAll: true, reason: 'ttl' });
-    if (res.unmounted) {
-      this.#metrics.ttlReclaimedCount += 1;
-    }
+    return this.#queued(entry.id, async () => {
+      if (!current()) return;
+      if (entry.activeCalls > 0) {
+        entry.pendingTtlUnmount = true;
+        return { id: entry.id, unmounted: false, reason: 'deferred_active_calls' };
+      }
+      const result = await this.#unmountNow(entry.id, { releaseAll: true, reason });
+      if (result.unmounted) this.#metrics.ttlReclaimedCount += 1;
+      return result;
+    });
   }
 
   async sweepExpired() {
-    const now = this.#now();
-    const expiredIds = [];
-    for (const entry of this.#mounted.values()) {
-      if (this.isProtected(entry.id)) continue;
-      if (entry.state !== 'mounted') continue;
-      if (entry.expiresAt !== null && now >= entry.expiresAt) {
-        expiredIds.push(entry.id);
-      }
-    }
     const results = [];
-    for (const id of expiredIds) {
-      const entry = this.#mounted.get(id);
-      if (!entry) continue;
-      if (entry.activeCalls > 0) {
-        entry.pendingTtlUnmount = true;
-        results.push({ id, unmounted: false, reason: 'deferred_active_calls' });
+    for (const entry of [...this.#mounted.values()]) {
+      if (entry.state === 'unmounting') {
+        await this.#lifecycleQueues.get(entry.id);
         continue;
       }
-      const res = await this.unmount(id, { releaseAll: true, reason: 'ttl' });
-      if (res.unmounted) this.#metrics.ttlReclaimedCount += 1;
-      results.push(res);
+      const result = await this.#checkExpiry(entry);
+      if (result) results.push(result);
     }
     return results;
   }
@@ -541,7 +535,7 @@ export class DynamicWorldManager {
         }
         const ttlMs = extraOpts.ttlMs !== undefined
           ? extraOpts.ttlMs
-          : (targetEntry.defaultTtlMs ?? this.#factoryTtl(targetEntry.factory));
+          : (targetEntry.hasCallTtlOverride ? targetEntry.ttlMs : targetEntry.defaultTtlMs);
         this.#armTtl(targetEntry, ttlMs);
       }
     };
@@ -687,8 +681,8 @@ export class DynamicWorldManager {
     return this.#queued(id, () => this.#unmountNow(id, opts));
   }
 
-  async #unmountNow(id, opts) {
-    if (this.isProtected(id)) {
+  async #unmountNow(id, opts, ownerShutdown = false) {
+    if (!ownerShutdown && this.isProtected(id)) {
       throw new DynamicWorldError(
         ERR.PROTECTED_WORLD,
         `Refusing to unmount protected core world "${id}"`,
@@ -854,7 +848,7 @@ export class DynamicWorldManager {
       if (entry.state === 'mounted' && !entry.pendingTtlUnmount) {
         const resetTtl = opts.ttlMs !== undefined
           ? opts.ttlMs
-          : (entry.defaultTtlMs ?? this.#factoryTtl(entry.factory));
+          : (entry.hasCallTtlOverride ? entry.ttlMs : entry.defaultTtlMs);
         if (opts.ttlMs !== undefined) entry.hasCallTtlOverride = true;
         if (resetTtl) this.#armTtl(entry, resetTtl);
       }
@@ -867,9 +861,7 @@ export class DynamicWorldManager {
       }
       if (entry.activeCalls === 0 && entry.pendingTtlUnmount && entry.state === 'mounted') {
         entry.pendingTtlUnmount = false;
-        void this.unmount(entry.id, { releaseAll: true, reason: 'ttl-drained' }).then((res) => {
-          if (res.unmounted) this.#metrics.ttlReclaimedCount += 1;
-        }).catch(() => {});
+        void this.#checkExpiry(entry, 'ttl-drained').catch(() => {});
       }
     }
   }
@@ -879,14 +871,28 @@ export class DynamicWorldManager {
       throw new DynamicWorldError(ERR.INVALID_ARGS, 'exec requires a non-empty string tool name');
     }
     const mountReceipt = await this.mount(worldId, opts);
-    const mountedToolsSnapshot = this.getActiveToolSchemas();
-    const mountedPrefixSnapshot = this.systemPrefixSection();
+    // The bridge returns the receipt directly. Snapshots remain available
+    // to callers of the public manager API without rebuilding them per exec.
+    const snapshots = opts.snapshots === false ? {} : {
+      mountedToolsSnapshot: this.getActiveToolSchemas(),
+      mountedPrefixSnapshot: this.systemPrefixSection(),
+    };
     let result;
     let unmountRes = { id: worldId, unmounted: false };
     try {
+      if (this.#mounted.get(worldId)?.mountSeq !== mountReceipt.mountSeq) {
+        throw new DynamicWorldError(ERR.WORLD_NOT_MOUNTED, `Mount for "${worldId}" has ended`);
+      }
       result = await this.callTool(toolName, args, { ...opts, worldId });
     } finally {
-      unmountRes = await this.unmount(worldId, { reason: 'invokeOnce' }).catch((e) => ({
+      // A forced unload may be followed by a new instance with the same
+      // name before this call settles. Release only the generation we took.
+      unmountRes = await this.#queued(worldId, () => {
+        if (this.#mounted.get(worldId)?.mountSeq !== mountReceipt.mountSeq) {
+          return { id: worldId, unmounted: false, reason: 'superseded' };
+        }
+        return this.#unmountNow(worldId, { reason: 'invokeOnce' });
+      }).catch((e) => ({
         id: worldId,
         unmounted: false,
         stopError: e instanceof Error ? e.message : String(e),
@@ -894,8 +900,7 @@ export class DynamicWorldManager {
     }
     return {
       mountReceipt,
-      mountedToolsSnapshot,
-      mountedPrefixSnapshot,
+      ...snapshots,
       result,
       autoUnmounted: unmountRes.unmounted === true,
       unmountResult: unmountRes,
@@ -904,44 +909,44 @@ export class DynamicWorldManager {
 
   createOperatorBridgeTool(specOverride = {}, bundledExperienceCards = [], hooks = {}) {
     return {
-      name: specOverride.name ?? 'world_operator',
-      description: specOverride.description ?? 'On-demand dynamic World operator bridge (catalog, mount, call, exec, unmount, status).',
-      tags: specOverride.tags ?? ['read', 'act'],
-      parameters: specOverride.parameters ?? {
-        type: 'object',
-        additionalProperties: false,
-        required: ['action'],
-        properties: {
-          action: { type: 'string', enum: ['catalog', 'mount', 'call', 'exec', 'unmount', 'status'] },
-          id: { type: 'string', minLength: 1, maxLength: 120 },
-          tool: { type: 'string', minLength: 1, maxLength: 120 },
-          args: { type: 'object' },
-          ttlMs: { type: 'integer', minimum: 1 },
-          force: { type: 'boolean' },
-          config: { type: 'object' },
-        },
-      },
+      ...BRIDGE_SPEC,
+      ...specOverride,
       handler: async (params = {}, ctx = {}) => {
         const action = params?.action;
         const id = typeof params?.id === 'string' ? params.id.trim() : '';
         const toolName = typeof params?.tool === 'string' ? params.tool.trim() : '';
 
         try {
+          if (params?.ttlMs !== undefined && (!Number.isSafeInteger(params.ttlMs) || params.ttlMs <= 0)) {
+            throw new DynamicWorldError(ERR.INVALID_ARGS, 'ttlMs must be a positive integer.');
+          }
           if (typeof hooks.beforeAction === 'function') {
             await hooks.beforeAction(action, params);
           }
-          const card = id ? this.getExperienceCard(id) : null;
           switch (action) {
             case 'catalog': {
               const catalog = this.listCatalog();
               const hint = catalog.length === 0
-                ? 'Bridge ready. No Worlds registered. Use registry or registryPath to enable on-demand mounting. Experience cards are reference guides.'
+                ? 'Bridge ready. No Worlds registered. Configure registry or registryPath to add Worlds.'
                 : undefined;
-              return JSON.stringify({ ok: true, catalog, bundledExperienceCards, hint });
+              if (!id) return bridgeReply({ catalog, bundledExperienceCards, hint });
+
+              // Guide lookups also work without a mounted World or a file
+              // reader. Return a bounded display, not the private card object.
+              const card = this.getExperienceCard(id);
+              const text = card ? formatExperienceCard(card) : '';
+              const matches = item => item.id === id;
+              return bridgeReply({
+                catalog: catalog.filter(matches),
+                bundledExperienceCards: bundledExperienceCards.filter(matches),
+                guide: card ? {
+                  worldId: id, title: card.title, text: truncateText(text, this.#maxReceiptChars),
+                  truncated: text.length > this.#maxReceiptChars,
+                } : null,
+              });
             }
             case 'status':
-              return JSON.stringify({
-                ok: true,
+              return bridgeReply({
                 mounted: this.listMounted(),
                 metrics: this.getMetrics(),
                 protectedIds: [...this.#protectedIds],
@@ -951,8 +956,7 @@ export class DynamicWorldManager {
                 throw new DynamicWorldError(ERR.INVALID_ARGS, 'action "mount" requires "id"');
               }
               const mounted = await this.mount(id, { ttlMs: params.ttlMs, config: params.config });
-              return JSON.stringify({
-                ok: true,
+              return bridgeReply({
                 id: mounted.id,
                 reused: mounted.reused,
                 refCount: mounted.refCount,
@@ -966,34 +970,32 @@ export class DynamicWorldManager {
                 tools: mounted.tools.map((t) => t.name),
               });
             }
-            case 'call': {
-              if (!id || !toolName) {
-                throw new DynamicWorldError(ERR.INVALID_ARGS, 'action "call" requires both "id" and "tool"');
-              }
-              const output = await this.callTool(toolName, params.args ?? {}, {
-                worldId: id,
-                signal: ctx.signal,
-                callId: ctx.callId,
-              });
-              return JSON.stringify({ ok: true, worldId: id, tool: toolName, output });
-            }
+            case 'call':
             case 'exec': {
               if (!id || !toolName) {
-                throw new DynamicWorldError(ERR.INVALID_ARGS, 'action "exec" requires both "id" and "tool"');
+                throw new DynamicWorldError(ERR.INVALID_ARGS, `action "${action}" requires both "id" and "tool"`);
               }
-              const closedLoop = await this.invokeOnce(id, toolName, params.args ?? {}, {
-                ttlMs: params.ttlMs,
-                config: params.config,
-                signal: ctx.signal,
-                callId: ctx.callId,
-              });
-              return JSON.stringify({
-                ok: true,
+              // Delay the one display clamp until after reading child status.
+              const opts = {
+                worldId: id, signal: ctx.signal, callId: ctx.callId, ttlMs: params.ttlMs,
+                maxToolOutputChars: Infinity,
+              };
+              const once = action === 'exec'
+                ? await this.invokeOnce(id, toolName, params.args ?? {}, {
+                  ...opts, config: params.config, snapshots: false,
+                })
+                : null;
+              const output = once ? once.result : await this.callTool(toolName, params.args ?? {}, opts);
+              return bridgeReply({
+                ...childStatus(output, toolName),
                 worldId: id,
                 tool: toolName,
-                receipt: closedLoop.mountReceipt.receipt.text,
-                output: closedLoop.result,
-                autoUnmounted: closedLoop.autoUnmounted,
+                output: clampToolOutput(output, this.#maxToolOutputChars),
+                ...(once && {
+                  receipt: once.mountReceipt.receipt.text,
+                  autoUnmounted: once.autoUnmounted,
+                  ...(once.unmountResult.stopError && { stopError: once.unmountResult.stopError }),
+                }),
               });
             }
             case 'unmount': {
@@ -1001,7 +1003,10 @@ export class DynamicWorldManager {
                 throw new DynamicWorldError(ERR.INVALID_ARGS, 'action "unmount" requires "id"');
               }
               const res = await this.unmount(id, { force: params.force === true });
-              return JSON.stringify({ ok: true, ...res });
+              return bridgeReply({
+                ...res,
+                ...(res.stopError && { ok: false, phase: 'failed', outcome: 'failed' }),
+              });
             }
             default:
               throw new DynamicWorldError(ERR.INVALID_ACTION, `Unsupported world_operator action: ${String(action)}`);
@@ -1009,10 +1014,7 @@ export class DynamicWorldManager {
         } catch (error) {
           const card = id ? this.getExperienceCard(id) : null;
           const payload = toStructuredError(error, { id, tool: toolName, experienceCard: card });
-          return {
-            text: JSON.stringify(payload),
-            failed: true,
-          };
+          return bridgeReply(payload);
         }
       },
     };
@@ -1028,10 +1030,11 @@ export class DynamicWorldManager {
         if (entry) this.#clearTtlTimer(entry);
         continue;
       }
-      if (this.isProtected(id) && includeProtected) {
-        this.#protectedIds.delete(id);
-      }
-      await this.unmount(id, { force: true, releaseAll: true, reason: 'dispose' }).catch(() => {});
+      // Only the owning host can stop protected children. Keep the public
+      // unmount path protected even if a child declares its own protection.
+      await this.#queued(id, () => this.#unmountNow(id, {
+        force: true, releaseAll: true, reason: 'dispose',
+      }, includeProtected));
     }
   }
 }

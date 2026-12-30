@@ -299,7 +299,7 @@ export function formatToolSignature(tool, { includeDescription = true, maxDescCh
   const sigParts = Object.entries(props).map(([name, schema]) => {
     const reqMark = required.has(name) ? '!' : '?';
     const typeName = Array.isArray(schema?.enum)
-      ? schema.enum.slice(0, 4).join('|')
+      ? schema.enum.slice(0, 12).join('|') + (schema.enum.length > 12 ? '|…' : '')
       : (schema?.type ?? 'any');
     return `${name}${reqMark}:${typeName}`;
   });
@@ -310,16 +310,13 @@ export function formatToolSignature(tool, { includeDescription = true, maxDescCh
 }
 
 export function synthesizeOneShotExample(worldId, tools = [], card = null) {
-  if (card?.oneShot?.tool) {
+  if (card?.oneShot?.tool && tools.some(tool => tool.name === card.oneShot.tool)) {
     return `world_operator(${JSON.stringify({
-      action: 'call',
+      action: 'exec',
       id: worldId,
       tool: card.oneShot.tool,
       args: card.oneShot.args ?? {},
     })})`;
-  }
-  if (card?.goldenRecipe) {
-    return card.goldenRecipe;
   }
   const first = tools[0];
   if (!first) return `world_operator(${JSON.stringify({ action: 'status' })})`;
@@ -331,7 +328,7 @@ export function synthesizeOneShotExample(worldId, tools = [], card = null) {
     sampleArgs[key] = sampleValueForSchema(props[key], key);
   }
   return `world_operator(${JSON.stringify({
-    action: 'call',
+    action: 'exec',
     id: worldId,
     tool: first.name,
     args: sampleArgs,
@@ -345,7 +342,7 @@ export function formatExperienceCard(card, { maxAntiPatterns = 4, maxChecks = 3 
   if (card.whenToUse) lines.push(`- When: ${card.whenToUse}`);
   if (Array.isArray(card.antiPatterns) && card.antiPatterns.length > 0) {
     for (const item of card.antiPatterns.slice(0, maxAntiPatterns)) {
-      lines.push(`- Do NOT: ${item}`);
+      lines.push(`- Pitfall: ${item}`);
     }
   }
   if (Array.isArray(card.preFlightChecks) && card.preFlightChecks.length > 0) {
@@ -390,7 +387,7 @@ export function assembleMountReceipt({
     if (normalizedCard) {
       return formatExperienceCard(normalizedCard, { maxAntiPatterns, maxChecks });
     }
-    return `[Experience Card]\n- Exit: Call world_operator({ action: "unmount", id: "${worldId}" }) once done.`;
+    return '';
   };
 
   let toolsText = buildToolsSection(true, 80);

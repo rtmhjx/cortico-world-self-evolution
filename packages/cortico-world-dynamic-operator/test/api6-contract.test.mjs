@@ -25,7 +25,7 @@ test('package.json & describe.json satisfy Cortico World API 6 manifest and live
   const describe = JSON.parse(readFileSync(resolve(PKG_DIR, 'describe.json'), 'utf8'));
 
   assert.equal(pkg.name, 'cortico-world-dynamic-operator');
-  assert.equal(pkg.version, '0.2.0');
+  assert.equal(pkg.version, '4.0.0');
   assert.equal(pkg.type, 'module');
   assert.equal(pkg.cortico.kind, 'world');
   assert.equal(pkg.cortico.api, 6);
@@ -104,7 +104,12 @@ test('empty registry reports a ready bridge and lists the six bundled guides sep
     assert.equal(card.title, title);
     assert.ok(card.summary);
     assert.equal(card.path, resolve(dir, file));
-    assert.ok(prompt.includes(id));
+    assert.ok(!prompt.includes(id), 'a reference is not a registered World');
+    const lookup = JSON.parse(await op.handler({ action: 'catalog', id }));
+    assert.equal(lookup.guide.worldId, id);
+    assert.equal(lookup.bundledExperienceCards.length, 1);
+    assert.match(lookup.guide.text, /Experience Card/);
+    assert.doesNotMatch(lookup.guide.text, /Never |Do NOT|must not/i);
   }
 });
 
@@ -113,8 +118,8 @@ test('ENV_PROMPT.md stays strictly <= 260 tokens raw and with large catalog', as
   const rawTokens = estimateTokens(rawEnv);
   assert.ok(rawTokens <= MAX_ENV_PROMPT_TOKENS, `raw ENV_PROMPT.md tokens ${rawTokens} > ${MAX_ENV_PROMPT_TOKENS}`);
 
-  // Register 12 verbose worlds and verify rendered environmentPrompt() stays <= 260 tokens
-  const registry = Array.from({ length: 12 }, (_, i) => ({
+  // Register 64 verbose worlds and verify rendered environmentPrompt() stays <= 260 tokens
+  const registry = Array.from({ length: 64 }, (_, i) => ({
     id: `optional-world-${i + 1}`,
     label: `Optional World ${i + 1}`,
     summary: `Long descriptive summary for optional dynamic operator world number ${i + 1}`,
@@ -135,6 +140,8 @@ test('ENV_PROMPT.md stays strictly <= 260 tokens raw and with large catalog', as
     `rendered ENV_PROMPT tokens ${renderedTokens} exceeded ${MAX_ENV_PROMPT_TOKENS}`,
   );
   assert.match(rendered, /\+\d+ more/);
+  assert.doesNotMatch(rendered, /Long descriptive summary/);
+  assert.equal(rendered.trim(), rawEnv.replace('{{operator.catalog}}', world.envPromptVars()['operator.catalog']).trim());
   await world.stop();
 });
 
@@ -248,4 +255,19 @@ test('createWorld(host, config) validates config, manages lifecycle, and cleans 
   assert.equal(JSON.parse(execOut.output).sum, 3);
   assert.equal(childStops, 2);
   await world.stop();
+});
+
+test('the API 6 catalog variable respects tiny budgets and excludes arbitrary labels from the system prefix', async t => {
+  const registry = [
+    { id: 'sample', summary: 'extra\nmessage', create() {} },
+    { id: 'arbitrary prompt', create() {} },
+  ];
+  for (const maxCatalogTokens of [1, 7, 110, 5000]) {
+    const world = createWorld(null, { registry, maxCatalogTokens });
+    t.after(() => world.stop());
+    const catalog = world.envPromptVars()['operator.catalog'];
+    assert.ok(estimateTokens(catalog) <= maxCatalogTokens);
+    assert.doesNotMatch(catalog, /message|arbitrary/);
+    assert.ok(estimateTokens(world.environmentPrompt()) <= MAX_ENV_PROMPT_TOKENS);
+  }
 });

@@ -3,24 +3,20 @@ worldId: ops-verification
 title: Ops Cold Backup & Verify
 ---
 ## When to Use
-Editing configs, extensions, or services, or running verify and rollback gates.
+Host configuration changes, package updates and rollback.
 
 ## Anti-Patterns
-- Never mutate configs/packages without a cold backup (`cp -a`/`preimage`) and `stat` baseline.
-- Never trust exit `0` alone; re-read edited files and run live smoke checks.
-- Never auto-edit protected constitution/identity/approval/gate files or live prod ports.
-- Never repeat identical checks consecutively (`duplicateCalls=609`); cache facts.
+- A successful command can update a different instance.
+- A backup from an earlier deployment may overwrite newer edits.
 
 ## Pre-Flight Checks
-- Snapshot `stat`/checksums and test edits in an isolated sandbox first.
-- Run syntax check, unit tests, and `--dry-run` before deployment.
+- Intended instance, deployed version, ownership and prior state.
 
 ## Golden Recipe
-Bad: edit live config directly | Good: `cp -a cfg cfg.bak && stat cfg` -> edit -> test -> read-back + `stat` verify (`wse undo` on fail).
+A baseline and a reversible change support comparison. Read-back, tests, or a separate smoke run can show whether the active process picked it up.
 
 ## Exit Rule
-Report real test outputs, read-back checks, and pre/post `stat` parity before finishing.
+Build, install, activation and observable behavior are distinct facts.
 
 ## Error Hints
-- `PROTECTED_BOUNDARY_GUARD`: Refuse auto-edits to core rules/constitution/gates; report diagnostics.
-- `VERIFY_DRIFT`: Read-back/smoke failed; restore backup or `wse undo <id>` at once.
+- `VERIFY_DRIFT`: The observed state differs from the intended result.

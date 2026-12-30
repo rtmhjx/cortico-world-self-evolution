@@ -3,24 +3,20 @@ worldId: intentions-and-state
 title: Optimistic-Lock State & Intentions
 ---
 ## When to Use
-Reading or mutating state via `state_intentions` or any `revision`-locked store.
+Intention edits with optimistic concurrency.
 
 ## Anti-Patterns
-- Never guess or increment `expectedRevision` (98.6% of `state_intentions` fails).
-- Never run parallel writes on one revision; serialize state edits per turn.
-- Never resend a conflicted payload without updating `expectedRevision`.
-- Never invent undeclared actions or mutate unverified intention IDs.
+- Two writers sharing a revision can conflict.
+- Guessing a revision can discard a newer intention.
 
 ## Pre-Flight Checks
-- Run `state_intentions({ action: "list" })` at turn start or after async events for live `revision`.
-- Verify declared action enum and stable ID before mutating.
+- Current intention ID, state and revision.
 
 ## Golden Recipe
-Bad: guess `revision: N+1` | Good: `state_intentions({ "action": "list" })` -> edit with live `revision` -> on conflict adopt `currentRevision` or re-list.
+An update based on the observed `expectedRevision` lets the store detect concurrent edits. A fresh read on conflict shows whether the requested change is still needed.
 
 ## Exit Rule
-Verify returned `revision` and active count after mutation; close stale items cleanly.
+Committed state and revision identify the version that actually changed.
 
 ## Error Hints
-- `INTENTIONS_REVISION_CONFLICT`: Adopt returned `currentRevision` once or call `action: "list"` first.
-- `INVALID_ACTION_OR_ID`: Use declared actions and a stable ID from `list`.
+- `REVISION_CONFLICT`: Another write changed the base revision.

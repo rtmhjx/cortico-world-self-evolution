@@ -18,10 +18,10 @@
         "workspace_run",
         "workspace_job"
       ],
-      "rawChars": 1125,
-      "rawTokens": 338,
-      "formattedChars": 891,
-      "formattedTokens": 268,
+      "rawChars": 675,
+      "rawTokens": 203,
+      "formattedChars": 505,
+      "formattedTokens": 152,
       "withinBudget": true,
       "sourceStatsAnchor": {
         "workspaceRun": {
@@ -57,10 +57,10 @@
         "workspace_write",
         "workspace_search"
       ],
-      "rawChars": 1159,
-      "rawTokens": 348,
-      "formattedChars": 854,
-      "formattedTokens": 257,
+      "rawChars": 685,
+      "rawTokens": 206,
+      "formattedChars": 451,
+      "formattedTokens": 136,
       "withinBudget": true,
       "sourceStatsAnchor": {
         "workspaceRead": {
@@ -104,10 +104,10 @@
         "peer_report",
         "workagent_submit"
       ],
-      "rawChars": 1161,
-      "rawTokens": 349,
-      "formattedChars": 874,
-      "formattedTokens": 263,
+      "rawChars": 782,
+      "rawTokens": 235,
+      "formattedChars": 566,
+      "formattedTokens": 170,
       "withinBudget": true,
       "sourceStatsAnchor": {
         "peerReport": {
@@ -139,10 +139,10 @@
       "applicableTools": [
         "state_intentions"
       ],
-      "rawChars": 1153,
-      "rawTokens": 346,
-      "formattedChars": 879,
-      "formattedTokens": 264,
+      "rawChars": 677,
+      "rawTokens": 204,
+      "formattedChars": 498,
+      "formattedTokens": 150,
       "withinBudget": true,
       "sourceStatsAnchor": {
         "stateIntentions": {
@@ -167,10 +167,10 @@
         "reach_read",
         "web_search"
       ],
-      "rawChars": 1141,
-      "rawTokens": 343,
-      "formattedChars": 845,
-      "formattedTokens": 254,
+      "rawChars": 704,
+      "rawTokens": 212,
+      "formattedChars": 523,
+      "formattedTokens": 157,
       "withinBudget": true,
       "sourceStatsAnchor": {
         "reachSession": {
@@ -213,10 +213,10 @@
         "workspace_run",
         "wse"
       ],
-      "rawChars": 1150,
-      "rawTokens": 345,
-      "formattedChars": 883,
-      "formattedTokens": 265,
+      "rawChars": 703,
+      "rawTokens": 211,
+      "formattedChars": 531,
+      "formattedTokens": 160,
       "withinBudget": true,
       "sourceStatsAnchor": {
         "totalCalls": 44581,

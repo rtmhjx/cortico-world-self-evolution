@@ -4,7 +4,7 @@ import test from 'node:test';
 
 const read = (rel) => readFile(new URL(rel, import.meta.url), 'utf8');
 
-test('full-stack-setup skill ships with frontmatter and a complete 6-package map', async () => {
+test('full-stack guide distinguishes current packages, the optional profile and legacy integrations', async () => {
   const pkg = JSON.parse(await read('../package.json'));
   assert.ok(pkg.files.includes('skills'), 'package.json files allowlist must cover skills/');
   const skill = await read('../skills/full-stack-setup/SKILL.md');
@@ -12,6 +12,8 @@ test('full-stack-setup skill ships with frontmatter and a complete 6-package map
   for (const name of [
     'cortico-world-self-evolution',
     'cortico-world-peer-stream',
+    'cortico-world-dynamic-operator',
+    'cortico-world-workspace-operator',
     'cortico-world-hot-change',
     'cortico-self-mem',
     'cortico-self-evo',
@@ -24,17 +26,19 @@ test('full-stack-setup skill ships with frontmatter and a complete 6-package map
     'assignmentRev',
     'runtime-patches/',
     '01-host-synergy.patch',
-    '03-self-evo-request-tail-hook.patch',
-    'DeepSeek',
-    'MiniMax',
-    'Qwen',
+    '02-incomplete-truncation-hint.patch',
+    '03-dynamic-reload-prefix-design.md',
+    'artifactCheck',
+    'accepted/pending',
+    'worlds.workspace.operator',
     'reasoning_text',
     'WORKSPACE_INPUT_REWRITTEN',
     'callback-receiver',
   ]) {
     assert.ok(skill.includes(hint), `guide must cover ${hint}`);
   }
-  assert.ok(skill.length < 24000, 'cold skill must stay lean');
+  assert.ok(skill.length < 4500, 'guide should fit a short on-demand read');
+  assert.doesNotMatch(skill, /03-self-evo-request-tail-hook|亚 2ms/);
 });
 
 test('skill entries are linked from workspace SKILL.md, README and CHANGELOG', async () => {
@@ -65,7 +69,7 @@ test('full-stack-setup skill avoids host paths and private identifiers', async (
   assert.equal(/(?<![a-z0-9])w(?:-\d+|\d{2,})(?!\d)/i.test(skill), false, 'internal task id leaked');
 });
 
-test('3.5.4 market-first default rule lands in both skills, README, CHANGELOG and package version', async () => {
+test('guides retain extension discovery as an option without forcing a tool order', async () => {
   const [pkgRaw, skill, workspaceSkill, readme, changelog] = await Promise.all([
     read('../package.json'),
     read('../skills/full-stack-setup/SKILL.md'),
@@ -74,21 +78,14 @@ test('3.5.4 market-first default rule lands in both skills, README, CHANGELOG an
     read('../CHANGELOG.md'),
   ]);
   const { version } = JSON.parse(pkgRaw);
-  assert.equal(version, '3.5.6-rc.0');
-  assert.match(skill, /^## 0\.5 默认原则：重工程先找现成 World/m);
-  for (const needle of [
-    'Pal-AI-Lab/cortico-extensions',
-    'catalog.json',
-    'sticky',
-    'cortico-world-hot-change',
-    'npm',
-    '拆解复用',
-    '从零手搓',
-  ]) {
-    assert.ok(skill.includes(needle), `full-stack-setup must document the market-first rule (${needle})`);
+  assert.equal(version, '4.0.0');
+  for (const doc of [skill, workspaceSkill, readme]) {
+    assert.ok(doc.includes('Pal-AI-Lab/cortico-extensions'));
+    assert.doesNotMatch(doc, /重工程先|别急着|Market-first default|只有「确实找不到」/);
   }
-  assert.ok(workspaceSkill.includes('Pal-AI-Lab/cortico-extensions'), 'workspace skill must point at the market-first rule');
-  assert.ok(readme.includes('Pal-AI-Lab/cortico-extensions'), 'README must document the market-first rule');
+  assert.match(skill, /catalog[.]json/);
+  assert.match(skill, /sticky/);
+  assert.match(skill, /npm/);
   assert.ok(readme.includes(`(v${version})`));
   assert.match(changelog, /^## 3\.5\.4$/m);
   assert.match(changelog, /## 3\.5\.4[\s\S]*Pal-AI-Lab\/cortico-extensions/);

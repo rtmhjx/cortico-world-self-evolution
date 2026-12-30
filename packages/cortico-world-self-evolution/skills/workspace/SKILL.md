@@ -22,7 +22,7 @@ description: Self Evolution (wse) 按需冷手册：行哈希锚与范围读、w
   - `wait` 单位为秒，默认 `120`，上限 `600`。
   - `until` 匹配新输出行即刻返回；限制长度 ≤ 256 字符、单行扫描 ≤ 4096 字符、拒绝嵌套量词以防 ReDoS。
 - **其余动作**：`tail`（默认 80 行）、`cancel`（强杀进程树与 systemd scope）、`list`。
-- **多步巡检（`workspace_run.steps`）**：前步失败后后续步骤恒定继续，每步独立回报 `exit` 并按预算水填输出。
+- **多步巡检（`workspace_run.steps`）**：进程返回非零 `exit` 后仍可继续下一步。作业转入后台或耗尽整批超时时间时，尚未开始的步骤不会自动续跑。
 - **生命周期边界**：Windows / macOS 上的后台与常驻 job 会随主实例退出而结束（仅 Linux 用户级 systemd 且 `useScope: true` 可跨宿主重载保活）；独立守护进程请交给 `systemd` 或 Windows 计划任务（`schtasks`）。
 
 ## 3. 前像日志与 `wse` 回滚 CLI
@@ -51,5 +51,5 @@ wse undo <path-or-id>             # 原子恢复到变更前状态（同时记�
 
 ## 5. 完整版配齐入口
 
-- 当用户要求配齐完整版自我进化（蜂群 / 多流 / 热加载 / 自我记忆与反思）时，读 [`skills/full-stack-setup/SKILL.md`](../full-stack-setup/SKILL.md)。
-- **默认原则 · 重工程先找现成**：缺能力时先去 Cortico 扩展市场（`Pal-AI-Lab/cortico-extensions` 的 `catalog.json`）或 npm 搜现成 World，优先评估用 `cortico-world-dynamic-operator` 热挂载或拆解复用，别急着从零手搓（细则见 full-stack-setup 指南 0.5 节）。
+- [完整部署指南](../full-stack-setup/SKILL.md)介绍多流、热加载、自我记忆与反思等可选组合。
+- Cortico 扩展市场（`Pal-AI-Lab/cortico-extensions` 的 `catalog.json`）和 npm 都能查找已有 World。本仓库的 `cortico-world-dynamic-operator` 通过 `world_operator` 提供按需挂载。

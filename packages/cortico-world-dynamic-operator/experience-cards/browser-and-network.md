@@ -3,25 +3,20 @@ worldId: browser-and-network
 title: Isolated Browser & Net Probes
 ---
 ## When to Use
-Browser sessions, HTTP/proxy probes, and extraction (`reach_*`/`browser-session`).
+A browser or HTTP task on an authorized target.
 
 ## Anti-Patterns
-- Never attach to host browser ports or personal profiles; isolate port (`9351`).
-- Never restart or retry blindly before reading logs, proxy env, and status.
-- Never click raw coordinates or submit forms without a DOM snapshot.
-- Never leave mounted browser sessions or headless processes open.
+- Screen coordinates can drift after a layout change.
+- A submitted form can succeed even when the client times out.
 
 ## Pre-Flight Checks
-- Probe health (`curl -sS -o /dev/null -w '%{http_code}'`), logs, and proxy env first.
-- Verify `http://`/`https://` URL and `session_status` before opening tabs.
+- Intended profile, page identity and available controls.
 
 ## Golden Recipe
-Bad: retry x3 | Good: logs + `session_status` -> `mount("browser-session")` -> `session_open` -> `session_extract` -> `unmount`
+Page text, accessibility roles or a screenshot can identify the current control. A changed page or receipt can confirm the effect before a retry.
 
 ## Exit Rule
-Call `world_operator({ action: "unmount", id: "browser-session" })` after extraction.
+A session created for this task has a different lifecycle from a user's open browser.
 
 ## Error Hints
-- `ECONNREFUSED`: Port down; inspect logs and listener status first.
-- `ERR_WORLD_START_TIMEOUT`: Check browser binary/profile path and retry once.
-- `CONTRACT_NO_TEXT`: Check engine stats or reduce `limit`.
+- `ERR_WORLD_START_TIMEOUT`: The configured browser may be unavailable.
