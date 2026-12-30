@@ -2,7 +2,11 @@
   "tools": [
     {
       "name": "peer_report",
-      "description": "向主脑回报当前副流任务进展（progress）、请示决策（need_decision）、阻塞原因（blocked）、失败（failed）或完工结果（done）。支持并建议透传当前指令帧中的 (assignmentRev, epoch, hop, reportSeq) 四元组栅栏以防旧 ACK 串台；仅限当前已派发任务使用，禁止闲聊或重复确认。",
+      "description": "向主脑回报当前副流任务进展（progress）、请示决策（need_decision）、阻塞原因（blocked）、失败（failed）或完工结果（done）。支持并建议透传当前指令帧中的 (assignmentRev, epoch, hop, reportSeq) 四元组栅栏以防旧 ACK 串台；仅限当前已派发任务使用，禁止闲聊或重复确认。门禁或栅栏拒绝不消耗 reportSeq，收到拒绝后按回执 expected/nextReportSeq 重发。",
+      "tags": [
+        "speak",
+        "flow"
+      ],
       "parameters": {
         "type": "object",
         "additionalProperties": false,
@@ -75,10 +79,6 @@
           }
         }
       },
-      "tags": [
-        "speak",
-        "flow"
-      ],
       "summary": {
         "zh": "向主脑回环接口汇报副流任务进展、请示、阻塞、失败或完工结果。",
         "en": "Report worker task progress, decision requests, blockers, failures, or completion back to the main brain."

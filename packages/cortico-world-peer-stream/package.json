@@ -64,6 +64,8 @@
     "LICENSES"
   ],
   "scripts": {
+    "describe": "node scripts/describe.mjs",
+    "prepack": "node scripts/describe.mjs --check",
     "test": "node --test test/*.test.mjs"
   },
   "license": "(AGPL-3.0-only OR LicenseRef-rtmhjx-Commercial)",

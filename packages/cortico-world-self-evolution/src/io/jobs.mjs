@@ -994,9 +994,18 @@ export class JobManager {
     const ops = [];
     for (const [id, active] of [...this.running.entries()]) {
       if (!cancelAll && active.backend === 'systemd-service') {
-        active.detached = true;
-        active.proc.detach?.();
-        this.running.delete(id);
+        const detached = !active.finalizing && active.proc.detach?.() !== false;
+        if (detached) {
+          active.detached = true;
+          this.running.delete(id);
+        } else {
+          ops.push(
+            active.finalizing
+              ?? active.proc.done
+                .then(outcome => (outcome?.detached ? undefined : this.#finalize(id, outcome ?? { reason: 'error' })))
+                .catch(() => { this.running.delete(id); }),
+          );
+        }
       } else {
         ops.push(this.cancel(id));
       }

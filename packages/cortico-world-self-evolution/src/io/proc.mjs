@@ -395,10 +395,11 @@ export async function runProcess({
     };
 
     const detach = () => {
-      if (settled || detached) return;
+      if (settled || detached || stopReason) return false;
       detached = true;
       clearWatchers();
       resolveDone({ detached: true });
+      return true;
     };
 
     const onAbort = () => { cancel('aborted'); };

@@ -788,5 +788,158 @@ class FailureRateOutlierThresholdTest(unittest.TestCase):
         self.assertEqual(hits_conc_med[0]["severity"], "medium")
 
 
+class TddRedPhaseFidelityTests(unittest.TestCase):
+    """Verify non-test-runner CLI/shell/markup errors are excluded from tddRedPhase."""
+
+    def test_non_runner_cli_errors_not_classified_as_tdd_red_phase(self) -> None:
+        diff_script = (
+            "set -euo pipefail\n"
+            "diff -U3 a.mjs b.mjs \\vert{}\\vert{} true\n"
+            "node --test test/verify.test.mjs\n"
+        )
+        diff_receipt = (
+            "RUN exit=2 (120ms, 140B)\n"
+            "diff: extra operand 'vert{}vert{}'\n"
+            "diff: Try 'diff --help' for more information.\n"
+        )
+        self.assertIsNotNone(evo_mod.RE_TDD_ENV_FAILURE.search(diff_receipt))
+        self.assertIsNone(
+            evo_mod._tdd_red_error_sig("worker-b", "workspace_run", {"script": diff_script}, diff_receipt)
+        )
+
+        non_runner_cases = [
+            (
+                "sed -i 's/foo/bar' a.txt && node --test t.mjs",
+                "RUN exit=1 (40ms, 95B)\nsed: -e expression #1, char 9: unterminated `s' command\n",
+            ),
+            (
+                "jq '.a' bad.json && python3 -m unittest test_a.py",
+                "RUN exit=5 (35ms, 88B)\njq: parse error: Invalid numeric literal at line 1, column 4\n",
+            ),
+            (
+                'echo "unterminated && node --test t.mjs',
+                'RUN exit=2 (15ms, 92B)\n/bin/bash: -c: line 1: unexpected EOF while looking for matching `"\'\n',
+            ),
+            (
+                "python3 -m unittest test_a.py",
+                "RUN exit=2 (22ms, 70B)\nmarkup error: unexpected token vert{}vert{}\n",
+            ),
+        ]
+        for script, receipt in non_runner_cases:
+            with self.subTest(receipt=receipt):
+                self.assertIsNone(
+                    evo_mod._tdd_red_error_sig("worker-b", "workspace_run", {"script": script}, receipt)
+                )
+
+        # End-to-end compute_stats: 1 non-runner diff failure + 2 genuine TDD red-phase failures
+        with tempfile.TemporaryDirectory(prefix="evo-tdd-fidelity-") as td:
+            root = Path(td)
+            run_dir = root / "worker-b" / "r-tdd-sample"
+            run_dir.mkdir(parents=True)
+            now = dt.datetime(2026, 12, 30, 6, 0, 0, tzinfo=dt.timezone.utc)
+            recs = [
+                {
+                    "seq": 1,
+                    "ts": (now - dt.timedelta(minutes=15)).isoformat(),
+                    "round": 1,
+                    "resp": "r1",
+                    "tool": "workspace_run",
+                    "durMs": 120,
+                    "chars": 140,
+                    "args": {"script": diff_script},
+                    "receipt": diff_receipt,
+                    "failed": True,
+                },
+                {
+                    "seq": 2,
+                    "ts": (now - dt.timedelta(minutes=10)).isoformat(),
+                    "round": 2,
+                    "resp": "r2",
+                    "tool": "workspace_run",
+                    "durMs": 95,
+                    "chars": 210,
+                    "args": {"script": "node --test test/verify.test.mjs"},
+                    "receipt": (
+                        "RUN exit=1 (95ms, 210B)\n"
+                        "✖ rejects malformed url (1.2ms)\n"
+                        "  AssertionError [ERR_ASSERTION]: expected true to equal false\n"
+                    ),
+                    "failed": True,
+                },
+                {
+                    "seq": 3,
+                    "ts": (now - dt.timedelta(minutes=5)).isoformat(),
+                    "round": 3,
+                    "resp": "r3",
+                    "tool": "workspace_run",
+                    "durMs": 80,
+                    "chars": 160,
+                    "args": {"script": "python3 -m unittest test_demo.py"},
+                    "receipt": (
+                        "RUN exit=1 (80ms, 160B)\n"
+                        "FAIL: test_demo (test_demo.DemoTests)\n"
+                        "AssertionError: 1 != 2\n"
+                        "FAILED (failures=1)\n"
+                    ),
+                    "failed": True,
+                },
+            ]
+            (run_dir / "toolcalls.jsonl").write_text(
+                "\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8"
+            )
+            ep_file = root / "episodes.jsonl"
+            ep_file.write_text("", encoding="utf-8")
+            stats = evo_mod.compute_stats(
+                stream_filter="worker-b",
+                hours=24,
+                stream_dirs={"worker-b": root / "worker-b"},
+                now_dt=now,
+                episodes_file=ep_file,
+                use_cache=False,
+            )
+            self.assertEqual(stats["summary"]["failedCalls"], 3)
+            self.assertEqual(stats["summary"]["tddRedPhase"], 2)
+            self.assertEqual(stats["summary"]["realFailedCalls"], 1)
+
+    def test_genuine_tdd_red_phase_preserved_and_main_stream_excluded(self) -> None:
+        genuine_cases = [
+            (
+                "node --test test/verify.test.mjs",
+                (
+                    "RUN exit=1 (110ms, 260B)\n"
+                    "✔ handles diff: extra operand 'vert{}vert{}' cleanly (0.5ms)\n"
+                    "✖ new feature assertion (0.8ms)\n"
+                    "  AssertionError: expected 1 to equal 2\n"
+                ),
+            ),
+            (
+                "python3 -m unittest test_evo.py",
+                (
+                    "RUN exit=1 (150ms, 240B)\n"
+                    "FAIL: test_alpha (test_evo.T)\n"
+                    "AssertionError: False is not true\n"
+                    "FAILED (failures=1)\n"
+                ),
+            ),
+            (
+                "python3 -B out/test_custom.py",
+                (
+                    "RUN exit=1 (45ms, 120B)\n"
+                    "Traceback (most recent call last):\n"
+                    '  File "out/test_custom.py", line 8, in <module>\n'
+                    "AssertionError: mismatch\n"
+                ),
+            ),
+        ]
+        for script, receipt in genuine_cases:
+            with self.subTest(script=script):
+                self.assertIsNotNone(
+                    evo_mod._tdd_red_error_sig("worker-a", "workspace_run", {"script": script}, receipt)
+                )
+                self.assertIsNone(
+                    evo_mod._tdd_red_error_sig("main", "workspace_run", {"script": script}, receipt)
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

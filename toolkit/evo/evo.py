@@ -31,7 +31,7 @@ DEFAULT_CACHE_FILE = Path(os.environ.get("EVO_CACHE_FILE") or (DEFAULT_DATA_DIR 
 DEFAULT_KIT_ROOT = Path(os.environ.get("KIT_HOME") or (TOOLKIT_ROOT / "kit"))
 DEFAULT_KIT_REGISTRY = Path(os.environ.get("KIT_REGISTRY") or (DEFAULT_KIT_ROOT / "registry.json"))
 KIT_SCRIPTS_DIR = Path(os.environ.get("KIT_SCRIPTS_DIR") or (DEFAULT_KIT_ROOT / "scripts"))
-CACHE_SCHEMA_VERSION = 2
+CACHE_SCHEMA_VERSION = 3
 
 PROTECTED_BOUNDARIES = (
     "CONSTITUTION.md",
@@ -251,6 +251,37 @@ _RUN_INNER = re.compile(
     r"^RUN (?:(?:session=\S+ )?exit=0|steps \d+/\d+ ok(?:, \d+ failed)?) "
     r"\((?:[^()\n]{1,80}, )?inner=(E_[A-Z0-9_]{1,78})(?:, |\))"
 )
+RE_TDD_TEST_RUNNER = re.compile(
+    r"\b(?:node\s+--test|python3?(?:\.\d+)?\s+-m\s+unittest|unittest)(?=\b)"
+    r"|\bpython3?(?:\.\d+)?(?:[ \t]+-[BuEsS]+)*[ \t]+[\x22']?(?:[^\s;|&)'\x22]*/)?(?:test_[\w.-]+|[\w.-]+_test)\.py[\x22']?(?=$|[\s;|&)'\x22])"
+)
+_TDD_PASSING_TITLE_SRC = (
+    r"[ \t]*(?:[✔✓][ \t]+|ok[ \t]+\d+[ \t]+-[ \t]+|#[ \t]+Subtest:[ \t]+)"
+    r"|[^\r\n]*\.\.\.[ \t]+ok[ \t]*\r?$"
+    r"|[ \t]*\S+::[^\r\n]*[ \t]+PASSED(?:[ \t]+\[[ \t]*\d+\%\])?[ \t]*\r?$"
+    r"|[ \t]*PASSED[ \t]+\S+"
+)
+RE_TDD_ENV_FAILURE = re.compile(
+    rf"(?im)^(?!(?-i:{_TDD_PASSING_TITLE_SRC}))[^\r\n]*(?:"
+    r"WORKSPACE_CWD_NOT_FOUND|command[ \t]+not[ \t]+found|permission[ \t]+denied|"
+    r"""syntax[ \t]+error[ \t]+near[ \t]+unexpected[ \t]+token|\b(?:SyntaxError|IndentationError):|code=E_HEREDOC_SYNTAX|no[ \t]+such[ \t]+file[ \t]+or[ \t]+directory:[ \t]+['"]?(?:/|python|node)|"""
+    r"\b(?:diff|patch|cp|mv|rm|mkdir|ln|chmod|chown|stat|tar|sed|awk|grep|find|xargs):[ \t]+(?:extra[ \t]+operand|unrecognized[ \t]+option|invalid[ \t]+option|missing[ \t]+(?:file[ \t]+)?operand|paths[ \t]+must[ \t]+precede[ \t]+expression)|"
+    r"(?:/bin/)?(?:ba|da|z)?sh:[ \t]+[^\r\n]*(?:unexpected[ \t]+EOF|unmatched[ \t]+|ambiguous[ \t]+redirect|bad[ \t]+substitution)|"
+    r"Try[ \t]+'(?:diff|patch|cp|mv|rm|mkdir|ln|chmod|chown|stat|tar|sed|awk|grep|find|xargs)[ \t]+--help'[ \t]+for[ \t]+more[ \t]+information)"
+)
+RE_TDD_SIG_LINE = re.compile(
+    r"(?i)(?:^(?:FAIL|ERROR):|✖\s+|AssertionError:|not ok \d+|FAILED\s*\([^\)]+\))"
+)
+RE_TDD_RUNNER_OUTPUT = re.compile(
+    r"(?im)(?:^[ \t]*(?:[✔✓✖][ \t]+|(?:not[ \t]+)?ok[ \t]+\d+|(?:ℹ|#)[ \t]+(?:tests|pass|fail)[ \t]+\d+|Ran[ \t]+\d+[ \t]+tests?\b|Traceback[ \t]+\(most recent call last\)|={3,}[ \t]*FAILURES[ \t]*={3,})|\b\d+[ \t]+failed\b)"
+)
+RE_TDD_NON_RUNNER_CLI_ERROR = re.compile(
+    rf"(?im)^(?!(?-i:{_TDD_PASSING_TITLE_SRC}))[ \t]*(?:"
+    r"(?:diff|patch|cp|mv|rm|mkdir|ln|chmod|chown|stat|tar|sed|awk|grep|find|xargs|jq|curl|git|ssh|scp):[ \t]+"
+    r"|[^\r\n]*(?:\\?vert\{\}(?:\\?vert\{\})?|\\?brace[lr]\{\})"
+    r")"
+)
+
 _CODE_NAME = r"[A-Z][A-Z0-9_]{2,79}"
 _NODE_CONTEXT = re.compile(r"node:internal/|triggerUncaughtException|at\s+file:///|\[ERR_[A-Z0-9_]+\]")
 _NODE_ERROR = re.compile(
@@ -923,11 +954,53 @@ def _failure_kind(tool: str, receipt: str, failed: bool) -> tuple[str | None, st
     return None, None
 
 
+def _run_exit_code(receipt: str) -> int | None:
+    match = _RUN_STATUS.match(receipt.lstrip())
+    if not match:
+        return None
+    token = match.group(1)
+    return int(token) if token.isdigit() else None
+
+
+def _tdd_red_error_sig(stream: str, tool: str, args: Any, receipt: str) -> str | None:
+    if not stream or stream == "main" or tool != "workspace_run":
+        return None
+    exit_code = _run_exit_code(receipt)
+    if exit_code is None or exit_code == 0:
+        return None
+    scripts = extract_script_texts(tool, args)
+    if not any(RE_TDD_TEST_RUNNER.search(s) for s in scripts):
+        return None
+    if RE_TDD_ENV_FAILURE.search(receipt):
+        return None
+    sig_parts: list[str] = []
+    for line in receipt.splitlines():
+        sline = line.strip()
+        if not sline or sline.startswith("RUN exit="):
+            continue
+        if RE_TDD_SIG_LINE.search(sline):
+            sig_parts.append(re.sub(r"\b\d+(?:\.\d+)?(?:ms|s)\b", "<T>", sline)[:160])
+            if len(sig_parts) >= 2:
+                break
+    if not sig_parts:
+        if not RE_TDD_RUNNER_OUTPUT.search(receipt) and RE_TDD_NON_RUNNER_CLI_ERROR.search(receipt):
+            return None
+        tail_lines = [
+            ln.strip()
+            for ln in receipt.splitlines()
+            if ln.strip() and not ln.strip().startswith("RUN exit=")
+        ]
+        sig_parts = [re.sub(r"\b\d+(?:\.\d+)?(?:ms|s)\b", "<T>", ln)[:160] for ln in tail_lines[-2:]]
+    raw_sig = f"exit={exit_code}|" + "|".join(sig_parts)
+    return hashlib.sha1(raw_sig.encode("utf-8", errors="replace")).hexdigest()[:12]
+
+
 def _summarize_toolcalls_file(
     path: Path,
     window_ep: float,
     re_kit_direct: re.Pattern[str],
     known_skills: tuple[str, ...],
+    stream: str = "",
 ) -> dict[str, Any]:
     """Keep counts, enums, timestamps and sparse offsets, never receipts or arguments."""
     times: list[float] = []
@@ -943,6 +1016,16 @@ def _summarize_toolcalls_file(
     durations: list[float] = []
     total_receipt_chars = 0
     failed_calls = 0
+    tdd_red_phase = 0
+    tdd_streak_sig: str | None = None
+    tdd_streak_count = 0
+
+    def _flush_tdd_streak() -> None:
+        nonlocal tdd_red_phase, tdd_streak_sig, tdd_streak_count
+        if 0 < tdd_streak_count < 3:
+            tdd_red_phase += tdd_streak_count
+        tdd_streak_sig = None
+        tdd_streak_count = 0
 
     syntax_gate_hits = 0
     dollar_glue_hits = 0
@@ -1013,6 +1096,22 @@ def _summarize_toolcalls_file(
         else:
             previous_error = None
 
+        if tool == "workspace_run":
+            tdd_sig = (
+                _tdd_red_error_sig(stream, tool, args, receipt)
+                if (is_failed and kind != "precheck")
+                else None
+            )
+            if tdd_sig is not None:
+                if tdd_sig == tdd_streak_sig:
+                    tdd_streak_count += 1
+                else:
+                    _flush_tdd_streak()
+                    tdd_streak_sig = tdd_sig
+                    tdd_streak_count = 1
+            else:
+                _flush_tdd_streak()
+
         if tool in ("workspace_write", "workspace_edit", "workspace_run"):
             call_glue = 0
             call_pct = 0
@@ -1069,12 +1168,15 @@ def _summarize_toolcalls_file(
                 else:
                     cur_empty_tail_streak[job_id] = 0
 
+    _flush_tdd_streak()
+
     return {
         "times": sorted(times),
         "failureOffsets": offsets,
         "kitHits": kit_hits,
         "full": {
             "prechecks": prechecks,
+            "tddRedPhase": tdd_red_phase,
             "loopCalls": loop_calls,
             "totalCalls": total_calls,
             "uniqueRounds": len(rounds_seen),
@@ -1122,7 +1224,7 @@ def _compute_stats_core(
     window_ep = window_cutoff.timestamp()
     cutoff_7d_ep = cutoff_7d.timestamp()
     cutoff_30d_ep = cutoff_30d.timestamp()
-    prechecks = loop_calls = 0
+    prechecks = loop_calls = tdd_red_phase = 0
 
     total_calls = 0
     total_rounds = 0
@@ -1186,7 +1288,7 @@ def _compute_stats_core(
                 entry = None
         if entry is None:
             try:
-                entry = _summarize_toolcalls_file(path, window_ep, re_kit_direct, known_skills)
+                entry = _summarize_toolcalls_file(path, window_ep, re_kit_direct, known_skills, stream=stream)
             except OSError:
                 continue
             if effective_cache_path is not None:
@@ -1218,6 +1320,7 @@ def _compute_stats_core(
         tool_counts.update(full["toolCounts"])
         failed_calls += full["failedCalls"]
         prechecks += full["prechecks"]
+        tdd_red_phase += int(full.get("tddRedPhase", 0))
         loop_calls += full["loopCalls"]
         if full["failedCalls"]:
             failed_by_stream[stream] += full["failedCalls"]
@@ -1263,8 +1366,9 @@ def _compute_stats_core(
             "totalCalls": total_calls,
             "totalRounds": total_rounds,
             "failedCalls": failed_calls,
-            "realFailedCalls": failed_calls - prechecks,
+            "realFailedCalls": max(0, failed_calls - prechecks - tdd_red_phase),
             "precheckBlocked": prechecks,
+            "tddRedPhase": tdd_red_phase,
             "byStream": dict(stream_calls),
             "avgDurMs": avg_dur,
             "p95DurMs": p95_dur,

@@ -377,11 +377,10 @@ test('systemd-service jobs persist timeoutMs across JobManager.dispose() reload 
   assert.equal((await inspectSystemdService(bg.unit))?.state, 'missing');
 
   // 2) Timeout that expires during reload gap converges in constructor/planReconcile with unit cleaned up
-  const gapBg = await jm2.runWithWait({ script: 'sleep 20', waitSec: 0, timeoutMs: 120, useScope: true });
+  const gapBg = await jm2.runWithWait({ script: 'sleep 20', waitSec: 0, timeoutMs: 400, useScope: true });
   t.after(() => cleanupSystemdService(gapBg.unit));
   await jm2.dispose();
-  await sleep(180);
-
+  await sleep(480);
   const jm3 = new JobManager({ stateDir });
   t.after(() => jm3.dispose({ cancelAll: true }));
   const gapView = jm3.list().find(j => j.id === gapBg.id);
