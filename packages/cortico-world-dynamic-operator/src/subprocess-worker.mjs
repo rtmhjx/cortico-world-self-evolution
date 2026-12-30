@@ -125,6 +125,11 @@ async function handleRequest(msg) {
   if (method === 'world/init') {
     const mod = await import(pathToFileURL(params.modulePath).href);
     const exported = mod.default ?? mod;
+    // Check the actual module before start(), even if a registry alias hides
+    // its identity or the same package was linked under a different path.
+    if (['workspace', 'world-operator', 'dynamic-operator', 'hot-change'].includes(exported?.id)) {
+      throw new Error('Do not nest a workspace or an operator inside an operator');
+    }
     const hostProxy = makeHostProxy(params.id ?? exported?.id ?? 'worker');
 
     if (typeof exported?.create === 'function') {

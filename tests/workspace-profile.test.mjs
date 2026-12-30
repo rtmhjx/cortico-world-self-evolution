@@ -223,3 +223,14 @@ test('migration keeps a single workspace and reports overrides without disclosin
   assert.throws(() => promptOverrides({ deployment: join(base, 'absent') }), /Invalid prompt root/);
   assert.equal(read(join(deployment, 'worlds', 'workspace', 'ENV_PROMPT.md')), 'private custom instructions');
 });
+
+test('compatibility composition of the optional definition does not nest operators', async t => {
+  const rewrapped = composeWorkspace(workspace, operator, join(installed, 'PROFILE_PROMPT.md'));
+  const world = rewrapped.create(context({ operator: { enabled: true } }));
+  t.after(() => world.stop());
+  await world.start({});
+  const names = world.tools().map(tool => tool.name);
+  assert.equal(names.length, 7);
+  assert.equal(names.filter(name => name === 'world_operator').length, 1);
+  assert.equal(world.webUi().promptDocs.length, 1);
+});

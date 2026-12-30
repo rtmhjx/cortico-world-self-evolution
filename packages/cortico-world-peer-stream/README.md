@@ -1,16 +1,16 @@
-# 自我进化 · 反向汇报（cortico-world-peer-stream v4.0.0）
+# 自我进化 · 反向汇报（cortico-world-peer-stream v4.1.0）
 
-## Step 4 · 4.0.0
+## Step 4 · 4.1.0
 
 派单回报使用任务号和修订号。已收到回报、已查到文件、已完成验收分别记录。[独立 Step 4 建议](https://github.com/rtmhjx/cortico-world-step4-advisory)可按需安装，读取汇总结果，不修改工作区或执行发布。
 
-**cortico-world-peer-stream 4.0.0** · [AGPL-3.0-only](./LICENSE) 允许合规商用。权属完整的新增部分可[另签商业许可](./LICENSES/LicenseRef-rtmhjx-Commercial.txt)。3.5.3 及更早已按 [MIT](./LICENSES/MIT.txt) 发布的内容保留原许可。
+**cortico-world-peer-stream 4.1.0** · [AGPL-3.0-only](./LICENSE) 允许合规商用。权属完整的新增部分可[另签商业许可](./LICENSES/LicenseRef-rtmhjx-Commercial.txt)。3.5.3 及更早已按 [MIT](./LICENSES/MIT.txt) 发布的内容保留原许可。
 
 > 零外部依赖的 Cortico World API 6 独立副事件流回环桥：让主脑通过 `127.0.0.1` 向独立 Worker 事件流派单（`dispatch`）、插话纠偏（`steer`）与取消（`cancel`），并经 `peer_report` 结构化回报进度。
 >
 > Zero-dependency Cortico World API 6 loopback bridge for delegating work from a main brain to independent worker event streams.
 
-原生支持 Linux / macOS / Windows，使用 Node.js ≥ 24，无第三方运行时依赖。配套工作区 `cortico-world-self-evolution@4.0.0` 在 Linux 启用用户级 systemd 时可让普通后台命令跨重载保活。Windows / macOS 后台作业随宿主进程运行。
+原生支持 Linux / macOS / Windows，使用 Node.js ≥ 24，无第三方运行时依赖。配套工作区 `cortico-world-self-evolution@4.1.0` 在 Linux 启用用户级 systemd 时可让普通后台命令跨重载保活。Windows / macOS 后台作业随宿主进程运行。
 
 ## 组件关系 / Works With
 
@@ -18,7 +18,7 @@
 
 - **搭配工作区 World（按需组合）**：副脑通常同时挂载 [`cortico-world-self-evolution`](https://www.npmjs.com/package/cortico-world-self-evolution)（全权限顺手版）或 [`cortico-world-super-agent`](https://www.npmjs.com/package/cortico-world-super-agent)（沙箱版）来实际读写与执行任务；主脑无需安装本包，直接通过内置 `peer-cli` 或仓库中的 `toolkit/bin/dispatch` 向副脑派单。
 - **配套 Core 补丁（可选）**：[`deploy/allow-self-patch.patch`](https://github.com/rtmhjx/cortico-world-self-evolution/tree/main/packages/cortico-world-peer-stream/deploy) 用于在副脑剥离 `self_memory_patch` 权限；主脑侧可选应用仓库 [`runtime-patches/`](https://github.com/rtmhjx/cortico-world-self-evolution/tree/main/runtime-patches)。
-- 工作区与 `cortico-world-dynamic-operator` 可分别安装，也可使用源码构建的 `cortico-world-workspace-operator` 组合包。副流授权和回调仍由本包管理。
+- 工作区 4.1.0 的内置算子默认关闭。需要时可启用 `worlds.workspace.operator.enabled`。也可分别安装工作区与独立的 `cortico-world-dynamic-operator`，也可使用源码构建的 `cortico-world-workspace-operator` 组合包。副流授权和回调仍由本包管理。
 
 ## 回报与验收
 
@@ -96,7 +96,7 @@ const expected = {
 ## Install
 
 ```bash
-npm install --save-exact cortico-world-peer-stream@4.0.0
+npm install --save-exact cortico-world-peer-stream@4.1.0
 ```
 
 Full documentation and deployment templates: <https://github.com/rtmhjx/cortico-world-self-evolution>

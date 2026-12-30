@@ -1,6 +1,6 @@
-# Coo / Cortico 离线 World 套件 · Step 4 · 4.0.0
+# Coo / Cortico 离线 World 套件 · Step 4 · 4.1.0
 
-工作区、算子、副流、手机、桌面、工作区与算子合包及可选工具链统一为 4.0.0。独立的只读顾问 `cortico-world-step4-advisory@4.0.0` 另行分发。它的 `step4_advise` 只分析传入的材料，无法授权执行、写入实验账本或上线变更。离线组合无需安装顾问。
+工作区、算子、副流、手机、桌面、工作区与算子合包及可选工具链统一为 4.1.0。独立的只读顾问 `cortico-world-step4-advisory@4.1.0` 另行分发。它的 `step4_advise` 只分析传入的材料，无法授权执行、写入实验账本或上线变更。离线组合无需安装顾问。
 
 面向已有的 API 6 扩展宿主。默认的 `--profile minimal` 只安装 **工作区与按需算子合包**。新部署从一个工作区开始，可以读写、编辑、搜索、执行命令、查看作业，并用 `world_operator` 按需装载其他 World。只有选中并在宿主启用的组件才会把工具交给模型。
 
@@ -39,7 +39,7 @@ node install.mjs --target ../legacy-extensions --profile split
 | --- | --- |
 | `--profile minimal` | 默认组合 |
 | `--profile split` | 两个独立包，保留两段配置 |
-| `--profile workspace` | 只有六个工作区工具 |
+| `--profile workspace` | 默认六个工作区工具，可启用内置算子 |
 | `--profile operator` | 独立算子入口 |
 | `--profile worker` | 仅副流回报桥 |
 | `--profile mobile` 或 `--profile desktop` | 仅对应设备组件 |
@@ -83,6 +83,8 @@ python3 -B -m unittest discover -s toolkit/tests
 
 ## 4　从独立版迁移与回退
 
+`--profile workspace` 与 npm 工作区包都包含可选算子。将 `worlds.workspace.operator.enabled` 设为 `true` 并重启，才会加入 `world_operator`。`--profile minimal` 使用兼容的组合包，默认启用算子。`--profile split` 仍使用独立算子，保持内置算子关闭。只选一个 `workspace` 和一个算子入口。顾问按需注册示例见工作区包的 README。
+
 在切换前备份扩展目录、完整配置、提示词覆盖、动态规则文件及对应部署数据。停止相关实例，在副本上演练。核对开启状态和存储路径。旧工作区设置仍在 `worlds.workspace`。把 `worlds.world-operator` 移入 `worlds.workspace.operator`。如果旧部署只有工作区且希望保持原能力，显式设置 `operator.enabled` 为 `false`。
 
 随合包附带配置转换脚本。以下命令用于支持输入重定向的 shell。输入输出必须是不同的本地副本。文件可能包含敏感设置，应留在本机。
@@ -108,7 +110,7 @@ node merge-workspace-config.mjs < ../config.backup.json > ../config.candidate.js
 | --- | --- | --- | --- | --- |
 <!--PACKAGES-->
 
-`manifest.json` 记录归档 SHA-256、版本、引擎、组合与工具。`inventory/` 提供逐包文件摘要。`verification.json` 来自本次离线安装和 API 6 验收，记录测试所用 Core 的源码摘要，并包含宿主主会话、实际环境段字符数和工具参数表 UTF-8 字节数。实测环境段同时提供原始和根目录归一后的计数，归一时以 `/data/workspace` 替换临时工作区路径，字节数取名称、描述、参数的紧凑 JSON，不能直接换算成模型 token 或实测费用。
+`manifest.json` 记录归档 SHA-256、版本、引擎、组合与工具。`inventory/` 提供逐包文件摘要。`verification.json` 的 `workspaceOptIn` 对照了工作区单包显式启用算子与兼容组合包的工具和环境段。该文件来自本次离线安装和 API 6 验收，记录测试所用 Core 的源码摘要，并包含宿主主会话、实际环境段字符数和工具参数表 UTF-8 字节数。实测环境段同时提供原始和根目录归一后的计数，归一时以 `/data/workspace` 替换临时工作区路径，字节数取名称、描述、参数的紧凑 JSON，不能直接换算成模型 token 或实测费用。
 
 验证采用临时空部署、合成手机事件和模拟桌面驱动。未连接手机、桌面、模型、真实派单端或线上服务。Fast-CUA 的静态目录覆盖多种驱动，运行实例会填入配置默认值，按平台省去部分字段，详见 `instanceSchemaDifferences` 和 `warnings`。运行能力以实际宿主、注册情况、设备权限及回执为准。
 

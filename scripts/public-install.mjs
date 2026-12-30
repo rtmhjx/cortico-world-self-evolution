@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
 
-export const RELEASE = '4.0.0';
+export const RELEASE = '4.1.0';
 export const TOOLKIT_BINS = Object.freeze([
   'bin/evo', 'bin/kit', 'bin/dispatch', 'kit/scripts/dispatch', 'kit/scripts/disk-audit',
 ]);

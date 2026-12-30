@@ -1,9 +1,9 @@
 {
   "name": "cortico-world-self-evolution",
-  "version": "4.0.0",
+  "version": "4.1.0",
   "license": "(AGPL-3.0-only OR LicenseRef-rtmhjx-Commercial)",
   "type": "module",
-  "description": "Step 4 · 以顺手为第一原则的宿主机工作区 World：行哈希锚点编辑、#symbol 切片、10 秒软超时自动转后台、常驻 REPL 会话、写后语法门禁与 preimage 原子回滚。",
+  "description": "Step 4 · 宿主工作区、行哈希编辑、后台作业和回滚。可在同一 World 显式启用按需算子。",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/rtmhjx/cortico-world-self-evolution.git",
@@ -45,14 +45,16 @@
     "locales": {
       "zh": {
         "displayName": "自我进化 · 工具",
-        "description": "以顺手为第一原则的宿主机工作区 World：行哈希锚点编辑、#symbol 切片、10 秒软超时自动转后台、常驻 REPL 会话、写后语法门禁与 preimage 原子回滚。"
+        "description": "Step 4 · 宿主工作区、行哈希编辑、后台作业和回滚。可在同一 World 显式启用按需算子。"
       },
       "en": {
         "displayName": "Self Evolution · Tools",
-        "description": "Ergonomics-first host workspace World for Cortico: N:hh| line-hash edits, #symbol slices, 10s auto-backgrounding, persistent REPL sessions, post-write syntax gate, and atomic preimage rollback."
+        "description": "Six permission-gated workspace tools, hash-anchored edits, background jobs and rollback. Opt in to a local World operator in the same workspace."
       }
     },
-    "icon": "assets/icon.png"
+    "icon": "assets/icon.png",
+    "webUiClient": "dist/webui.js",
+    "webUiStyle": "dist/webui.css"
   },
   "files": [
     "bin",
@@ -65,12 +67,17 @@
     "README.md",
     "LICENSE",
     "assets",
-    "LICENSES"
+    "LICENSES",
+    "operator",
+    "dist",
+    "PROFILE_PROMPT.md"
   ],
   "scripts": {
     "describe": "node scripts/describe.mjs",
-    "prepack": "node scripts/describe.mjs --check",
-    "test": "node --test \"test/**/*.test.mjs\""
+    "prepack": "node scripts/sync-operator.mjs --check && node scripts/describe.mjs --check",
+    "test": "node --test \"test/**/*.test.mjs\"",
+    "sync:operator": "node scripts/sync-operator.mjs --write",
+    "check:operator": "node scripts/sync-operator.mjs --check"
   },
   "author": "rtmhjx (https://github.com/rtmhjx)",
   "homepage": "https://github.com/rtmhjx/cortico-world-self-evolution#readme",

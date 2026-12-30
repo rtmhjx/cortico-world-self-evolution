@@ -4,6 +4,8 @@
 
 ## 安装
 
+4.1.0 起，在线用户只需 `npm install --save-exact cortico-world-self-evolution@4.1.0`，并显式设置 `worlds.workspace.operator.enabled=true`。独立工作区默认关闭算子。本页的离线组合包仍默认开启，入口和配置结构相同。两种方式选一种，独立算子不能同时启用。
+
 在源码仓库执行 `node scripts/pack-workspace.mjs ./build/workspace-operator`，指定一个新的输出目录。需要 Node.js 24 或更新版本和 npm。构建过程离线完成。
 
 - Cortico WebUI 的「扩展」里，选择本机目录 `build/workspace-operator/cortico-world-workspace-operator`。目录通过链接安装，使用期间保留该目录。也可在已经初始化的 Cortico `extensions` 工作区用 `corepack pnpm add /absolute/path/to/package.tgz` 安装同目录生成的归档。

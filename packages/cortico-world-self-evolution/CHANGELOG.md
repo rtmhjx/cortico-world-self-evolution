@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 4.1.0 · Step 4
+
+- 工作区 npm 包可显式开启内置按需算子。保持六工具默认值和原权限，兼容独立版与离线组合迁移。
 
 - 启用执行权限后，脚本、常驻会话、整批步骤和搜索均遵守 `defaultWaitSec` 前台上限。请求更长等待时，后台回执会注明实际限制。作业硬超时与后续 `workspace_job` 等待保持独立。感谢 [HorizonCloudy 的场景反馈](https://github.com/rtmhjx/cortico-world-self-evolution/pull/1)。
 

@@ -12,12 +12,8 @@ const workspace = join(packages, 'cortico-world-self-evolution');
 const operator = join(packages, 'cortico-world-dynamic-operator');
 const read = file => readFileSync(file, 'utf8');
 const writeJson = (file, value) => writeFileSync(file, JSON.stringify(value, null, 2) + '\n');
-const entry = `import { fileURLToPath } from 'node:url';
-import workspace from './src/world.mjs';
-import operator from './operator/src/world.mjs';
-import { composeWorkspace } from './compose.mjs';
-
-export default composeWorkspace(workspace, operator, fileURLToPath(new URL('./PROFILE_PROMPT.md', import.meta.url)));
+const entry = `import { createCombinedProfile } from './src/world.mjs';
+export default createCombinedProfile();
 `;
 
 function manifest() {
@@ -39,7 +35,7 @@ function manifest() {
     repository: { ...ws.repository, directory: 'scripts/workspace-profile' },
     main: './index.mjs',
     exports: { '.': './index.mjs', './package.json': './package.json' },
-    files: [...ws.files, 'index.mjs', 'compose.mjs', 'operator', 'PROFILE_PROMPT.md', 'dist'],
+    files: [...ws.files, 'index.mjs'],
     components: { [ws.name]: ws.version, [op.name]: op.version },
     cortico: {
       ...ws.cortico,
@@ -63,6 +59,7 @@ function npmPack(dir) {
 export async function packWorkspace(destination) {
   if (!destination) throw new Error('Usage: node scripts/pack-workspace.mjs <new-output-directory>');
   const root = resolve(destination);
+  execFileSync(process.execPath, [join(workspace, 'scripts/sync-operator.mjs'), '--check']);
   const pkg = manifest();
   const dir = join(root, pkg.name);
   mkdirSync(dirname(root), { recursive: true });
@@ -70,19 +67,15 @@ export async function packWorkspace(destination) {
   try {
     mkdirSync(dir);
     const copy = (from, to) => cpSync(from, to, { recursive: true, filter: path => !path.endsWith('.DS_Store') });
-    for (const part of ['bin', 'src', 'skills', 'ENV_PROMPT.md', 'CHANGELOG.md', 'assets', 'LICENSE', 'LICENSES']) {
-      copy(join(workspace, part), join(dir, part));
+    for (const part of pkg.files) {
+      if (!['README.md', 'describe.json', 'package.json', 'index.mjs'].includes(part)) {
+        copy(join(workspace, part), join(dir, part));
+      }
     }
-    for (const part of ['src', 'experience-cards', 'ENV_PROMPT.md', 'CHANGELOG.md']) {
-      copy(join(operator, part), join(dir, 'operator', part));
-    }
-    copy(join(operator, 'dist'), join(dir, 'dist'));
-    for (const part of ['compose.mjs', 'README.md']) copy(join(here, 'workspace-profile', part), join(dir, part));
+    copy(join(here, 'workspace-profile/README.md'), join(dir, 'README.md'));
     writeFileSync(join(dir, 'index.mjs'), entry);
     writeJson(join(dir, 'package.json'), pkg);
-    const content = [workspace, operator].map(source => read(join(source, 'ENV_PROMPT.md')).trim()).join('\n') + '\n';
-    writeFileSync(join(dir, 'PROFILE_PROMPT.md'), content);
-
+    const content = read(join(dir, 'PROFILE_PROMPT.md'));
     const { default: def } = await import(pathToFileURL(join(dir, 'index.mjs')));
     const prompts = [{ key: `worlds.${def.id}.envPrompt`, role: 'envPrompt', title: def.label, content }];
     writeJson(join(dir, 'describe.json'), { ...def.describe, prompts });

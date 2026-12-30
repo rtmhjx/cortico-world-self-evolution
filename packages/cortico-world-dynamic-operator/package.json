@@ -1,6 +1,6 @@
 {
   "name": "cortico-world-dynamic-operator",
-  "version": "4.0.0",
+  "version": "4.1.0",
   "type": "module",
   "description": "Step 4 · Zero-dependency Cortico World API 6 dynamic operator bridge and Experience Card injector with native WebUI rules & runtime panels, per-world idle TTL, zero-restart hot reload, and installed World discovery.",
   "main": "./src/world.mjs",

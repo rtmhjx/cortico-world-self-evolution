@@ -67,7 +67,7 @@ class EvidenceTest(unittest.TestCase):
         for tool in ("evo", "kit", "dispatch"):
             result = subprocess.run([sys.executable, str(ROOT / "bin" / tool), "--version"],
                                     cwd=self.base, env=self.env, capture_output=True, text=True, check=True)
-            self.assertEqual(result.stdout.strip(), f"{tool} 4.0.0")
+            self.assertEqual(result.stdout.strip(), f"{tool} 4.1.0")
         self.assertFalse(self.ledger.exists())
 
     def test_module_entrypoint_and_script_share_the_verdict_rules(self):
