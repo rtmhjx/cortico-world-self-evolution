@@ -36,7 +36,7 @@ const PACKAGES = [
     bin: { wse: 'bin/wse.mjs' }, extras: ['assets', 'bin', 'skills', 'CHANGELOG.md'],
   },
   {
-    id: 'peer_stream', minTests: 68,
+    id: 'peer_stream', minTests: 68, prepack: true,
     bin: { 'peer-cli': 'src/peer-cli.mjs' }, extras: ['deploy', 'assets', 'CHANGELOG.md'],
   },
   {
@@ -56,6 +56,9 @@ function packageChecks(pkg) {
   if (pkg.id === 'self_evolution') {
     add('describe_check', process.execPath, ['scripts/describe.mjs', '--check']);
     add('sync_algos', process.execPath, ['scripts/sync-algos-check.mjs']);
+  }
+  if (pkg.id === 'peer_stream') {
+    add('describe_check', process.execPath, ['scripts/describe.mjs', '--check']);
   }
   if (pkg.id === 'dynamic_operator') {
     add('describe_check', 'npm', ['run', 'describe:check']);

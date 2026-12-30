@@ -1173,6 +1173,112 @@ class TestDiskAuditPerfPriorityAndExtensions(unittest.TestCase):
             self.assertEqual(data_to["scan"]["incomplete_top_dirs"], ["/etc", "/snap", "/tmp"])
             self.assertEqual(data_to["scan"]["bytes_scanned"], 800 + 300)
 
+    def test_fair_roots_prevents_starvation_and_tracks_incomplete_top_dirs(self) -> None:
+        mod = _load_mod()
+        with tempfile.TemporaryDirectory(prefix="disk-audit-fair-roots-") as td:
+            base = Path(td)
+            root_a = base / "root_a"
+            root_b = base / "root_b"
+            _write_sized(root_a / "a1" / "f1.bin", 100)
+            _write_sized(root_a / "a2" / "f2.bin", 200)
+            _write_sized(root_a / "a3" / "f3.bin", 300)
+            _write_sized(root_b / "b1" / "g1.bin", 4096)
+
+            # Fair multi-root budget (default): root_a gets half of 10s (deadline=5.0s),
+            # times out after scanning root_a + 1 child, leaving root_b plenty of budget.
+            fair_ticks = iter([0.0, 0.0, 1.0, 2.0, 5.5, 5.5, 6.0, 7.0, 7.5])
+            data_fair = mod.audit_disk_usage(
+                roots=[str(root_a), str(root_b)],
+                min_mb=0,
+                timeout_sec=10.0,
+                monotonic_fn=lambda: next(fair_ticks, 7.5),
+            )
+            self.assertTrue(data_fair["limits"]["fair_roots"])
+            self.assertTrue(data_fair["scan"]["timed_out"])
+            self.assertEqual(data_fair["scan"]["pending_dirs"], 2)
+            top_paths_fair = {row["path"] for row in data_fair["top_dirs"]}
+            self.assertIn(str(root_b / "b1"), top_paths_fair)
+            inc_fair = data_fair["scan"]["incomplete_top_dirs"]
+            self.assertEqual(len(inc_fair), 2)
+            self.assertTrue(all(p.startswith(str(root_a) + os.sep) for p in inc_fair))
+            self.assertNotIn(str(root_b), inc_fair)
+            self.assertNotIn(str(root_b / "b1"), inc_fair)
+
+            # Sequential shared budget (--no-fair-roots): root_a exhausts the full 10s
+            # deadline, starving root_b and recording root_b in incomplete_top_dirs.
+            seq_ticks = iter([0.0, 0.0, 1.0, 11.0, 11.5])
+            data_seq = mod.audit_disk_usage(
+                roots=[str(root_a), str(root_b)],
+                min_mb=0,
+                timeout_sec=10.0,
+                fair_roots=False,
+                monotonic_fn=lambda: next(seq_ticks, 11.5),
+            )
+            self.assertFalse(data_seq["limits"]["fair_roots"])
+            self.assertTrue(data_seq["scan"]["timed_out"])
+            self.assertEqual(data_seq["scan"]["pending_dirs"], 4)
+            top_paths_seq = {row["path"] for row in data_seq["top_dirs"]}
+            self.assertNotIn(str(root_b / "b1"), top_paths_seq)
+            inc_seq = data_seq["scan"]["incomplete_top_dirs"]
+            self.assertIn(str(root_b), inc_seq)
+            self.assertEqual(
+                inc_seq,
+                sorted([str(root_a / "a1"), str(root_a / "a2"), str(root_a / "a3"), str(root_b)]),
+            )
+
+    def test_cli_fair_roots_flags_and_text_output(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="disk-audit-cli-fair-") as td:
+            base = Path(td)
+            root_a = base / "r1"
+            root_b = base / "r2"
+            _write_sized(root_a / "x.bin", 128)
+            _write_sized(root_b / "y.bin", 256)
+
+            res_default = subprocess.run(
+                [
+                    sys.executable, "-B", str(SCRIPT_PATH),
+                    "--root", str(root_a), "--root", str(root_b),
+                    "--min-mb", "0", "--json",
+                ],
+                capture_output=True,
+                text=True,
+                env=_clean_env(),
+                timeout=15,
+            )
+            self.assertEqual(res_default.returncode, 0, res_default.stderr)
+            data_default = json.loads(res_default.stdout)
+            self.assertTrue(data_default["limits"]["fair_roots"])
+            self.assertEqual(data_default["scan"]["bytes_scanned"], 128 + 256)
+
+            res_no_fair = subprocess.run(
+                [
+                    sys.executable, "-B", str(SCRIPT_PATH),
+                    "--root", str(root_a), "--root", str(root_b),
+                    "--no-fair-roots", "--min-mb", "0", "--json",
+                ],
+                capture_output=True,
+                text=True,
+                env=_clean_env(),
+                timeout=15,
+            )
+            self.assertEqual(res_no_fair.returncode, 0, res_no_fair.stderr)
+            data_no_fair = json.loads(res_no_fair.stdout)
+            self.assertFalse(data_no_fair["limits"]["fair_roots"])
+
+            res_text = subprocess.run(
+                [
+                    sys.executable, "-B", str(SCRIPT_PATH),
+                    "--root", str(root_a), "--root", str(root_b),
+                    "--fair-roots", "--min-mb", "0",
+                ],
+                capture_output=True,
+                text=True,
+                env=_clean_env(),
+                timeout=15,
+            )
+            self.assertEqual(res_text.returncode, 0, res_text.stderr)
+            self.assertIn("fair_roots=True", res_text.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

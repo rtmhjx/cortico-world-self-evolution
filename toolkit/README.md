@@ -90,9 +90,12 @@ without aborting, and never creates, modifies, moves, truncates, or deletes file
   repeatable `--exclude PATH` (relative paths apply per scan root; recorded under
   `limits.exclude` and `scan.excluded_skipped`).
 - When scanning `/`, a dual-priority BFS queue defers `/usr`, `/tmp`, `/etc`, and
-  `/snap` behind higher-priority paths. If `--timeout-sec` triggers early,
-  `scan.incomplete_top_dirs` lists top-level directories with unfinished traversal in
-  both JSON and text output.
+  `/snap` behind higher-priority paths. When scanning multiple roots with a
+  `--timeout-sec` budget, `--fair-roots` (enabled by default; disable via
+  `--no-fair-roots`) divides the remaining time budget fairly across remaining
+  roots so an early large tree cannot starve later roots. If a deadline triggers
+  early, `scan.incomplete_top_dirs` lists top-level directories (or skipped roots)
+  with unfinished traversal in both JSON and text output.
 - Bucket safety tags prioritize `PROTECTED` (database files, credential files and auth
   dirs such as `.ssh`/`.gnupg`/`.aws`/`.kube`/`.config/gh`, `deployment/data`, git
   worktrees, and `DISK_AUDIT_PROTECTED_DIRS`), followed by `SAFE_ARCHIVE`

@@ -10,7 +10,7 @@
     },
     {
       "name": "disk-audit",
-      "summary": "Read-only single-filesystem disk usage auditor and conservative cleanup planner (--json, --plan, --root/--path, --exclude, --timeout-sec, --strict-exit)",
+      "summary": "Read-only single-filesystem disk usage auditor and conservative cleanup planner (--json, --plan, --root/--path, --exclude, --timeout-sec, --fair-roots/--no-fair-roots, --strict-exit)",
       "sourceRun": "oss-backport",
       "createdAt": "2026-12-30T02:00:00+08:00",
       "smokeTest": "tests/test_disk_audit.py"
