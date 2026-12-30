@@ -8,7 +8,7 @@ A lightweight, dependency-free Python 3 toolkit implementing the closed-loop tel
 |---|---|---|
 | `evo` (`evo/evo.py`) | Read-only log telemetry judge + append-only evolution ledger | `evo stats`, `evo failures`, `evo signals`, `evo brief`, `evo ledger list\|add\|verdict` |
 | `kit` (`kit/kit.py`) | Deterministic skill script registry with 30-day usage & staleness tracking | `kit ls`, `kit help <skill>`, `kit test [<skill>]`, `kit <skill> ...` |
-| `dispatch` (`kit/scripts/dispatch`) | Unified delegation CLI (`peer` / `subagent` / `codex`) with preflight checks & episode telemetry | `dispatch status`, `dispatch send`, `dispatch steer`, `dispatch cancel`, `dispatch finish`, `dispatch history` |
+| `dispatch` (`kit/scripts/dispatch`) | Unified delegation CLI (`peer` / `subagent` / `codex`) with preflight checks & episode telemetry | `dispatch status`, `dispatch send`, `dispatch steer`, `dispatch cancel`, `dispatch finish`, `dispatch history`, `dispatch reconcile` |
 | `disk-audit` (`kit/scripts/disk-audit`) | Read-only single-filesystem disk usage auditor & conservative cleanup planner | `kit disk-audit`, `kit disk-audit --json`, `kit disk-audit --plan`, `kit disk-audit --strict-exit` |
 
 ## Configuration via Environment Variables
@@ -118,6 +118,14 @@ when a user systemd session is reachable, and probes the started unit PID via
   `subprocess.Popen` if `systemd-run --user` is disabled, unavailable, or fails (raising
   an error with no child started); outside it, `dispatch` warns and falls back to
   `subprocess.Popen`.
+- Non-interactive `codex exec` launches default to `--config 'approval_policy="never"'`
+  (overridable via target `approvalPolicy` / `approval_policy` or explicit CLI flags) so
+  detached runs do not hang waiting for interactive approval.
+- `dispatch status`, `dispatch finish`, and `dispatch reconcile` detect Ubuntu AppArmor
+  `unprivileged_userns` `bwrap` loopback failures (`RTM_NEWADDR: Operation not permitted`)
+  from reasons, `codex-last-message.txt`, or the tail of `codex-run.log` and surface a
+  structured `codex_bwrap_apparmor_userns` diagnostic hint (automatically cleared after a
+  subsequent `done` episode).
 
 ## Running Tests
 
