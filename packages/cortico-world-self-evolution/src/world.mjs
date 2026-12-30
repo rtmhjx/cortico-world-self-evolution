@@ -3,6 +3,8 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defaults, ID, legacyConfigKeys, parseConfig } from './config.mjs';
+import { composeWorkspace, renderPromptWithVars } from './compose.mjs';
+import operator from '../operator/src/world.mjs';
 import { JobManager } from './io/jobs.mjs';
 import { posixShell, privateMode, windows } from './io/platform.mjs';
 import { readLogView } from './io/proc.mjs';
@@ -67,15 +69,6 @@ function completionStatus(rec) {
   return { phase: 'unknown', outcome: 'unknown' };
 }
 
-function renderPromptWithVars(template, vars) {
-  return template.replace(/\{\{\s*([\w.]+)\s*(?:\|([^}]*))?\}\}/g, (whole, name, fallback) => {
-    if (!Object.prototype.hasOwnProperty.call(vars, name)) return whole;
-    const value = vars[name] ?? '';
-    if (value !== '') return value;
-    return fallback === undefined ? '' : fallback.trim();
-  }).trim();
-}
-
 async function deliverCompletion(host, rec, secretValues) {
   if (typeof host?.pushEvent !== 'function') return;
   const exitLabel = rec.code ?? rec.signal ?? 'null';
@@ -112,7 +105,7 @@ async function warnMigration(stateDir, keys) {
 }
 
 /** Create a lightweight World instance: startup-only config/secrets, tool handlers, single-point redaction. */
-export function createWorld(ctx = {}, deps = {}) {
+function createFilesWorld(ctx = {}, deps = {}) {
   const config = parseConfig(ctx);
   const shell = windows ? 'PowerShell' : basename(posixShell);
   const legacyKeys = legacyConfigKeys(ctx);
@@ -237,9 +230,16 @@ export function createWorld(ctx = {}, deps = {}) {
   };
 }
 
-export default {
+const files = {
   id: ID, label: '自我进化 · 工具', defaults,
   preflight(ctx) { parseConfig(ctx); },
-  create: createWorld,
+  create: createFilesWorld,
   describe: { tools: describeWorkspaceTools(), events: WORKSPACE_EVENTS },
 };
+
+// Both distributions compose the unwrapped definition exactly once.
+const combinedPrompt = fileURLToPath(new URL('../PROFILE_PROMPT.md', import.meta.url));
+const workspace = composeWorkspace(files, operator, combinedPrompt, { enabledByDefault: false });
+export const createWorld = workspace.create;
+export default workspace;
+export const createCombinedProfile = () => composeWorkspace(files, operator, combinedPrompt);

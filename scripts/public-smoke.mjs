@@ -60,7 +60,7 @@ async function validateWorlds(ext, items, folder, tag) {
     assert.deepEqual(catalogue.failures, [], item.name + ' ' + catalogue.failures.join(', '));
     for (const message of catalogue.warnings) data.warnings.push(item.name + ': ' + message);
     for (const warning of report.warnings) data.warnings.push(item.name + ': ' + warning);
-    const template = readFileSync(join(path, existsSync(join(path, 'PROFILE_PROMPT.md')) ? 'PROFILE_PROMPT.md' : 'ENV_PROMPT.md'), 'utf8').trim();
+    const template = readFileSync(join(path, item.name === manifest.packages.combined.name ? 'PROFILE_PROMPT.md' : 'ENV_PROMPT.md'), 'utf8').trim();
     const doc = desc.prompts.find(p => p.role === 'envPrompt');
     assert.equal(doc?.content?.trim(), template, item.name + ' 环境模板与目录不一致');
     for (const name of item.tools) {
@@ -71,7 +71,7 @@ async function validateWorlds(ext, items, folder, tag) {
   return [...seen.keys()];
 }
 
-async function assemble(ext, items, folder, tag, botId, expected) {
+async function assemble(ext, items, folder, tag, botId, expected, optIn = false) {
   const packageDir = rootOf[botId];
   const { default: definition } = await lib(join(packageDir, botId === 'coo' ? 'src/index.ts' : 'index.ts'));
   const bot = withWorlds(definition, ext.worlds);
@@ -81,6 +81,10 @@ async function assemble(ext, items, folder, tag, botId, expected) {
     const section = config.worlds[item.id];
     check(section.enabled === false, item.id + ' 新装自动启用');
     Object.assign(section, fragment.worlds[item.id]);
+    if (optIn) {
+      assert.equal(section.operator.enabled, false);
+      section.operator.enabled = true;
+    }
   }
   const loaded = fakeLoadedConfig(config, { scratchDir: join(work, tag, botId), packageDir, repoRoot: cortico });
   // This fixture models adding these Worlds to a bot, not bundling the app's own channels.
@@ -112,8 +116,14 @@ async function assemble(ext, items, folder, tag, botId, expected) {
       if (item.tools.includes('world_operator')) check(envPrompt.includes('world_operator'), '算子段遗漏');
       if (item.tools.includes('workspace_read')) check(envPrompt.includes('workspace'), '工作区环境段遗漏');
       const desc = read(join(folder, 'node_modules', item.name, 'describe.json'));
+      if (optIn) {
+        // One workspace package, compared to the independently installed
+        // operator contract. No second World is mounted in this instance.
+        desc.tools.push(...read(join(installed.get('operator').folder, 'node_modules',
+          manifest.packages.operator.name, 'describe.json')).tools);
+      }
       const runtime = worlds.find(w => w.id === id).tools();
-      assert.deepEqual(order(runtime.map(t => t.name)), order(item.tools));
+      assert.deepEqual(order(runtime.map(t => t.name)), order(optIn ? expected : item.tools));
       for (const t of runtime) {
         const declared = desc.tools.find(d => d.name === t.name);
         const actual = JSON.parse(JSON.stringify(spec(t)));
@@ -159,7 +169,9 @@ async function scenario(tag, profile, extras, cli = false) {
   data.installations++;
   const ext = await loadExtensions(cortico, { dir: folder });
   const expected = await validateWorlds(ext, items, folder, tag);
-  assert.equal(ext.webUiAssets.length, expected.includes('world_operator') ? 1 : 0, '算子 WebUI 资源挂载异常');
+  // WebUI assets are package-scoped. A dormant operator exposes no panel.
+  assert.equal(ext.webUiAssets.length, items.filter(item => ['workspace', 'world-operator'].includes(item.id)).length,
+    '算子 WebUI 资源挂载异常');
   const result = { packages: items.length, names: expected, bots: {} };
   for (const bot of Object.keys(rootOf)) result.bots[bot] = await assemble(ext, items, folder, tag, bot, expected);
   data.profiles[tag] = result;
@@ -172,6 +184,18 @@ await scenario('legacyFull', 'split', 'peer,mobile,desktop');
 await scenario('full', 'minimal', 'peer,mobile,desktop');
 for (const name of ['operator', 'workspace', 'worker', 'mobile', 'desktop']) await scenario(name, name);
 await scenario('workspaceWorker', 'workspace', 'peer', true);
+
+data.workspaceOptIn = {};
+for (const bot of Object.keys(rootOf)) {
+  const { ext, folder, items } = installed.get('workspace');
+  const reference = data.profiles.minimal.bots[bot];
+  const result = await assemble(ext, items, folder, 'workspace-opt-in', bot, data.profiles.minimal.names, true);
+  for (const field of ['normalizedEnvBytes', 'normalizedSegmentBytes', 'schemaBytes', 'tools']) {
+    assert.equal(result[field], reference[field], field + ' differs from combined profile');
+  }
+  data.workspaceOptIn[bot] = result;
+}
+data.checks.push('workspace.explicit-operator-both-bots');
 
 function fixture(tag, id, patch = {}, extra = {}) {
   const { ext, folder, items } = installed.get(tag);
@@ -228,7 +252,7 @@ async function operator(tag, combined) {
           handler: async () => JSON.stringify({ kind: 'observation', phase: 'completed', outcome: 'succeeded' }) }],
     }; },
   };`);
-  const options = { registry: [{ id, modulePath, transport: 'ipc', toolNames: ['fixture_echo', 'coodock_use', 'cua_status'] }] };
+  const options = { enabled: true, registry: [{ id, modulePath, transport: 'ipc', toolNames: ['fixture_echo', 'coodock_use', 'cua_status'] }] };
   const { world } = fixture(tag, combined ? 'workspace' : 'world-operator', combined ? { operator: options } : options);
   const invoke = async (action, fields = {}) => asJson(await tool(world, 'world_operator', { action, ...fields }));
   await world.start(testHost);
@@ -249,7 +273,7 @@ async function operator(tag, combined) {
     const observed = await invoke('call', { id, tool: 'cua_status', args: {} });
     assert.deepEqual([queue.tool, queue.phase, queue.outcome], ['coodock_use', 'queued', 'pending']);
     assert.deepEqual([observed.tool, observed.kind, observed.outcome], ['cua_status', 'observation', 'succeeded']);
-    if (combined) {
+    if (tag === 'minimal') {
       logSample('world_operator', queue);
       logSample('world_operator', observed);
       logSample('world_operator', { output: queue });
@@ -383,6 +407,7 @@ data.checks.push('cli.wse-and-peer-cli-help');
 await workspace('minimal');
 await operator('legacyFull', false);
 await operator('minimal', true);
+await operator('workspace', true);
 await devices();
 reviewWithToolkit();
 

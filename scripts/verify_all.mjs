@@ -33,7 +33,7 @@ const REPO = 'https://github.com/rtmhjx/cortico-world-self-evolution';
 const PACKAGES = [
   {
     id: 'self_evolution', minTests: 150, prepack: true,
-    bin: { wse: 'bin/wse.mjs' }, extras: ['assets', 'bin', 'skills', 'CHANGELOG.md'],
+    bin: { wse: 'bin/wse.mjs' }, extras: ['assets', 'bin', 'skills', 'CHANGELOG.md', 'operator', 'dist', 'PROFILE_PROMPT.md'],
   },
   {
     id: 'peer_stream', minTests: 70, prepack: true,
@@ -210,10 +210,10 @@ function main() {
     },
     {
       name: 'workspace_profile',
-      minTests: 6,
+      minTests: 12,
       cwd: BUNDLE_DIR,
       cmd: process.execPath,
-      args: ['--test', 'tests/workspace-profile.test.mjs'],
+      args: ['--test', 'tests/workspace-profile.test.mjs', 'tests/workspace-embedded.test.mjs'],
     },
     {
       name: 'e2e_step2_equalization',

@@ -11,7 +11,7 @@ description: 对照宿主工具、动态算子和派单回执，按实际任务�
 |---|---|---|
 | 处理宿主文件或运行作业 | `cortico-world-self-evolution` | `workspace_*`，前像回滚 CLI 为 `wse` |
 | 按需复用 World | `cortico-world-dynamic-operator` | `world_operator` |
-| 同时使用上面两类能力 | 源码构建的 `cortico-world-workspace-operator` | 一个 `workspace`，默认七个工具 |
+| 同时使用上面两类能力 | 工作区 4.1.0 中开启 `worlds.workspace.operator.enabled` | 同一 `workspace` 增加 `world_operator`，不同时启用独立桥 |
 | 接受主流派单 | `cortico-world-peer-stream` | 独立副实例中的 `peer_report` 和 `peer-cli` |
 
 ## 工作区
@@ -35,6 +35,8 @@ description: 对照宿主工具、动态算子和派单回执，按实际任务�
 
 ## 组合与回退
 
+工作区 4.1.0 单包内置算子，默认关闭。按需启用前核对独立桥已停用。离线组合包 `cortico-world-workspace-operator` 仍默认开启。两种包使用同一 `workspace` ID，只选一种。
+
 有完整仓库时，执行 `node scripts/pack-workspace.mjs ./build/workspace-operator` 会在新目录生成可链接包和离线归档。保留原配置的副本，组合版沿用 `worlds.workspace` 的现有选项，独立版 `worlds.world-operator` 对应组合版 `worlds.workspace.operator`。旧包与组合包不能同时占用同一 World ID 或同名工具。替换后重启即可重新核对工具、目录和权限。回退可恢复独立包与原配置。组合包内 README 提供迁移命令。
 
 ## 副流与回执
@@ -53,6 +55,6 @@ description: 对照宿主工具、动态算子和派单回执，按实际任务�
 - 本仓库的 `runtime-patches/` 含 `01-host-synergy.patch` 与 `02-incomplete-truncation-hint.patch`。第三份 `03-dynamic-reload-prefix-design.md` 是设计说明。使用补丁前可对照目标宿主版本和本机行为，标准 API 6 装载不依赖补丁。
 - 同一模型可经不同供应商和传输路径调用。工具是否可用、`reasoning_text` 是否透传、上下文上限与错误行为均以当前端点和实测回执为准。
 
-## Step 4 · 4.0.0
+## Step 4 · 4.1.0
 
 使用 `cortico-world-step4-advisory` 的 `step4_advise` 做只读复核。选择同一流、模型与目标的真实样本，固定比较窗口和撤回条件。检查对照是否完整，先看失败与未知结果，再决定保留做法还是继续观察。`peer_report` 表示汇报，独立验收需要另有依据。工作区和副流可以在没有建议工具的情况下运行。

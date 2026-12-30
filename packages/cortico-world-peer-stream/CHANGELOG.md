@@ -1,5 +1,9 @@
 # Changelog
 
+## 4.1.0 · Step 4
+
+- 与工作区、算子及可选工具链统一到 4.1.0。派单、修订和回调继续由独立副实例处理。
+
 ## 4.0.0 · Step 4
 
 - 明确派单适用范围。工具参数随 `strictFence` 和 `verifyArtifacts` 配置变化。上报回执增加 `phase`、`outcome` 与 `artifactCheck`，区分回调接收与内容验收。

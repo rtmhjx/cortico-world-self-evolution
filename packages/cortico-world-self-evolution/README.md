@@ -1,10 +1,10 @@
-# 自我进化 · 工具（cortico-world-self-evolution） (v4.0.0)
+# 自我进化 · 工具（cortico-world-self-evolution） (v4.1.0)
 
-## Step 4 · 4.0.0
+## Step 4 · 4.1.0
 
 按当前宿主权限生成工具说明。检查后台命令时跟踪作业终态，保留前像用于回退。[独立 Step 4 建议](https://github.com/rtmhjx/cortico-world-step4-advisory)可按需安装，读取汇总结果，不修改工作区或执行发布。
 
-**cortico-world-self-evolution 4.0.0** · [AGPL-3.0-only](./LICENSE) 允许合规商用。权属完整的新增部分可[另签商业许可](./LICENSES/LicenseRef-rtmhjx-Commercial.txt)。3.5.5 及更早已按 [MIT](./LICENSES/MIT.txt) 发布的内容保留原许可。
+**cortico-world-self-evolution 4.1.0** · [AGPL-3.0-only](./LICENSE) 允许合规商用。权属完整的新增部分可[另签商业许可](./LICENSES/LicenseRef-rtmhjx-Commercial.txt)。3.5.5 及更早已按 [MIT](./LICENSES/MIT.txt) 发布的内容保留原许可。
 
 > 以顺手为第一原则的 Cortico 宿主机工作区 World（`workspace_read` / `workspace_edit` / `workspace_write` / `workspace_search` / `workspace_run` / `workspace_job` + `wse` 前像回滚 CLI）。
 >
@@ -45,12 +45,12 @@ Use `mode: "append"` to add the supplied text, including any desired line break,
 - **Persistent stateful REPL sessions** (`shell`, `powershell`, `python`, `node`, or named sessions) via `workspace_run.session` + `workspace_job(action:"input")`.
 - **Syntax checks** across 13 code/config extensions. `wse changed` lists pending operations. `wse undo` checks the current contents before reverting. Use `--force` to discard later edits to a committed file.
 - **Single-point `.env` secret redaction** on tool receipts and background notifications.
-- **Optional operator bridge**. Registered Worlds and reference guides are available through `world_operator`. The source repository can also build a single workspace package containing this bridge.
+- **Optional operator bridge**. This package includes `world_operator` behind an explicit opt-in setting. The offline combined profile enables it by default.
 
 ## Install & Configure
 
 ```bash
-npm install --save-exact cortico-world-self-evolution@4.0.0
+npm install --save-exact cortico-world-self-evolution@4.1.0
 ```
 
 ```json
@@ -66,6 +66,51 @@ npm install --save-exact cortico-world-self-evolution@4.0.0
   }
 }
 ```
+
+## 可选算子和按需复核
+
+只安装本包即可得到一个 `workspace`。按原有权限，最多有六个工作区工具。`operator` 未配置、为空对象或 `enabled: false` 时不读取算子注册表，不启动子进程，也不增加模型工具。要启用第七个入口，请将下列字段合并到现有 `worlds.workspace`，保留工作目录、权限及其他设置，然后重启实例。
+
+```json
+{
+  "operator": {
+    "enabled": true,
+    "registry": []
+  }
+}
+```
+
+先调用 `world_operator({"action":"catalog"})`。空目录可以查内置指南。只有注册了可信模块才能调用它的工具。命令执行权限和算子授权各自独立，子进程使用宿主账户权限。即使工作区设置为只读，也要单独审查可加载的代码。将 `operator.enabled` 设回 `false` 并重启即可关闭此入口。
+
+**按需使用独立顾问**。在宿主扩展目录之外的本机目录中安装 `npm install --save-exact cortico-world-step4-advisory@4.1.0`。将下列示例中的目录换成实际位置，将对象加入上面的 `registry` 数组。相对路径从实例的 `botDir` 解析。顾问包继续单独分发，使用内置算子无需安装顾问。
+
+```json
+{
+  "id": "step4",
+  "modulePath": "/opt/optional-worlds/node_modules/cortico-world-step4-advisory/src/index.mjs",
+  "toolNames": ["step4_advise"]
+}
+```
+
+重启后向 `world_operator` 发出一次只读请求。`exec` 会在本次调用结束后释放自己的引用。查看 `output` 中的建议，设备预演不能证明已经执行。
+
+```json
+{
+  "action": "exec",
+  "id": "step4",
+  "tool": "step4_advise",
+  "args": {
+    "op": "route",
+    "events": [{"tool": "cua_act", "receipt": {"ok": true, "reason": "done", "dryRun": true}}]
+  }
+}
+```
+
+只需按需入口时，保持宿主的 `worlds.step4` 关闭。需要固定的宿主观察条件时直接配置独立顾问，动态子进程使用自己的配置。顾问不读取本机历史、不更改代码或自动上线。
+
+**升级与回退**。保留现有 `world-operator` 独立版时关闭内置算子。切换到内置版前备份配置、锁文件和规则文件，停用并移除独立入口，将 `worlds.world-operator` 移入 `worlds.workspace.operator`。已有自定义环境提示时，核对工作区覆盖能否描述已启用的算子。保持一个 `workspace`，避免与离线组合包重复安装。回退时恢复原配置与包版本。兼容的独立部署方式和迁移工具见[组合包说明](https://github.com/rtmhjx/cortico-world-self-evolution/blob/main/scripts/workspace-profile/README.md)。
+
+**English.** Install this package alone. Set `worlds.workspace.operator.enabled` to `true` and restart to expose `world_operator` alongside your permitted workspace tools. It defaults to off. Use only trusted local modules. Keep any standalone operator disabled when using this option. Static metadata shows the six standard tools. Check the live tool list after changing permissions.
 
 Full Step 4 suite (including `cortico-world-peer-stream`, Cortico Core `runtime-patches/`, `evo`/`kit`/`dispatch` toolkit, and field experience notes): <https://github.com/rtmhjx/cortico-world-self-evolution>
 

@@ -34,7 +34,7 @@ const sources = {
 const scopes = { workspace: 'workspace', operator: 'world-operator', peer: 'peer-stream', mobile: read(join(mobileRoot, 'package.json')).name.replace(/^cortico-world-/, ''), desktop: 'fast-cua', combined: 'workspace' };
 const common = ['LICENSE', 'LICENSES', 'ENV_PROMPT.md', 'README.md', 'CHANGELOG.md', 'src', 'describe.json'];
 const allowed = {
-  workspace: ['bin', 'skills'],
+  workspace: ['bin', 'skills', 'operator', 'dist', 'PROFILE_PROMPT.md'],
   operator: ['webui', 'dist', 'experience-cards', 'examples', 'scripts'],
   peer: ['deploy'],
   mobile: ['client/ModelPanel.html', 'client/DevicePanel.html', 'client/Android-Guide.html', 'client/iOS-Guide.html',

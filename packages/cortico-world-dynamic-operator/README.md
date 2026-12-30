@@ -1,29 +1,31 @@
-# 自我进化 · 经验包（cortico-world-dynamic-operator v4.0.0）
+# 自我进化 · 经验包（cortico-world-dynamic-operator v4.1.0）
 
-## Step 4 · 4.0.0
+## Step 4 · 4.1.0
 
 按已注册的 World 查目录和经验卡。复盘时保留子工具失败和未完成作业的状态。[独立 Step 4 建议](https://github.com/rtmhjx/cortico-world-step4-advisory)可按需安装，读取汇总结果，不修改工作区或执行发布。
 
-**cortico-world-dynamic-operator 4.0.0** · [AGPL-3.0-only](./LICENSE) 允许合规商用。权属完整的新增部分可[另签商业许可](./LICENSES/LicenseRef-rtmhjx-Commercial.txt)。0.1.1 及更早已按 [MIT](./LICENSES/MIT.txt) 发布的内容保留原许可。
+**cortico-world-dynamic-operator 4.1.0** · [AGPL-3.0-only](./LICENSE) 允许合规商用。权属完整的新增部分可[另签商业许可](./LICENSES/LicenseRef-rtmhjx-Commercial.txt)。0.1.1 及更早已按 [MIT](./LICENSES/MIT.txt) 发布的内容保留原许可。
 
 整包 World 按需动态加载与空闲卸载桥。Cortico 顶层只需常驻一个 `world_operator` 工具；低频或重型外部 World 平时不占顶层工具表，模型需要时按需拉起独立子进程，用完主动卸载或按空闲时长自动回收。
 
 ## 安装
 
+工作区 4.1.0 已内置可选算子。需要保留独立 `world-operator` 配置、或实例只需算子时安装本包，保持 `worlds.workspace.operator.enabled` 为 `false`。若改用内置算子，请迁移现有规则，停用独立入口并重启。
+
 原生支持 Linux / macOS / Windows，要求 Node.js ≥ 24 与 Cortico World API 6。在实例的 `extensions/` 目录执行：
 
 ```bash
 # Step 1 主实例工作区工具（可选搭配）
-npm install --save-exact cortico-world-self-evolution@4.0.0
+npm install --save-exact cortico-world-self-evolution@4.1.0
 
 # Step 1 独立副事件流（可选搭配）
-npm install --save-exact cortico-world-peer-stream@4.0.0
+npm install --save-exact cortico-world-peer-stream@4.1.0
 
 # Step 2 动态按需算子桥
-npm install --save-exact cortico-world-dynamic-operator@4.0.0
+npm install --save-exact cortico-world-dynamic-operator@4.1.0
 ```
 
-## WebUI 可视化立规矩（4.0.0）
+## WebUI 可视化立规矩（4.1.0）
 
 启用本扩展后，直接在 Cortico WebUI 打开「自我进化 · 经验包」页面即可配置三条核心规矩，保存后立即热生效，无需重启 Cortico：
 

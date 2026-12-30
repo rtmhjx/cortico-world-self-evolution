@@ -12,6 +12,8 @@
 | [cortico-world-peer-stream](packages/cortico-world-peer-stream/package.json) | `3.5.3` | `3.5.4-rc.0` |
 | [cortico-world-dynamic-operator](packages/cortico-world-dynamic-operator/package.json) | `0.1.1` | `0.2.0` |
 
+工作区 npm 包 4.1.0 和离线组合包都携带按需算子的运行资源。工作区自身声明位于 `LICENSE` 与 `LICENSES/`。算子保留对应的 `operator/LICENSE` 及 `operator/LICENSES/`，包括原有 MIT 声明。对应源文件见 [独立算子目录](packages/cortico-world-dynamic-operator/)。
+
 ## 如何使用
 
 - **公共许可**。新增代码的公共路径为 GNU AGPL 第 3 版。个人、组织和企业均可依约使用和收费，无需额外购买许可。分发时按许可保留声明、标明改动并履行对应源码义务。修改程序后供用户通过网络交互时，应向这些用户显著提供免费获取该运行版本对应源码的方式。仅运行未修改的软件无需公开自己的业务数据。

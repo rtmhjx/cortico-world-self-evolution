@@ -49,7 +49,10 @@ async function mount(name, packages) {
   mkdirSync(dir, { recursive: true });
   const loaded = await loadExtensions(scratch, { dir, given: packages });
   assert.equal(loaded.records.length, packages.length);
-  assert.equal(loaded.webUiAssets.length, 1);
+  // In 4.1 the standalone workspace also ships an optional UI bundle.
+  const uiPackages = packages.filter(dir => packageInfo(dir).cortico.webUiClient);
+  assert.ok(uiPackages.length);
+  assert.equal(loaded.webUiAssets.length, uiPackages.length);
   const bindings = new Map();
   for (const record of loaded.records) {
     assert.equal(record.loaded, true, record.reason);

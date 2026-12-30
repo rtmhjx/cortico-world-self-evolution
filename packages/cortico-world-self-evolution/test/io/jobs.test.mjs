@@ -445,7 +445,9 @@ test('surviving systemd-service watcher emits single done event via injectable p
   await sleep(45);
   assert.equal(events1.length, 0);
   state1 = 'exited';
-  for (let i = 0; i < 40 && events1.length === 0; i++) await sleep(15);
+  // Notifications follow the asynchronous final record write. Wait for that
+  // observable event, then allow more poll cycles to detect a second delivery.
+  await t.waitFor(() => assert.equal(events1.length, 1), { interval: 15, timeout: 5000 });
   await sleep(60);
   assert.equal(events1.length, 1, 'done event must fire exactly once');
   assert.equal(events1[0].id, 'j1-stub11');
@@ -564,7 +566,7 @@ test('surviving systemd-service watcher emits single done event via injectable p
     killTree: async () => true,
   });
   t.after(() => jm5.dispose());
-  for (let i = 0; i < 40 && events5.length === 0; i++) await sleep(15);
+  await t.waitFor(() => assert.equal(events5.length, 1), { interval: 15, timeout: 5000 });
   await sleep(45);
   assert.equal(events5.length, 1);
   assert.equal(events5[0].reason, 'timeout');

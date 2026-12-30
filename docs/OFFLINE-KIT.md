@@ -2,11 +2,13 @@
 
 源码版宿主使用 Cortico World API 6。只需工作区和算子时，按[组合包指南](../scripts/workspace-profile/README.md)构建即可。整套离线包额外包含副流、手机、电脑和可选命令行工具。安装器默认只装一个合并的工作区 World。
 
+工作区 4.1.0 的 npm 包已经内置可选的 `world_operator`。如果只需工作区和算子，可以安装这一个包并显式启用 `worlds.workspace.operator.enabled`。下面的离线组合仍默认开启算子。
+
 ## 从三个工作树构建
 
 使用 Node.js 24 或更新版、npm 和 Python 3.10 或更新版。运行前在自己的构建环境准备以下源码。
 
-- 当前仓库提供工作区、按需算子、副流和命令行工具。
+- 当前仓库提供工作区、按需算子、副流和命令行工具。三份工作树中参建的包须为 4.1.0。
 - `--mobile` 指向手机 World 的包目录，包含 `package.json`、`src` 与扩展声明。
 - `--desktop` 指向桌面发行版仓库根目录。它提供 `packages/cortico-world-fast-cua`、`vendor/cortico`、Coo Bot 和已按锁文件安装的工作区依赖（含 `tsx`）。构建器只把电脑 World 放入离线包。
 - `--out` 建议指向新的工作目录。它与源码分开，`checks` 和 `artifacts` 应位于同一文件系统，便于原子替换。

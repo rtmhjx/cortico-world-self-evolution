@@ -78,7 +78,7 @@ test('guides retain extension discovery as an option without forcing a tool orde
     read('../CHANGELOG.md'),
   ]);
   const { version } = JSON.parse(pkgRaw);
-  assert.equal(version, '4.0.0');
+  assert.equal(version, '4.1.0');
   for (const doc of [skill, workspaceSkill, readme]) {
     assert.ok(doc.includes('Pal-AI-Lab/cortico-extensions'));
     assert.doesNotMatch(doc, /重工程先|别急着|Market-first default|只有「确实找不到」/);

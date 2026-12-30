@@ -1,4 +1,4 @@
-# Self-Evolution Toolkit · Step 4 · 4.0.0
+# Self-Evolution Toolkit · Step 4 · 4.1.0
 
 Use this optional Python 3.10+ toolkit to review local tool receipts, track
 experiments, delegate work and audit disk usage. It uses only the standard

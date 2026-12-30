@@ -28,7 +28,11 @@ function checkArchive(dir, pkg) {
   const [pack] = JSON.parse(out);
   assert.equal(pack.name, pkg.name);
   assert.equal(pack.version, pkg.version);
-  for (const file of [...files, 'README.md']) {
+  const required = [...files, 'README.md'];
+  if (pkg.name === 'cortico-world-self-evolution') {
+    required.push(...files.map(file => 'operator/' + file));
+  }
+  for (const file of required) {
     const entry = pack.files.find(item => item.path === file);
     assert.ok(entry?.size > 0, pkg.name + ' does not ship ' + file);
   }
@@ -58,6 +62,12 @@ export function verifyLicenses({ pack = false } = {}) {
     const pkg = json(dir, 'package.json');
     assert.equal(pkg.name, item.name);
     assert.equal(pkg.license, dual, pkg.name);
+    if (pkg.name === 'cortico-world-self-evolution') {
+      const source = join(root, 'packages/cortico-world-dynamic-operator');
+      for (const rel of files) {
+        assert.equal(text(dir, 'operator/' + rel), text(source, rel), 'Embedded operator notice mismatch: ' + rel);
+      }
+    }
     assert.notEqual(pkg.version, item.previousVersion, 'Do not relabel an existing release');
     assert.equal(pkg.version, item.currentVersion ?? item.firstVersion, 'Check the release record for ' + item.name);
     checkPublicLicense(dir);
