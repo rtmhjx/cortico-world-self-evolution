@@ -10,7 +10,8 @@ import { cleanupSystemdService, probeSystemdService } from '../../src/io/proc.mj
 import { describeWorkspaceTools, getWorkspaceSpecs } from '../../src/specs.mjs';
 import { workspaceSearch } from '../../src/tools/search.mjs';
 import worldDef, { createWorld } from '../../src/world.mjs';
-import { delayed } from '../commands.mjs';
+import { delayed, node } from '../commands.mjs';
+import { workspaceJob } from '../../src/tools/job.mjs';
 
 function makeEnv(t) {
   const base = mkdtempSync(join(tmpdir(), 'w-'));
@@ -137,6 +138,7 @@ test('all workspace permission combinations expose only live tools and matching 
     if (mask & 1) {
       assert.doesNotMatch(tools.workspace_read.description, /N:hh/);
       assert.equal(tools.workspace_search.description.includes('job'), !!(mask & 4));
+      assert.equal(tools.workspace_search.description.includes('2.5s'), !!(mask & 4));
       assert.equal(tools.workspace_search.parameters.properties.context.maximum, 20);
     }
     if (mask & 4) {
@@ -300,6 +302,13 @@ test('world applies single-point secret redaction without false positives and fo
   const world = createWorld({ rootDir, stateDir, envDir }, {
     toolImpls: {
       workspace_read: fakeReadImpl,
+      async workspace_job(args, ctx) {
+        // Release the child only after the real wait handler has registered.
+        // A fixed delay can elapse during job persistence on a busy host.
+        const waiting = workspaceJob(args, ctx);
+        await writeFile(join(rootDir, 'waiter-ready'), '');
+        return waiting;
+      },
       workspace_edit: fakeEditImpl,
       workspace_write: fakeWriteImpl,
       workspace_search: async () => 'SEARCH "x" 0 hits in 0 files',
@@ -355,7 +364,10 @@ test('world applies single-point secret redaction without false positives and fo
   // 4) start(host) suppresses duplicate pushEvent while waiter active, and pushes enriched redacted completion when unawaited
   const events = [];
   await world.start({ pushEvent: async e => events.push(e) });
-  const bgOut = await world.handlers.get('workspace_run')({ ...delayed(80, 'bg-ok'), wait: 0 });
+  const bgOut = await world.handlers.get('workspace_run')({
+    ...node("const fs = require('node:fs'); const timer = setInterval(() => { if (fs.existsSync('waiter-ready')) clearInterval(timer); }, 10)"),
+    wait: 0, timeout: 10,
+  });
   assert.match(bgOut.split('\n')[0], /outcome=pending/);
   const jobId = bgOut.match(/^RUN bg id=(\S+)/)[1];
   const jobDone = await world.handlers.get('workspace_job')({ action: 'wait', id: jobId, wait: 5 });
@@ -368,8 +380,7 @@ test('world applies single-point secret redaction without false positives and fo
     wait: 0,
   });
   const autoJobId = bgAutoOut.match(/^RUN bg id=(\S+)/)[1];
-  for (let i = 0; i < 40 && events.length === 0; i++) await sleep(20);
-  assert.equal(events.length, 1);
+  await t.waitFor(() => assert.equal(events.length, 1), { timeout: 5000, interval: 20 });
   assert.equal(events[0].type, 'workspace.job');
   assert.equal(events[0].meta.jobId, autoJobId);
   assert.equal(events[0].meta.code, 7);

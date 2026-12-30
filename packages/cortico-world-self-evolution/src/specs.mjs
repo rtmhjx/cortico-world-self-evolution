@@ -67,7 +67,7 @@ export function getWorkspaceSpecs(cfg = {}) {
     },
     {
       name: 'workspace_search', tags: ['read'],
-      description: `Regex or literal search of host files (${line}text). Omit pattern for newest files. all includes hidden and ignored files.${perms.has('execute') ? ' Long searches may return a job ID.' : ''}`,
+      description: `Regex or literal search of host files (${line}text). Omit pattern for newest files. all includes hidden and ignored files.${perms.has('execute') ? ' Long searches may return a job ID after up to ' + waitDef + 's.' : ''}`,
       parameters: obj({
         pattern: neStr, path: neStr, glob: neStr, literal: bool,
         context: { type: 'integer', minimum: 0, maximum: 20 },
@@ -83,7 +83,7 @@ export function getWorkspaceSpecs(cfg = {}) {
         session: { ...neStr, description: 'Persistent shell, python, node or <lang>:<name>.' },
         steps: { type: 'array', minItems: 1, maxItems: 12, items: obj({ label: neStr, script: neStr, command: neStr, args: { type: 'array', items: str }, stdin: str }) },
         cwd: neStr, env: { type: 'object', additionalProperties: str },
-        wait: { type: 'number', minimum: 0, maximum: MAX_WAIT_SEC, description: `Seconds until background (default ${waitDef}).` },
+        wait: { type: 'number', minimum: 0, maximum: MAX_WAIT_SEC, description: `Foreground seconds. Values above ${waitDef} are capped at this deployment limit. Use 0 to background immediately.` },
         timeout: { type: 'number', minimum: 0, description: `Hard limit in seconds (0 disables, default ${timeout}).` },
       }),
     },

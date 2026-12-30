@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- 启用执行权限后，脚本、常驻会话、整批步骤和搜索均遵守 `defaultWaitSec` 前台上限。请求更长等待时，后台回执会注明实际限制。作业硬超时与后续 `workspace_job` 等待保持独立。感谢 [HorizonCloudy 的场景反馈](https://github.com/rtmhjx/cortico-world-self-evolution/pull/1)。
+
 ## 4.0.0 · Step 4
 
 - 按宿主授权和配置生成简短的能力说明与工具参数。移除模型名称推测和强制动作顺序。`workspace.job` 增加进程生命周期与退出结果。修正默认硬超时说明。

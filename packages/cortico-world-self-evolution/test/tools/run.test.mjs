@@ -101,7 +101,7 @@ test('workspaceRun suggests whole seconds without accepting strings or echoing a
   assert.equal(launch.mock.callCount(), 0);
 });
 
-test('workspaceRun forwards valid seconds and preserves the legacy waitMs cap', async () => {
+test('workspaceRun honors the deployment ceiling in both seconds and legacy milliseconds', async () => {
   const seen = [];
   const runWithWait = ({ waitSec }) => {
     seen.push(waitSec);
@@ -111,7 +111,7 @@ test('workspaceRun forwards valid seconds and preserves the legacy waitMs cap', 
   for (const args of [{}, { wait: 0 }, { wait: 4.5 }, { wait: 600 }, { waitMs: 1500 }, { waitMs: 900000 }]) {
     await workspaceRun({ script: 'echo ok', ...args }, ctx);
   }
-  assert.deepEqual(seen, [7, 0, 4.5, 600, 1.5, 600]);
+  assert.deepEqual(seen, [7, 0, 4.5, 7, 1.5, 7]);
 });
 
 test('workspaceRun backgrounds after wait seconds and honors legacy aliases (waitMs, timeoutMs, command+args, maxOutputChars)', async t => {
@@ -389,4 +389,40 @@ test('wse CLI reachable in workspaceRun, 15% ok slack, session rebuild (new), an
   }, ctx);
   assert.match(gbkRes.split('\n')[0], /\[gb18030\]/);
   assert.match(gbkRes, /系统找不到指定的文件/);
+});
+
+test('one foreground ceiling covers a whole batch and persistent sessions without changing hard timeouts', async () => {
+  const calls = [];
+  const pending = opts => {
+    calls.push(opts);
+    return { status: 'running', id: 'j1-fixture', pid: 123, logPath: devNull };
+  };
+  const ctx = { defaultWaitSec: 2.5, jobManager: { runWithWait: pending }, sessionManager: { run: pending } };
+  for (const invocation of [
+    { script: 'echo sample', wait: 60 },
+    { session: 'node', script: '42', waitMs: 60000 },
+    { steps: [{ script: 'first' }, { script: 'second' }], wait: 60 },
+  ]) {
+    const output = await workspaceRun({ ...invocation, timeout: 90 }, ctx);
+    assert.match(output, /^RUN bg id=j1-fixture /);
+    assert.match(output, /foreground wait limited to 2.5s .*60s/);
+    if (invocation.steps) assert.match(output, /remaining steps not started \(1\)/);
+  }
+  assert.equal(calls.length, 3);
+  assert.equal(calls[0].waitSec, 2.5);
+  assert.equal(calls[1].waitSec, 2.5);
+  assert.ok(calls[2].waitSec >= 0 && calls[2].waitSec <= 2.5);
+  assert.ok(calls.every(call => call.timeoutMs === 90000));
+});
+
+test('zero foreground allowance returns a real job that can still be waited on', async t => {
+  const ctx = makeCtx(t);
+  await mkdir(ctx.rootDir);
+  ctx.defaultWaitSec = 0;
+  const started = await workspaceRun({ ...delayed(80, 'completed-in-background'), wait: 60 }, ctx);
+  assert.match(started, /^RUN bg id=/);
+  assert.match(started, /foreground wait limited to 0s .*60s/);
+  const id = started.match(/id=(\S+)/)[1];
+  const result = await workspaceJob({ id, action: 'wait', wait: 5 }, ctx);
+  assert.match(result, /completed-in-background/);
 });

@@ -1,3 +1,4 @@
+import { foregroundWait } from './foreground-wait.mjs';
 import { trimHeadTailBytes, waterFill } from '../algos/budget.mjs';
 import { sliceUtf8Head, utf8ByteLength } from '../algos/lines.mjs';
 import { resolvePath } from '../io/fsx.mjs';
@@ -44,19 +45,6 @@ function invalidWaitError(wait) {
   }
   return new RangeError(`wait must be 0..${MAX_WAIT_SEC} seconds. ${hint} No command started. `
     + 'To background a single script, use {"wait":0} and poll workspace_job with the returned id.');
-}
-
-function resolveWaitSec(wait, waitMs, fallbackSec = DEFAULT_WAIT_SEC) {
-  if (wait !== undefined && waitMs !== undefined) throw new TypeError('pass either wait or waitMs, not both');
-  if (wait !== undefined) {
-    if (typeof wait !== 'number' || !Number.isFinite(wait) || wait < 0 || wait > MAX_WAIT_SEC) throw invalidWaitError(wait);
-    return wait;
-  }
-  if (waitMs !== undefined) {
-    if (typeof waitMs !== 'number' || !Number.isFinite(waitMs) || waitMs < 0) throw new RangeError('waitMs must be >= 0');
-    return Math.min(MAX_WAIT_SEC, waitMs / 1000);
-  }
-  return fallbackSec;
 }
 
 function resolveTimeoutMs(timeout, timeoutMs, fallbackSec) {
@@ -179,6 +167,7 @@ async function runSteps(steps, baseCwd, opts) {
       const partial = await readLogView(res.logPath, Math.min(outputBudget, 4096), { headRatio: 0 });
       const remaining = parsed.slice(i + 1);
       const lines = [capAnchor(`RUN bg id=${res.id} pid=${res.pid} (step ${i + 1}/${parsed.length} ${st.label}, running >${fmtSec(waitSec)}, outcome=pending)`), `log: ${res.logPath}`];
+      if (opts.notice) lines.push(opts.notice);
       if (remaining.length) {
         lines.push(`remaining steps not started (${remaining.length}): ${remaining.map((s, k) => `${i + 2 + k}:${s.label}`).join(', ')}`);
       }
@@ -240,7 +229,7 @@ export async function workspaceRun(args = {}, ctx = {}) {
   if (rawOut !== undefined && (!Number.isSafeInteger(rawOut) || rawOut < 1)) throw new TypeError('budget must be a positive integer');
   const explicitBudget = rawOut !== undefined;
   const outputBudget = explicitBudget ? Math.min(MAX_OUTPUT_BYTES, rawOut) : DEFAULT_OUTPUT_BYTES;
-  const waitSec = resolveWaitSec(wait, waitMs, ctx?.defaultWaitSec ?? DEFAULT_WAIT_SEC);
+  const { waitSec, notice } = foregroundWait({ wait, waitMs }, ctx?.defaultWaitSec, { invalidWait: invalidWaitError });
   const effTimeoutMs = resolveTimeoutMs(timeout, timeoutMs, ctx?.defaultTimeoutSec);
   const cleanEnv = validateEnv(env);
   const jobManager = ctx?.jobManager;
@@ -254,7 +243,7 @@ export async function workspaceRun(args = {}, ctx = {}) {
 
   if (steps !== undefined) {
     if (!jobManager) throw new Error('WORKSPACE_JOBS_UNAVAILABLE');
-    return runSteps(steps, workDir, { jobManager, env: cleanEnv, waitSec, timeoutMs: effTimeoutMs, outputBudget, explicitBudget, maxLogBytes, loginShell, useScope, signal });
+    return runSteps(steps, workDir, { jobManager, env: cleanEnv, waitSec, notice, timeoutMs: effTimeoutMs, outputBudget, explicitBudget, maxLogBytes, loginShell, useScope, signal });
   }
 
   let res;
@@ -291,7 +280,7 @@ export async function workspaceRun(args = {}, ctx = {}) {
   if (res.status === 'running') {
     const sessLabel = res.session ? `session=${res.session}${res.newSession ? '(new)' : ''}, ` : '';
     const tag = `${sessLabel}running >${fmtSec(waitSec)}, outcome=pending`;
-    return [capAnchor(`RUN bg id=${res.id} pid=${res.pid} (${tag})`), `log: ${res.logPath}`, view.text].filter(Boolean).join('\n');
+    return [capAnchor(`RUN bg id=${res.id} pid=${res.pid} (${tag})`), `log: ${res.logPath}`, notice, view.text].filter(Boolean).join('\n');
   }
   const exitLabel = res.code ?? res.signal ?? 'null';
   const sessPart = res.session ? `session=${res.session}${res.newSession ? '(new)' : ''} ` : '';

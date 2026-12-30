@@ -207,3 +207,25 @@ test('negated, anchored and nested gitignore rules work in listings and both sea
     assert.match(await search({ path: 'src/root.txt', glob: '*.ts' }), /0 hits in 0 files/);
   }
 });
+
+test('background searches share the run ceiling while preserving shorter requests and read-only searches', async t => {
+  const rootDir = await makeFixture(t);
+  const seen = [];
+  const jobManager = { adoptAsyncJob({ waitSec }) {
+    seen.push(waitSec);
+    return { status: 'running', id: 'scan-1', logPath: 'search.log' };
+  } };
+  const ctx = { rootDir, jobManager, defaultWaitSec: 3 };
+  for (const options of [{}, { wait: 60 }, { waitMs: 60000 }, { wait: 0.125 }, { waitMs: 0 }]) {
+    const result = await workspaceSearch(options, ctx);
+    assert.match(result, /^SEARCH bg id=scan-1 /);
+    assert.equal(result.includes('foreground wait limited to 3s'), options.wait === 60 || options.waitMs === 60000);
+  }
+  await workspaceSearch({ wait: 50 }, { ...ctx, defaultSearchWaitSec: 1 });
+  await workspaceSearch({ wait: 50 }, { ...ctx, defaultSearchWaitSec: 20 });
+  await workspaceSearch({ wait: 50 }, { ...ctx, defaultWaitSec: 0 });
+  assert.deepEqual(seen, [3, 3, 3, 0.125, 0, 1, 3, 0]);
+  await assert.rejects(workspaceSearch({ wait: 601 }, ctx), RangeError);
+  await assert.rejects(workspaceSearch({ wait: 0, waitMs: 0 }, ctx), TypeError);
+  assert.match(await workspaceSearch({}, { rootDir, defaultWaitSec: 0 }), /^SEARCH files:/);
+});

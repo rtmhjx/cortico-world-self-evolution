@@ -133,7 +133,7 @@
     },
     {
       "name": "workspace_search",
-      "description": "Regex or literal search of host files (N:hh|text). Omit pattern for newest files. all includes hidden and ignored files. Long searches may return a job ID.",
+      "description": "Regex or literal search of host files (N:hh|text). Omit pattern for newest files. all includes hidden and ignored files. Long searches may return a job ID after up to 10s.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -244,7 +244,7 @@
             "type": "number",
             "minimum": 0,
             "maximum": 600,
-            "description": "Seconds until background (default 10)."
+            "description": "Foreground seconds. Values above 10 are capped at this deployment limit. Use 0 to background immediately."
           },
           "timeout": {
             "type": "number",

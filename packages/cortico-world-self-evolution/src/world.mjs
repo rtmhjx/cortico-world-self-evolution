@@ -40,7 +40,7 @@ function promptVars(config, shell) {
   const capabilities = [
     grants.has('read') && `读取和搜索按 ${withHash ? 'N:hh|' : 'N|'} 标行。`,
     syntaxHint,
-    grants.has('execute') && `脚本使用 ${shell}，默认等待 ${defaultWaitSec}s 后转后台。` +
+    grants.has('execute') && `脚本使用 ${shell}，前台最多等待 ${defaultWaitSec}s，超时转后台。` +
       (process.platform === 'linux' && useScope
         ? '仅 systemd 托管的作业可跨重载。'
         : '后台作业随主实例退出。'),

@@ -5,6 +5,7 @@ import { promisify } from 'node:util';
 import { compileGlob } from '../algos/glob.mjs';
 import { decodeTextSlice, indexLines, lineHash, utf8ByteLength } from '../algos/lines.mjs';
 import { resolvePath, statFile } from '../io/fsx.mjs';
+import { foregroundWait } from './foreground-wait.mjs';
 
 const execFileAsync = promisify(execFile);
 const MAX_LINE_CHARS = 300;
@@ -18,20 +19,6 @@ const clipDisplay = text => (text.length > MAX_LINE_CHARS ? `${text.slice(0, MAX
 const quotePat = pat => JSON.stringify(pat.length > 36 ? `${pat.slice(0, 33)}...` : pat);
 const toRel = (root, full, isDir) => (isDir ? (relative(root, full).replaceAll('\\', '/') || basename(full)) : basename(full));
 const fmtSec = s => (s === 0 || s >= 1 ? `${Math.round(s * 10) / 10}s` : `${Math.round(s * 1000)}ms`);
-
-function resolveWaitSec(wait, waitMs, fallbackSec = 10) {
-  if (wait !== undefined && waitMs !== undefined) throw new TypeError('pass either wait or waitMs, not both');
-  if (wait !== undefined) {
-    if (typeof wait !== 'number' || !Number.isFinite(wait) || wait < 0 || wait > 600) throw new RangeError('wait must be 0..600 seconds');
-    return wait;
-  }
-  if (waitMs !== undefined) {
-    if (typeof waitMs !== 'number' || !Number.isFinite(waitMs) || waitMs < 0) throw new RangeError('waitMs must be >= 0');
-    return Math.min(600, waitMs / 1000);
-  }
-  if (!Number.isFinite(fallbackSec) || fallbackSec < 0 || fallbackSec > 600) throw new RangeError('default search wait must be 0..600 seconds');
-  return fallbackSec;
-}
 
 async function resolveRg(override) {
   if (override !== undefined) return override;
@@ -328,7 +315,7 @@ export async function workspaceSearch(args = {}, ctx = {}) {
   const resolvedSort = sort ?? (pattern === undefined ? 'mtime' : 'path');
   if (resolvedSort !== 'path' && resolvedSort !== 'mtime') throw new TypeError('sort must be "path" or "mtime"');
   if (maxDepth !== undefined && (!Number.isSafeInteger(maxDepth) || maxDepth < 1 || maxDepth > 20)) throw new TypeError('maxDepth must be 1..20');
-  const waitSec = resolveWaitSec(wait, waitMs, ctx?.defaultSearchWaitSec ?? ctx?.defaultWaitSec ?? 10);
+  const { waitSec, notice } = foregroundWait({ wait, waitMs }, ctx?.defaultWaitSec, { searchLimit: ctx?.defaultSearchWaitSec });
 
   const rootPath = resolvePath(ctx?.rootDir ?? process.cwd(), path ?? '.');
   const st = await statFile(rootPath);
@@ -372,6 +359,7 @@ export async function workspaceSearch(args = {}, ctx = {}) {
   return [
     capAnchor(`SEARCH bg id=${res.id} (running >${fmtSec(waitSec)}, path=${pathLabel}, outcome=pending)`),
     `log: ${res.logPath}`,
+    ...(notice ? [notice] : []),
     '正在扫描大目录，可用 workspace_job(action="cancel", id=...) 取消，或等待结束自动唤醒。',
   ].join('\n');
 }

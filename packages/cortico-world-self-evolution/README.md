@@ -41,7 +41,7 @@ Use `mode: "append"` to add the supplied text, including any desired line break,
 
 - **6 core workspace tools** (Node.js ≥ 24 ESM, Cortico World API 6).
 - **`N:hh|` line-hash anchors & `#symbol` slicing** for safe, low-token atomic edits (`workspace_read` + `workspace_edit`).
-- **Background jobs**. With execution enabled, long runs and searches return a job ID after the configured wait (10 seconds by default). The host can receive completion events for unattended jobs. Linux user systemd services can survive host reloads.
+- **Background jobs**. With execution enabled, long runs and searches return a job ID after at most the configured wait (10 seconds by default). An explicit wait can shorten this time. Use `workspace_job` to keep waiting. The host can receive completion events for unattended jobs. Linux user systemd services can survive host reloads.
 - **Persistent stateful REPL sessions** (`shell`, `powershell`, `python`, `node`, or named sessions) via `workspace_run.session` + `workspace_job(action:"input")`.
 - **Syntax checks** across 13 code/config extensions. `wse changed` lists pending operations. `wse undo` checks the current contents before reverting. Use `--force` to discard later edits to a committed file.
 - **Single-point `.env` secret redaction** on tool receipts and background notifications.
@@ -86,7 +86,9 @@ Full Step 4 suite (including `cortico-world-peer-stream`, Cortico Core `runtime-
 
 ### `workspace_run` 的等待、硬超时与后台作业生命周期
 
-`wait` 决定转到后台的时机，默认使用 `defaultWaitSec`，初始值为 10 秒。硬超时由 `timeout` 决定，`0` 表示关闭。省略时读取 `defaultTimeoutSec`，未指定则本包不设额外硬超时。宿主仍可能有独立限制。多步运行中，单步非零退出后可继续，转到后台或用尽整批时间后剩余步骤不会自动启动。
+启用执行权限时，`defaultWaitSec` 是命令、会话、整组步骤和搜索的前台等待上限，初始值为 10 秒。`wait`（秒）和旧参数 `waitMs`（毫秒）可以缩短等待，设为 0 可立即返回后台任务编号。比如请求等待 60 秒，部署上限为 10 秒，任务仍在运行时会在 10 秒后转入后台，回执会说明实际限制。用 `workspace_job` 继续等待或查看输出。只读部署没有作业管理器，搜索仍直接返回结果。
+
+硬超时由 `timeout` 决定，`0` 表示关闭。省略时读取 `defaultTimeoutSec`，未指定则本包不设额外硬超时。宿主仍可能有独立限制。多步运行中，单步非零退出后可继续，转到后台或用尽整批时间后剩余步骤不会自动启动。
 
 在 Windows / macOS 上，后台与常驻 job 会随主实例退出而结束。Linux 启用用户级 systemd 且 `useScope: true` 时，由其托管的作业可跨宿主重载保活。独立守护进程可交给 Linux `systemd` 或 Windows 计划任务 `schtasks`。`workspace.job` 事件保留 `state` 和 `code`，增加 `phase` 与 `outcome`。仅有 `done` 无法判定退出成功。
 
