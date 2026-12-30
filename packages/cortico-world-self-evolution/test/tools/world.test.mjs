@@ -21,7 +21,7 @@ function makeEnv(t) {
   return { base, rootDir, stateDir, envDir };
 }
 
-test('specs.mjs exposes 31 top-level params, 42000 read cap, and zero gateway leak flags', async () => {
+test('specs.mjs exposes 32 top-level params, named writes, 42000 read cap and no gateway flags', async () => {
   const specs = getWorkspaceSpecs();
   assert.deepEqual(
     specs.map(s => s.name),
@@ -29,7 +29,13 @@ test('specs.mjs exposes 31 top-level params, 42000 read cap, and zero gateway le
   );
 
   const totalTopParams = specs.reduce((sum, s) => sum + Object.keys(s.parameters.properties ?? {}).length, 0);
-  assert.equal(totalTopParams, 31);
+  assert.equal(totalTopParams, 32);
+  // The Bot may expose a second file store with identical relative paths.
+  for (const tool of specs) assert.match(tool.description, /\bhost\b/, tool.name);
+  const write = specs.find(s => s.name === 'workspace_write').parameters;
+  assert.deepEqual(write.properties.mode.enum, ['append', 'replace']);
+  assert.equal(write.properties.append.type, 'boolean');
+  assert.deepEqual(write.required, ['path', 'text']);
   const edit = specs.find(s => s.name === 'workspace_edit').parameters;
   assert.equal(edit.properties.version.type, 'string');
   assert.deepEqual(edit.required, ['path', 'edits']);
@@ -39,8 +45,8 @@ test('specs.mjs exposes 31 top-level params, 42000 read cap, and zero gateway le
   assert.deepEqual(Object.keys(editItem.properties), ['at', 'old', 'new']);
   assert.equal(editItem.properties.at.minLength, undefined);
   assert.equal(editItem.properties.old.minLength, undefined);
-  assert.match(editItem.properties.at.description, /omit if using old/);
-  assert.match(editItem.properties.old.description, /omit if using at/);
+  assert.match(editItem.properties.at.description, /N:hh-M:hh/);
+  assert.match(editItem.properties.old.description, /Unique text/);
 
   const runSpec = specs.find(s => s.name === 'workspace_run');
   const jobSpec = specs.find(s => s.name === 'workspace_job');
@@ -58,8 +64,11 @@ test('specs.mjs exposes 31 top-level params, 42000 read cap, and zero gateway le
   const serialized = JSON.stringify(specs);
   const rawSpecsSrc = await readFile(new URL('../../src/specs.mjs', import.meta.url), 'utf8');
   for (const forbidden of ['preserveLiteralVert', 'preserveMarkdownLinks', 'laneId', 'overwrite', 'bestEffort', 'ignoreError']) {
-    assert.equal(serialized.includes(forbidden), false, `serialized specs must not include ${forbidden}`);
-    assert.equal(rawSpecsSrc.includes(forbidden), false, `specs.mjs must not include ${forbidden}`);
+    // Check the legacy identifier itself. Describing the effect of a write
+    // ("overwrites all content") does not expose the old overwrite flag.
+    const identifier = new RegExp(`\\b${forbidden}\\b`);
+    assert.doesNotMatch(serialized, identifier);
+    assert.doesNotMatch(rawSpecsSrc, identifier);
   }
 
   assert.equal(defaults().enabled, false);
@@ -67,7 +76,7 @@ test('specs.mjs exposes 31 top-level params, 42000 read cap, and zero gateway le
   assert.deepEqual(describeWorkspaceTools().map(t => t.name), specs.map(s => s.name));
 });
 
-test('ENV_PROMPT.md renders <=400c without SKILL.md instruction and parseConfig parses once at startup', async t => {
+test('workspace instructions describe runtime facts independent of model/provider and fit in 180 characters', async t => {
   const { stateDir, envDir } = makeEnv(t);
   // Use a stable display path so the prompt budget is independent of TMPDIR.
   const rootDir = resolve('/example/workspace');
@@ -84,43 +93,64 @@ test('ENV_PROMPT.md renders <=400c without SKILL.md instruction and parseConfig 
   const world = createWorld({ rootDir, stateDir, envDir });
   t.after(() => world.stop());
 
-  assert.deepEqual(world.envPromptVars(), { 'workspace.root': rootDir, 'workspace.shell': process.platform === 'win32' ? 'PowerShell' : 'bash', 'workspace.syntaxHint': '' });
+
   const rendered = world.renderEnvPrompt();
-  assert.ok(rendered.length <= 400, `ENV_PROMPT too long: ${rendered.length} chars`);
+  assert.ok(rendered.length <= 180, `ENV_PROMPT too long: ${rendered.length} chars`);
   assert.ok(rendered.includes(rootDir));
   assert.ok(rendered.includes(world.envPromptVars()['workspace.shell']));
-  assert.match(rendered, /Linux.*systemd.*useScope/);
-  assert.equal(rendered.includes('{{'), false, 'no unresolved template placeholders');
-  assert.equal(/SKILL\.md|skillNote/i.test(rendered), false, 'must not force reading SKILL.md');
-  assert.equal(rendered.includes('stdin'), false, 'ENV_PROMPT must drop 0/5 stdin hint');
-  assert.match(rendered, /结束会自动唤醒你/);
-  assert.match(rendered, /传输中受损/);
-  assert.match(rendered, /重工程先查扩展市场或 npm 找现成 World 拆解热挂/);
-
-  // FLU-12: native direct provider omits transport-corruption attribution
+  assert.doesNotMatch(rendered, /[{][{]|SKILL[.]md|传输中受损|立即|先查|勿用|自动唤醒/);
   const nativeWorld = createWorld({ rootDir, stateDir, envDir, provider: 'anthropic-native' });
   t.after(() => nativeWorld.stop());
-  const nativeRendered = nativeWorld.renderEnvPrompt();
-  assert.equal(nativeRendered.includes('传输中受损'), false);
-  assert.match(nativeRendered, /立即按行号修复/);
+  await nativeWorld.start({ modelFacts: { model() { throw new Error('no model required'); } } });
+  assert.equal(nativeWorld.renderEnvPrompt(), rendered);
 
-  const hostModelWorld = createWorld({ rootDir, stateDir, envDir });
-  t.after(() => hostModelWorld.stop());
-  await hostModelWorld.start({ modelFacts: { model: () => 'claude-sonnet-4' } });
-  assert.equal(hostModelWorld.renderEnvPrompt().includes('传输中受损'), false);
-
-  const webUi = world.webUi('zh');
-  assert.equal(webUi.promptDocs[0].role, 'envPrompt');
-  assert.equal(webUi.promptDocs[0].vars.length, 3);
+  const { promptDocs } = world.webUi('zh');
+  assert.equal(promptDocs[0].role, 'envPrompt');
+  assert.deepEqual(promptDocs[0].vars.map(v => v.name).sort(), Object.keys(world.envPromptVars()).sort());
   // Cortico WorldContext shape with defaults() (empty string root/stateDir) must construct cleanly
   const defWorld = worldDef.create({ cfg: defaults(), botDir: envDir, dataDir: stateDir, repoRoot: rootDir });
   t.after(() => defWorld.stop());
   assert.equal(defWorld.config.rootDir, join(stateDir, 'workspace'));
   assert.equal(defWorld.config.stateDir, join(stateDir, 'wse-state'));
 
-  // Cortico WorldContext shape with disabled execute filters run/job specs
-  const roCfg = parseConfig({ cfg: { root: rootDir, allowExecute: false }, botDir: envDir, dataDir: stateDir });
-  assert.deepEqual(getWorkspaceSpecs(roCfg).map(s => s.name), ['workspace_read', 'workspace_edit', 'workspace_write', 'workspace_search']);
+});
+
+test('all workspace permission combinations expose only live tools and matching descriptions', async t => {
+  const paths = makeEnv(t);
+  const perms = ['read', 'write', 'execute'];
+  for (let mask = 0; mask < 8; mask++) {
+    const permissions = perms.filter((_, i) => mask & (1 << i));
+    const cfg = { permissions, withHash: false, useScope: false, defaultWaitSec: 2.5, defaultTimeoutSec: 6 };
+    const world = createWorld({ ...paths, cfg });
+    t.after(() => world.stop());
+    const tools = Object.fromEntries(world.tools().map(t => [t.name, t]));
+    const prompt = world.renderEnvPrompt();
+    assert.equal(!!prompt, !!mask);
+    assert.equal(world.envPromptVars() === null, !mask);
+    assert.equal(prompt.includes('N|'), !!(mask & 1));
+    assert.equal(prompt.includes('syntax'), !!(mask & 2));
+    assert.equal(prompt.includes('脚本'), !!(mask & 4));
+    assert.doesNotMatch(prompt, /N:hh|systemd/);
+    for (const name of ['read', 'search']) assert.equal(!!tools['workspace_' + name], !!(mask & 1));
+    for (const name of ['edit', 'write']) assert.equal(!!tools['workspace_' + name], !!(mask & 2));
+    for (const name of ['run', 'job']) assert.equal(!!tools['workspace_' + name], !!(mask & 4));
+    if (mask & 1) {
+      assert.doesNotMatch(tools.workspace_read.description, /N:hh/);
+      assert.equal(tools.workspace_search.description.includes('job'), !!(mask & 4));
+      assert.equal(tools.workspace_search.parameters.properties.context.maximum, 20);
+    }
+    if (mask & 4) {
+      assert.match(prompt, /2[.]5s.*随主实例退出/);
+      const { wait, timeout } = tools.workspace_run.parameters.properties;
+      assert.match(wait.description, /2[.]5/);
+      assert.equal(wait.type, 'number');
+      assert.equal(timeout.minimum, 0);
+      assert.match(timeout.description, /default 6s/);
+    }
+  }
+  const cfg = parseConfig({ cfg: { ...defaults(), allowExecute: false }, ...paths });
+  assert.deepEqual(getWorkspaceSpecs(cfg).map(s => s.name), ['workspace_read', 'workspace_edit', 'workspace_write', 'workspace_search']);
+  assert.match(getWorkspaceSpecs().find(s => s.name === 'workspace_run').parameters.properties.timeout.description, /default none/);
 });
 
 test('a read-only repo defaults to a usable data workspace and explicit roots still win', async t => {
@@ -238,6 +268,8 @@ test('world wires workspace_search to JobManager for soft-timeout backgrounding'
   assert.equal(events.length, 1);
   assert.equal(events[0].meta.jobId, id);
   assert.match(events[0].text, new RegExp(`^JOB ${id} done exit=0`));
+  assert.equal(events[0].meta.phase, 'completed');
+  assert.equal(events[0].meta.outcome, 'succeeded');
 });
 
 test('world applies single-point secret redaction without false positives and forwards integrity to write/edit', async t => {
@@ -324,7 +356,7 @@ test('world applies single-point secret redaction without false positives and fo
   const events = [];
   await world.start({ pushEvent: async e => events.push(e) });
   const bgOut = await world.handlers.get('workspace_run')({ ...delayed(80, 'bg-ok'), wait: 0 });
-  assert.match(bgOut.split('\n')[0], /will auto-wake on exit/);
+  assert.match(bgOut.split('\n')[0], /outcome=pending/);
   const jobId = bgOut.match(/^RUN bg id=(\S+)/)[1];
   const jobDone = await world.handlers.get('workspace_job')({ action: 'wait', id: jobId, wait: 5 });
   assert.match(jobDone.split('\n')[0], new RegExp(`^JOB ${jobId} done exit=0`));
@@ -341,6 +373,8 @@ test('world applies single-point secret redaction without false positives and fo
   assert.equal(events[0].type, 'workspace.job');
   assert.equal(events[0].meta.jobId, autoJobId);
   assert.equal(events[0].meta.code, 7);
+  assert.equal(events[0].meta.phase, 'failed');
+  assert.equal(events[0].meta.outcome, 'failed');
   assert.match(events[0].text, new RegExp(`^JOB ${autoJobId} done exit=7 \\(`));
   assert.match(events[0].text, /^log: /m);
   assert.match(events[0].text, /FAIL_DETAIL secret=\[redacted\]/);

@@ -178,7 +178,7 @@ async function runSteps(steps, baseCwd, opts) {
     if (res.status === 'running') {
       const partial = await readLogView(res.logPath, Math.min(outputBudget, 4096), { headRatio: 0 });
       const remaining = parsed.slice(i + 1);
-      const lines = [capAnchor(`RUN bg id=${res.id} pid=${res.pid} (step ${i + 1}/${parsed.length} ${st.label}, running >${fmtSec(waitSec)}, will auto-wake on exit)`), `log: ${res.logPath}`];
+      const lines = [capAnchor(`RUN bg id=${res.id} pid=${res.pid} (step ${i + 1}/${parsed.length} ${st.label}, running >${fmtSec(waitSec)}, outcome=pending)`), `log: ${res.logPath}`];
       if (remaining.length) {
         lines.push(`remaining steps not started (${remaining.length}): ${remaining.map((s, k) => `${i + 2 + k}:${s.label}`).join(', ')}`);
       }
@@ -290,7 +290,7 @@ export async function workspaceRun(args = {}, ctx = {}) {
   }
   if (res.status === 'running') {
     const sessLabel = res.session ? `session=${res.session}${res.newSession ? '(new)' : ''}, ` : '';
-    const tag = `${sessLabel}running >${fmtSec(waitSec)}, will auto-wake on exit`;
+    const tag = `${sessLabel}running >${fmtSec(waitSec)}, outcome=pending`;
     return [capAnchor(`RUN bg id=${res.id} pid=${res.pid} (${tag})`), `log: ${res.logPath}`, view.text].filter(Boolean).join('\n');
   }
   const exitLabel = res.code ?? res.signal ?? 'null';

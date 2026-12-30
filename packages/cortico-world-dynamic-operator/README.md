@@ -1,6 +1,10 @@
-# 自我进化 · 经验包（cortico-world-dynamic-operator v0.2.0）
+# 自我进化 · 经验包（cortico-world-dynamic-operator v4.0.0）
 
-**cortico-world-dynamic-operator 0.2.0** · [AGPL-3.0-only](./LICENSE) 允许合规商用。权属完整的新增部分可[另签商业许可](./LICENSES/LicenseRef-rtmhjx-Commercial.txt)。0.1.1 及更早已按 [MIT](./LICENSES/MIT.txt) 发布的内容保留原许可。 下文若使用已发布的旧版本号，安装的是对应历史版。
+## Step 4 · 4.0.0
+
+按已注册的 World 查目录和经验卡。复盘时保留子工具失败和未完成作业的状态。[独立 Step 4 建议](https://github.com/rtmhjx/cortico-world-step4-advisory)可按需安装，读取汇总结果，不修改工作区或执行发布。
+
+**cortico-world-dynamic-operator 4.0.0** · [AGPL-3.0-only](./LICENSE) 允许合规商用。权属完整的新增部分可[另签商业许可](./LICENSES/LicenseRef-rtmhjx-Commercial.txt)。0.1.1 及更早已按 [MIT](./LICENSES/MIT.txt) 发布的内容保留原许可。
 
 整包 World 按需动态加载与空闲卸载桥。Cortico 顶层只需常驻一个 `world_operator` 工具；低频或重型外部 World 平时不占顶层工具表，模型需要时按需拉起独立子进程，用完主动卸载或按空闲时长自动回收。
 
@@ -10,16 +14,16 @@
 
 ```bash
 # Step 1 主实例工作区工具（可选搭配）
-npm install --save-exact cortico-world-self-evolution@3.5.5
+npm install --save-exact cortico-world-self-evolution@4.0.0
 
 # Step 1 独立副事件流（可选搭配）
-npm install --save-exact cortico-world-peer-stream@3.5.3
+npm install --save-exact cortico-world-peer-stream@4.0.0
 
 # Step 2 动态按需算子桥
-npm install --save-exact cortico-world-dynamic-operator@0.2.0
+npm install --save-exact cortico-world-dynamic-operator@4.0.0
 ```
 
-## WebUI 可视化立规矩（v0.2.0）
+## WebUI 可视化立规矩（4.0.0）
 
 启用本扩展后，直接在 Cortico WebUI 打开「自我进化 · 经验包」页面即可配置三条核心规矩，保存后立即热生效，无需重启 Cortico：
 
@@ -71,6 +75,17 @@ npm install --save-exact cortico-world-dynamic-operator@0.2.0
 | `exec` | `{"action":"exec","id":"browser-and-network","tool":"session_status"}` | 单次完成挂载、调用并在引用归零后自动卸载 |
 | `unmount` | `{"action":"unmount","id":"browser-and-network"}` | 释放挂载引用，归零后停止并回收子进程 |
 | `status` | `{"action":"status"}` | 查看活跃挂载列表、剩余时间与运行计数 |
+
+## 源码版回执
+
+- `catalog` 列出的 `catalog[]` 才是已注册 World，`bundledExperienceCards[]` 是指南目录。`{"action":"catalog","id":"workspace-edit"}` 可以读取有长度限制的 `guide.text`，即使没有注册相应 World 也可查阅。主提示只列紧凑的 World ID。
+- `call` 和 `exec` 保留 `output`，另附 `phase`、`outcome`。子工具的 `failed: true` 或结构化 `ok: false` 会传播为 API 6 失败。`accepted`、`queued`、`running` 等状态仍待结果。普通字符串成功仅说明工具调用返回，业务效果需结合回读、事件或其他证据。
+- `coodock_use`、`cua_*`、`pet_cua_*` 的完整结构化设备回执会区分预演、入队、受理和完成。手机动作需要设备工具自己的 `phase=completed` 与 `outcome=succeeded`。当前桌面接口能确认观察，缺少动作实效的终态协议，桌面动作交付保留未知。嵌套输出、日志或仅含 `ok: true` 的记录不会升级为设备动作已完成。已标记的 `kind=observation` 表示一次观察。
+
+桌宠的 `pet_cua_*` 可返回首行 JSON 加本地化正文。桥只读取符合桌宠协议的首行，正文中的日志和嵌套回执不会改变状态。图像等附件通过 API 6 的 `blobs` 独立转交，文本回执不含附件字节。预演遇到最小化窗口时可同时返回 `planned/pending` 和 `failed: true`，表示预演本身遇阻。
+
+- `exec` 只释放本次取得的引用，`autoUnmounted` 标明是否已卸载。`stopError` 表示清理出错。`world_operator` 会在实例重启后重新绑定当前管理器，原有调用句柄可继续使用。
+- 工作区和算子都需要时，仓库 `scripts/pack-workspace.mjs` 提供单包构建。配置组为 `worlds.workspace.operator`，独立版仍使用 `worlds.world-operator`。
 
 ## 本地最小试用
 

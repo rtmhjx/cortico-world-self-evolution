@@ -148,6 +148,7 @@ describe('hop circuit breaker and state persistence', () => {
     const host1 = { async pushEvent(e) { return { cursor: 1, ...e }; }, log: { warn() {} } };
     const w1 = makeWorld();
     await w1.start(host1);
+    cleanups.push(() => w1.stop());
     const url1 = `http://127.0.0.1:${w1.address().port}`;
 
     await fetch(`${url1}/v1/tasks`, {
@@ -155,7 +156,7 @@ describe('hop circuit breaker and state persistence', () => {
       headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
       body: JSON.stringify({ taskId: 'persist-task-1', kind: 'dispatch', hop: 1, maxHops: 4, text: 'phase 1' }),
     });
-    await fetch(`${url1}/v1/tasks`, {
+    const corrected = await fetch(`${url1}/v1/tasks`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
       body: JSON.stringify({ taskId: 'persist-task-1', kind: 'steer', hop: 2, text: 'phase 2' }),
@@ -164,6 +165,7 @@ describe('hop circuit breaker and state persistence', () => {
     const rep1 = JSON.parse(await tool1.handler({
       taskId: 'persist-task-1',
       status: 'progress',
+      assignmentRev: (await corrected.json()).task.assignmentRev,
       summary: 'before restart checkpoint',
     }));
     assert.equal(rep1.seq, 1);
@@ -211,6 +213,7 @@ describe('hop circuit breaker and state persistence', () => {
     const rep2 = JSON.parse(await tool2.handler({
       taskId: 'persist-task-1',
       status: 'done',
+      assignmentRev: wakes2[0].e.meta.assignmentRev,
       summary: 'completed after restart',
     }));
     assert.equal(rep2.seq, 2);

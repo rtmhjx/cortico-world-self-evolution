@@ -403,8 +403,8 @@ class EvoCliTest(unittest.TestCase):
                 kit_registry_file=reg_young, use_cache=False, max_signals=10,
             )
             self.assertEqual(sig_clean["signalCount"], 0)
-            self.assertIn("CONSTITUTION.md", sig_clean["protectedBoundaries"])
-            self.assertIn("IDENTITY.md", sig_clean["protectedBoundaries"])
+            self.assertEqual(sig_clean["protectedBoundaries"], [])
+            self.assertEqual(sig_clean["protectedBoundaryGuard"], "")
 
             # Noisy log -> all 6 signal categories
             noisy_runs = sig_dir / "noisy_runs" / "r-noisy"
@@ -483,7 +483,7 @@ class EvoCliTest(unittest.TestCase):
             dormant_ids = [s["id"] for s in sig_noisy["signals"] if s["category"] == "kit_dormant"]
             self.assertEqual(dormant_ids, ["kit_dormant:old-unused"])
             for s in sig_noisy["signals"]:
-                self.assertIn("CONSTITUTION.md", s["protectedBoundaryGuard"])
+                self.assertEqual(s["protectedBoundaryGuard"], "")
 
     def test_ledger_list_status_filters_limit_and_text_output(self) -> None:
         with tempfile.TemporaryDirectory(prefix="evo-ledger-filter-") as td:

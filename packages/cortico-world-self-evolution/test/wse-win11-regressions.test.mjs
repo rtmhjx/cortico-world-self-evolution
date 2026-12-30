@@ -146,11 +146,10 @@ test('wse changed reports stateDir and source on stderr when entries exist witho
   assert.match(r.stdout.trim(), /^2026-12-26T00:00:00\.000Z\s+pre-test-1\s+committed\s+write\s+new->12B\s+demo\.txt$/);
 });
 
-test('workspace_run spec and docs state host-exit lifecycle and independent daemon recommendation', async () => {
+test('workspace_run documents pending jobs and keeps platform lifecycle details in the host guidance', async () => {
   const runSpec = getWorkspaceSpecs().find(s => s.name === 'workspace_run');
-  assert.match(runSpec.description, /background jobs exit when the host instance stops/i);
-  assert.match(runSpec.description, /systemd/i);
-  assert.match(runSpec.description, /schtasks/i);
+  assert.match(runSpec.description, /pending work/);
+  assert.doesNotMatch(runSpec.description, /1800s|schtasks/);
 
   const [describeRaw, envPrompt, readme, skill] = await Promise.all([
     readPkg('../describe.json'),
@@ -161,7 +160,7 @@ test('workspace_run spec and docs state host-exit lifecycle and independent daem
   const desc = JSON.parse(describeRaw);
   const descRun = desc.tools.find(t => t.name === 'workspace_run');
   assert.equal(descRun.description, runSpec.description);
-  assert.match(envPrompt, /随主实例退出/);
+  assert.match(envPrompt, /workspace[.]capabilities/);
   assert.match(readme, /随主实例退出而结束/);
   assert.match(readme, /schtasks/);
   assert.match(skill, /随主实例退出而结束/);

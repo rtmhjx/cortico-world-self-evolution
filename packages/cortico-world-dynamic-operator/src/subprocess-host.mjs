@@ -1,3 +1,4 @@
+import { decodeToolResult } from './subprocess-blobs.mjs';
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
@@ -212,7 +213,7 @@ export function createSubprocessWorldFactory({
             ctx?.signal?.throwIfAborted?.();
             const callId = ctx?.callId || randomUUID();
             const out = await rpc('world/call', { callId, name: spec.name, args }, ctx?.signal);
-            return out?.result;
+            return decodeToolResult(out?.result);
           },
         })),
         async start(host) {

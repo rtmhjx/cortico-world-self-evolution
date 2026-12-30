@@ -1,15 +1,20 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 
 export const TASK_ID_RE = /^[A-Za-z0-9._-]{3,80}$/;
-export const TASK_KINDS = Object.freeze(['dispatch', 'steer', 'cancel']);
+export const TASK_KINDS = Object.freeze(['dispatch', 'steer', 'revise', 'cancel']);
 export const TASK_STATES = Object.freeze(['idle', 'running', 'blocked', 'done', 'cancelled', 'failed']);
 export const TERMINAL_TASK_STATES = new Set(['blocked', 'done', 'cancelled', 'failed']);
 export const REPORT_STATUSES = Object.freeze(['progress', 'need_decision', 'done', 'blocked', 'failed']);
 
-export const DEFAULT_MAX_HOPS = 10;
-export const MAX_HOPS_CEILING = 30;
+// Zero has a stable JSON representation. Existing positive budgets remain binding.
+export const DEFAULT_MAX_HOPS = 0;
+export const MAX_HOPS_CEILING = Number.MAX_SAFE_INTEGER;
+export const formatHop = (hop, maxHops) => maxHops ? `${hop}/${maxHops}` : String(hop);
+export const waitingForInput = task => Boolean(task?.awaitingAsync || task?.awaitingDecision);
+// A reminder also consumes reportSeq. Never invalidate a report being sent or retried.
+export const continuationPaused = task => waitingForInput(task) || Boolean(task?.pendingReportRetry);
 export const MAX_BODY_BYTES = 256 * 1024;
 export const MAX_RECENT_TASKS = 10;
 export const PEER_DEVICE_ID = 'peer-worker-stream';
@@ -18,12 +23,12 @@ const MAX_TEXT_CHARS = 32000;
 const MAX_GOAL_CHARS = 4000;
 const MAX_ACCEPTANCE_ITEMS = 32;
 const MAX_ACCEPTANCE_ITEM_CHARS = 1000;
-const MAX_SUMMARY_CHARS = 16000;
-const MAX_NEXT_ACTION_CHARS = 2000;
+export const MAX_SUMMARY_CHARS = 16000;
+export const MAX_NEXT_ACTION_CHARS = 2000;
 const MAX_REFS = 64;
 const MAX_REF_CHARS = 512;
-const MAX_ARTIFACTS = 64;
-const MAX_ARTIFACT_CHARS = 1024;
+export const MAX_ARTIFACTS = 64;
+export const MAX_ARTIFACT_CHARS = 1024;
 const MAX_WORKDIR_CHARS = 1024;
 const MAX_HISTORY_ENTRIES = 32;
 const MAX_PENDING_STEERS = 64;
@@ -113,14 +118,9 @@ export function validateTaskPayload(body) {
 
   const hop = validateOptionalPosInt(body.hop, 'INVALID_HOP', 'hop');
 
-  let maxHops;
-  if (body.maxHops !== undefined) {
-    if (!Number.isSafeInteger(body.maxHops) || body.maxHops < 1 || body.maxHops > MAX_HOPS_CEILING) {
-      throw protocolError('INVALID_MAX_HOPS', 400, `maxHops must be an integer between 1 and ${MAX_HOPS_CEILING}`);
-    }
-    maxHops = body.maxHops;
-  }
+  const maxHops = validateOptionalNonNegInt(body.maxHops, 'INVALID_MAX_HOPS', 'maxHops');
 
+  const expectedReportSeq = validateOptionalNonNegInt(body.expectedReportSeq, 'INVALID_EXPECTED_REPORT_SEQ', 'expectedReportSeq');
   const expectedEpoch = validateOptionalNonNegInt(body.expectedEpoch, 'INVALID_EXPECTED_EPOCH', 'expectedEpoch');
   const expectedAssignmentRev = validateOptionalNonNegInt(
     body.expectedAssignmentRev,
@@ -153,6 +153,7 @@ export function validateTaskPayload(body) {
     maxHops,
     expectedEpoch,
     expectedAssignmentRev,
+    expectedReportSeq,
     text,
     ...(goal !== undefined ? { goal } : {}),
     acceptance,
@@ -169,6 +170,7 @@ export function validateCancelPayload(body) {
     throw protocolError('JSON_OBJECT_REQUIRED', 400, 'Request body must be a JSON object');
   }
   const taskId = body.taskId === undefined ? undefined : validateTaskId(body.taskId);
+  const expectedReportSeq = validateOptionalNonNegInt(body.expectedReportSeq, 'INVALID_EXPECTED_REPORT_SEQ', 'expectedReportSeq');
   const expectedEpoch = validateOptionalNonNegInt(body.expectedEpoch, 'INVALID_EXPECTED_EPOCH', 'expectedEpoch');
   const expectedAssignmentRev = validateOptionalNonNegInt(
     body.expectedAssignmentRev,
@@ -183,7 +185,7 @@ export function validateCancelPayload(body) {
     }
     if (rawText.trim()) text = rawText.trim();
   }
-  return { taskId, expectedEpoch, expectedAssignmentRev, text };
+  return { taskId, expectedEpoch, expectedAssignmentRev, expectedReportSeq, text };
 }
 
 export function validateReportInput(args, { requireFence = false } = {}) {
@@ -256,7 +258,7 @@ export function validateReportInput(args, { requireFence = false } = {}) {
 
 export function triggerForKind(kind) {
   if (kind === 'dispatch') return 'flush';
-  if (kind === 'steer' || kind === 'cancel') return 'interrupt';
+  if (kind === 'steer' || kind === 'revise' || kind === 'cancel') return 'interrupt';
   throw protocolError('INVALID_KIND', 400, `Unsupported task kind: ${String(kind)}`);
 }
 
@@ -264,7 +266,8 @@ export function eventTypeForKind(kind) {
   if (!TASK_KINDS.includes(kind)) {
     throw protocolError('INVALID_KIND', 400, `Unsupported task kind: ${String(kind)}`);
   }
-  return `peer.${kind}`;
+  // A revision is another instruction on the same task for API 6 consumers.
+  return kind === 'revise' ? 'peer.steer' : `peer.${kind}`;
 }
 
 export function formatWakeEventText({
@@ -282,7 +285,7 @@ export function formatWakeEventText({
   unreadSteers = [],
   text,
 }) {
-  const lines = [`[主脑指令 kind=${kind} task=${taskId} hop=${hop}/${maxHops}]`];
+  const lines = [`[主脑指令 kind=${kind} task=${taskId} hop=${formatHop(hop, maxHops)}]`];
   if (assignmentRev !== undefined) lines.push(`assignmentRev: ${assignmentRev}`);
   if (epoch !== undefined) lines.push(`epoch: ${epoch}`);
   if (nextReportSeq !== undefined) lines.push(`nextReportSeq: ${nextReportSeq}`);
@@ -307,7 +310,7 @@ export function formatWakeEventText({
 export function formatStartupUnreadSteerWakeText(task, unreadSteers) {
   return formatWakeEventText({
     taskId: task.taskId,
-    kind: 'steer',
+    kind: task.lastKind === 'revise' ? 'revise' : 'steer',
     assignmentRev: task.assignmentRev,
     hop: task.hop,
     maxHops: task.maxHops,
@@ -318,7 +321,7 @@ export function formatStartupUnreadSteerWakeText(task, unreadSteers) {
     refs: task.refs ?? [],
     workdir: task.workdir,
     unreadSteers,
-    text: `[重启自动重投] 副流重启前尚有 ${unreadSteers.length} 条未读 steer 待消化，请结合上述指令继续推进并通过 peer_report 汇报。`,
+    text: `[重启自动重投] 副流重启前尚有 ${unreadSteers.length} 条未读 steer。`,
   });
 }
 
@@ -379,6 +382,7 @@ export function buildMainCallbackPayload({
   workerTag = '',
   summary,
   artifacts = [],
+  artifactCheck,
   nextSuggestedAction = '',
   createdAt = new Date().toISOString(),
 }) {
@@ -397,6 +401,12 @@ export function buildMainCallbackPayload({
     lines.push(`epoch: ${epoch}${revPart}`);
   } else if (Number.isSafeInteger(assignmentRev) && assignmentRev >= 1) {
     lines.push(`assignmentRev: ${assignmentRev} seq=${seq}`);
+  }
+  // Keep the callback envelope stable. This is evidence from the worker,
+  // not a verdict about the contents of the files.
+  if (status === 'done' && artifactCheck) {
+    const { verification, checked, declared } = artifactCheck;
+    lines.push(`artifactCheck: ${verification} (${checked}/${declared})`);
   }
   lines.push(String(summary ?? '').trim());
   if (artifacts.length > 0) {
@@ -429,7 +439,7 @@ export function buildNeedsContinuePayload({
     throw protocolError('INVALID_REPORT_SEQ', 400, 'seq must be a positive integer');
   }
   const lines = [
-    `[副流提醒 task=${taskId} status=needs_continue hop=${hop}/${maxHops} epoch=${epoch}] 本批已回到 idle 但尚未 peer_report 结单（可能已达单批轮次上限或遭遇上游断轮），可检查产物或发送 steer 继续推进。`,
+    `[副流提醒 task=${taskId} status=needs_continue hop=${hop}/${maxHops} epoch=${epoch}] 当前副流已回到 idle，派单尚未结单。`,
   ];
   if (Number.isSafeInteger(assignmentRev) && assignmentRev >= 1) {
     lines.push(`assignmentRev: ${assignmentRev}`);
@@ -457,7 +467,7 @@ function emptyState() {
     rejectedAckCount: 0,
     recentRejectedAcks: [],
     recentTasks: [],
-    tasks: {},
+    tasks: Object.create(null),
   };
 }
 
@@ -510,6 +520,16 @@ function normalizeCommittedReports(rawMap) {
   return Object.fromEntries(trimmed);
 }
 
+function completedAttempt(task, reason = '') {
+  const receipt = task.committedReports?.[makeFenceKey({ ...task, reportSeq: task.lastReportSeq })]?.receipt;
+  return {
+    ...summarizeTask(task),
+    lastReportId: task.lastReportId,
+    ...(receipt ? { receipt: clone(receipt) } : {}),
+    ...(reason ? { revisionReason: reason } : {}),
+  };
+}
+
 function summarizeTask(task) {
   return {
     taskId: task.taskId,
@@ -518,6 +538,7 @@ function summarizeTask(task) {
     status: task.status,
     hop: task.hop ?? 0,
     maxHops: task.maxHops ?? DEFAULT_MAX_HOPS,
+    attempt: task.attempt ?? 1,
     reportSeq: task.reportSeq ?? 0,
     lastReportSeq: task.lastReportSeq ?? 0,
     goal: task.goal ?? null,
@@ -550,9 +571,14 @@ function normalizeTask(task) {
     ...task,
     epoch,
     assignmentRev,
+    maxHops: task.maxHops ?? DEFAULT_MAX_HOPS,
+    attempt: task.attempt ?? 1,
+    previousAttempts: Array.isArray(task.previousAttempts) ? task.previousAttempts : [],
+    awaitingDecision: task.status === 'running' && (task.awaitingDecision ?? task.lastReportStatus === 'need_decision'),
     reportSeq,
     lastReportSeq,
     lastFinalizedSeq: lastReportSeq,
+    initialGoal: task.initialGoal ?? task.goal ?? (task.lastKind === 'dispatch' ? task.lastText : null),
     goal: typeof task.goal === 'string' ? task.goal : null,
     acceptance: Array.isArray(task.acceptance) ? task.acceptance.filter((x) => typeof x === 'string') : [],
     refs: Array.isArray(task.refs) ? task.refs.filter((x) => typeof x === 'string') : [],
@@ -560,7 +586,7 @@ function normalizeTask(task) {
     pendingSteers,
     needsContinueNotifiedAt: typeof task.needsContinueNotifiedAt === 'string' ? task.needsContinueNotifiedAt : null,
     needsContinueNotifiedHop: Number.isSafeInteger(task.needsContinueNotifiedHop) ? task.needsContinueNotifiedHop : null,
-    awaitingAsync: Boolean(task.awaitingAsync),
+    awaitingAsync: task.status === 'running' && Boolean(task.awaitingAsync),
     pendingReportRetry:
       isPlainObject(task.pendingReportRetry)
       && Number.isSafeInteger(task.pendingReportRetry.seq)
@@ -599,6 +625,15 @@ function normalizeTask(task) {
     finishedAt: typeof task.finishedAt === 'string' ? task.finishedAt : null,
     history: Array.isArray(task.history) ? task.history : [],
   };
+  // Older journals kept the previous question after a steer. Do not restore
+  // a wait if the coordinator already answered it in a new assignment.
+  if (next.awaitingDecision && task.awaitingDecision === undefined) {
+    const prior = next.history.findLast(h => h?.kind === 'report');
+    if (prior?.assignmentRev !== undefined && prior.assignmentRev !== assignmentRev) {
+      next.awaitingDecision = false;
+      next.lastReportStatus = null;
+    }
+  }
   // Reconcile half-committed terminal report state after abrupt restart
   if (
     next.status === 'running'
@@ -623,7 +658,7 @@ export function readStateFile(filePath) {
     throw protocolError('STATE_FILE_CORRUPTED', 500, 'Invalid peer-stream state structure');
   }
 
-  const tasks = {};
+  const tasks = Object.create(null);
   let maxTaskEpoch = 0;
   let maxTaskRev = 0;
   for (const [taskId, rawTask] of Object.entries(parsed.tasks)) {
@@ -725,7 +760,8 @@ function appendPendingSteer(task, steer) {
     const unread = task.pendingSteers.filter((s) => !s.delivered);
     const read = task.pendingSteers.filter((s) => s.delivered);
     const keepRead = Math.max(0, MAX_PENDING_STEERS - unread.length);
-    task.pendingSteers = [...read.slice(-keepRead), ...unread].slice(-MAX_PENDING_STEERS);
+    // Trim only acknowledged history. An unread correction must survive restart.
+    task.pendingSteers = keepRead ? [...read.slice(-keepRead), ...unread] : unread;
   }
 }
 
@@ -859,7 +895,26 @@ export class PeerTaskStore {
     const input = validateTaskPayload(rawInput);
     this.assertEpochFresh(input.expectedEpoch);
     this.assertAssignmentRevFresh(input.expectedAssignmentRev);
-    const existing = this.state.tasks[input.taskId] ?? null;
+    const existing = Object.hasOwn(this.state.tasks, input.taskId) ? this.state.tasks[input.taskId] : null;
+    const revise = input.kind === 'revise';
+    if (input.expectedReportSeq !== undefined && input.expectedReportSeq !== (existing?.lastReportSeq ?? 0)) {
+      throw protocolError('STALE_REPORT_SEQ', 409, 'The worker has acknowledged a different report.');
+    }
+    if (revise) {
+      // A post-completion correction is explicit. It cannot replace another assignment,
+      // or silently reopen a newer completion seen after the coordinator's review.
+      if (input.expectedEpoch === undefined || input.expectedAssignmentRev === undefined || input.expectedReportSeq === undefined) {
+        throw protocolError('REVISION_FENCE_REQUIRED', 400, 'revise needs expectedEpoch, expectedAssignmentRev and expectedReportSeq');
+      }
+      if (!existing) throw protocolError('TASK_NOT_FOUND', 404, 'Unknown task to revise');
+      if (existing.status !== 'done') throw protocolError('TASK_NOT_DONE', 409, 'Only completed tasks can be revised');
+      if (this.activeTask()) throw protocolError('WORKER_BUSY', 409, 'A different task is active');
+    }
+
+    if (existing?.attempt > 1 && existing.status === 'running' &&
+        (input.expectedEpoch === undefined || input.expectedAssignmentRev === undefined)) {
+      throw protocolError('ASSIGNMENT_REQUIRED', 409, 'This task ID has been reused. Supply expectedEpoch and expectedAssignmentRev.');
+    }
 
     if (input.kind === 'cancel') {
       if (!existing) {
@@ -881,10 +936,14 @@ export class PeerTaskStore {
           `Task ${input.taskId} is already ${existing.status}`,
         );
       }
+      if (existing.epoch !== this.state.epoch) {
+        throw protocolError('STALE_EPOCH', 409, 'Cannot cancel a task from an older assignment.');
+      }
       this.state.assignmentRev += 1;
       existing.assignmentRev = this.state.assignmentRev;
       existing.status = 'cancelled';
       existing.awaitingAsync = false;
+      existing.awaitingDecision = false;
       existing.pendingReportRetry = null;
       existing.pendingNeedsContinue = null;
       existing.lastKind = 'cancel';
@@ -955,7 +1014,7 @@ export class PeerTaskStore {
           task: clone(existing),
         };
       }
-      if (existing.status === 'done') {
+      if (existing.status === 'done' && !revise) {
         throw protocolError('TASK_ALREADY_DONE', 409, `Task ${input.taskId} is already done`);
       }
       if (existing.status === 'failed') {
@@ -965,7 +1024,7 @@ export class PeerTaskStore {
         throw protocolError('TASK_CANCELLED', 409, `Task ${input.taskId} is already cancelled`);
       }
 
-      if (input.maxHops !== undefined && input.maxHops > existing.maxHops) {
+      if (existing.maxHops > 0 && input.maxHops !== undefined && (input.maxHops === 0 || input.maxHops > existing.maxHops)) {
         throw protocolError('MAX_HOPS_CANNOT_INCREASE', 400, `Cannot raise maxHops above ${existing.maxHops}`);
       }
       const effectiveMaxHops = input.maxHops ?? existing.maxHops;
@@ -973,7 +1032,7 @@ export class PeerTaskStore {
         ? input.hop
         : (existing.status === 'idle' ? 1 : existing.hop + 1);
 
-      if (existing.status === 'running' && nextHop <= existing.hop) {
+      if (!Number.isSafeInteger(nextHop) || nextHop <= existing.hop) {
         throw protocolError(
           'NON_MONOTONIC_HOP',
           409,
@@ -981,10 +1040,12 @@ export class PeerTaskStore {
         );
       }
 
-      if (nextHop > effectiveMaxHops) {
+      if (effectiveMaxHops > 0 && nextHop > effectiveMaxHops) {
+        if (revise) throw protocolError('HOP_LIMIT_EXCEEDED', 409, 'No remaining hops for revision');
         this.state.assignmentRev += 1;
         existing.assignmentRev = this.state.assignmentRev;
         existing.status = 'blocked';
+        existing.awaitingDecision = existing.awaitingAsync = false;
         existing.blockedReason = 'HOP_LIMIT_EXCEEDED';
         existing.blockedAttemptHop = nextHop;
         existing.maxHops = effectiveMaxHops;
@@ -1016,6 +1077,15 @@ export class PeerTaskStore {
         };
       }
 
+      if (revise) {
+        // Keep completion evidence independent of the rotating transport retry cache.
+        existing.previousAttempts.push(completedAttempt(existing, input.text));
+        existing.attempt += 1;
+        existing.goal ??= existing.initialGoal;
+        existing.epoch = ++this.state.epoch;
+        existing.finishedAt = null;
+        this.state.recentTasks = this.state.recentTasks.filter(t => t.taskId !== existing.taskId);
+      }
       const priorUnreadSteers = clone((existing.pendingSteers ?? []).filter((s) => !s.delivered));
       const trigger = triggerForKind(input.kind);
       const eventType = eventTypeForKind(input.kind);
@@ -1026,6 +1096,8 @@ export class PeerTaskStore {
       existing.maxHops = effectiveMaxHops;
       existing.totalHops += 1;
       existing.lastKind = input.kind;
+      // A waiter must not observe a previous question or completion as the new answer.
+      existing.lastReportStatus = existing.lastReportId = existing.lastReportError = existing.lastReportAt = null;
       existing.lastText = input.text;
       if (input.goal !== undefined) existing.goal = input.goal;
       if (input.acceptance.length > 0) existing.acceptance = input.acceptance;
@@ -1036,11 +1108,12 @@ export class PeerTaskStore {
       existing.needsContinueNotifiedAt = null;
       existing.needsContinueNotifiedHop = null;
       existing.awaitingAsync = false;
+      existing.awaitingDecision = false;
       existing.pendingReportRetry = null;
       existing.pendingNeedsContinue = null;
 
       let addedSteer = null;
-      if (input.kind === 'steer') {
+      if (input.kind === 'steer' || revise) {
         existing.steerSeq = (existing.steerSeq ?? 0) + 1;
         addedSteer = {
           id: `steer-${existing.taskId}-e${existing.epoch}-s${existing.steerSeq}`,
@@ -1088,6 +1161,7 @@ export class PeerTaskStore {
       if (prev && prev.status === 'running') {
         prev.status = 'cancelled';
         prev.awaitingAsync = false;
+        prev.awaitingDecision = false;
         prev.pendingReportRetry = null;
         prev.pendingNeedsContinue = null;
         prev.cancelledReason = 'SUPERSEDED_BY_NEW_DISPATCH';
@@ -1115,6 +1189,8 @@ export class PeerTaskStore {
       taskId: input.taskId,
       assignmentRev: nextAssignmentRev,
       epoch: nextEpoch,
+      attempt: (existing?.attempt ?? 0) + 1,
+      previousAttempts: existing ? [...existing.previousAttempts, completedAttempt(existing)] : [],
       status: 'idle',
       hop: 0,
       maxHops: effectiveMaxHops,
@@ -1127,12 +1203,14 @@ export class PeerTaskStore {
       needsContinueNotifiedAt: null,
       needsContinueNotifiedHop: null,
       awaitingAsync: false,
+      awaitingDecision: false,
       pendingReportRetry: null,
       pendingNeedsContinue: null,
       committedReports: {},
       blockedNotified: false,
       blockedReason: null,
       blockedAttemptHop: null,
+      initialGoal: input.goal ?? input.text,
       goal: input.goal ?? null,
       acceptance: input.acceptance,
       workdir: input.workdir ?? null,
@@ -1151,7 +1229,7 @@ export class PeerTaskStore {
     };
     this.state.tasks[input.taskId] = task;
 
-    if (nextHop > effectiveMaxHops) {
+    if (effectiveMaxHops > 0 && nextHop > effectiveMaxHops) {
       task.status = 'blocked';
       task.blockedReason = 'HOP_LIMIT_EXCEEDED';
       task.blockedAttemptHop = nextHop;
@@ -1203,14 +1281,14 @@ export class PeerTaskStore {
   }
 
   cancelTask(rawBody, now = new Date().toISOString()) {
-    const { taskId, expectedEpoch, expectedAssignmentRev, text } = validateCancelPayload(rawBody);
+    const { taskId, expectedEpoch, expectedAssignmentRev, expectedReportSeq, text } = validateCancelPayload(rawBody);
     this.assertEpochFresh(expectedEpoch);
     this.assertAssignmentRevFresh(expectedAssignmentRev);
     const targetId = taskId ?? this.state.activeTaskId;
     if (!targetId) {
       throw protocolError('NO_ACTIVE_TASK', 404, 'No active task to cancel');
     }
-    return this.applyTaskAction({ taskId: targetId, kind: 'cancel', expectedEpoch, expectedAssignmentRev, text }, now);
+    return this.applyTaskAction({ taskId: targetId, kind: 'cancel', expectedEpoch, expectedAssignmentRev, expectedReportSeq, text }, now);
   }
 
   allocateBlockedNotifyFence(taskId) {
@@ -1247,6 +1325,9 @@ export class PeerTaskStore {
     }
     if (task.hop !== expectedHop) {
       throw protocolError('STALE_HOP', 409, `Expected hop ${expectedHop} != ${task.hop}`);
+    }
+    if (task.status !== 'running' || continuationPaused(task)) {
+      throw protocolError('TASK_NOT_RUNNABLE', 409, 'No continuation due for this task');
     }
     if (
       task.pendingNeedsContinue
@@ -1294,11 +1375,17 @@ export class PeerTaskStore {
     const task = this.state.tasks[taskId];
     if (!task) return { accepted: false, rejected: true, code: 'TASK_NOT_FOUND', task: null };
     if (fence) {
+      if (fence.taskId !== taskId) {
+        return this._recordRejectedAck(taskId, 'TASK_MISMATCH', fence, task, at);
+      }
       if (fence.assignmentRev !== task.assignmentRev) {
         return this._recordRejectedAck(taskId, 'STALE_ASSIGNMENT_REV', fence, task, at);
       }
       if (fence.epoch !== task.epoch || task.epoch !== this.state.epoch) {
         return this._recordRejectedAck(taskId, 'STALE_EPOCH', fence, task, at);
+      }
+      if (fence.hop !== task.hop || fence.reportSeq !== task.reportSeq) {
+        return this._recordRejectedAck(taskId, 'STALE_REPORT_SEQ', fence, task, at);
       }
     }
     if (ok) {
@@ -1330,6 +1417,7 @@ export class PeerTaskStore {
     const task = this.state.tasks[taskId];
     if (!task) return { accepted: false, rejected: true, code: 'TASK_NOT_FOUND', task: null };
 
+    if (fence && fence.taskId !== taskId) return this._recordRejectedAck(taskId, 'TASK_MISMATCH', fence, task, at);
     const targetRev = fence ? fence.assignmentRev : expectedAssignmentRev;
     const targetEpoch = fence ? fence.epoch : expectedEpoch;
     const targetHop = fence ? fence.hop : expectedHop;
@@ -1347,7 +1435,8 @@ export class PeerTaskStore {
     if (task.status !== 'running') {
       return this._recordRejectedAck(taskId, 'TASK_NOT_RUNNING', fence ?? { taskId, assignmentRev: targetRev, epoch: targetEpoch, hop: targetHop }, task, at);
     }
-    if (targetSeq !== undefined && task.pendingNeedsContinue && task.pendingNeedsContinue.seq !== targetSeq) {
+    if (continuationPaused(task) || (targetSeq !== undefined &&
+        (task.pendingNeedsContinue?.seq !== targetSeq || task.reportSeq !== targetSeq))) {
       return this._recordRejectedAck(taskId, 'STALE_REPORT_SEQ', fence, task, at);
     }
 
@@ -1393,7 +1482,7 @@ export class PeerTaskStore {
     return marked;
   }
 
-  prepareReport(rawArgs, { requireFence = false, verifyArtifacts = true } = {}) {
+  prepareReport(rawArgs, { requireFence = false, verifyArtifacts = true, artifactRoot } = {}) {
     const input = validateReportInput(rawArgs, { requireFence });
     const task = this.state.tasks[input.taskId];
     if (!task) {
@@ -1432,6 +1521,15 @@ export class PeerTaskStore {
       );
     }
 
+    // Only the first assignment can be inferred from an ID alone. A delayed
+    // tool call after steer/revise must not be promoted to the new generation.
+    // A monotone assignmentRev binds the whole generation on this worker.
+    if ((task.status === 'running' || input.reportSeq !== undefined)
+      && (task.attempt > 1 || task.totalHops > 1 || task.lastKind === 'steer')
+      && input.assignmentRev === undefined
+      && !(input.epoch !== undefined && (input.hop !== undefined || task.totalHops === 1))) {
+      throw protocolError('ASSIGNMENT_REQUIRED', 409, 'Include assignmentRev from the delivered task or its epoch and hop.');
+    }
     const signature = computeReportSignature(input, task);
 
     // Idempotent replay / conflict detection for committed reports on the exact matching (assignmentRev, epoch, hop, reportSeq)
@@ -1475,16 +1573,18 @@ export class PeerTaskStore {
         `Task ${input.taskId} is already in terminal state "${task.status}"`,
       );
     }
-    if (task.hop > task.maxHops) {
+    if (task.maxHops > 0 && task.hop > task.maxHops) {
       throw protocolError('HOP_LIMIT_EXCEEDED', 409, `Task ${input.taskId} exceeded maxHops (${task.maxHops})`);
     }
 
-    // Verify declared local artifacts before allocating reportSeq or writing pendingReportRetry.
-    verifyReportArtifacts(input.artifacts, {
+    // Check before allocating a sequence. Only relative names leave a rooted worker.
+    const { artifactCheck, reportedArtifacts } = verifyReportArtifacts(input.artifacts, {
       status: input.status,
       verifyArtifacts,
+      artifactRoot,
       nextReportSeq: (task.reportSeq ?? 0) + 1,
     });
+    if (reportedArtifacts) input.artifacts = reportedArtifacts;
 
     let seq;
     if (input.reportSeq !== undefined) {
@@ -1580,6 +1680,7 @@ export class PeerTaskStore {
 
     return {
       idempotent: false,
+      artifactCheck,
       input,
       fence,
       signature,
@@ -1599,6 +1700,7 @@ export class PeerTaskStore {
       ok,
       status,
       awaitingAsync = false,
+      artifactCheck,
       reportId = null,
       callbackStatus = null,
       serverSeq = null,
@@ -1613,6 +1715,9 @@ export class PeerTaskStore {
     }
     if (!fence || typeof fence !== 'object') {
       return this._recordRejectedAck(taskId, 'FENCE_REQUIRED', fence, task, at);
+    }
+    if (fence.taskId !== taskId) {
+      return this._recordRejectedAck(taskId, 'TASK_MISMATCH', fence, task, at);
     }
     if (fence.assignmentRev !== task.assignmentRev) {
       return this._recordRejectedAck(taskId, 'STALE_ASSIGNMENT_REV', fence, task, at);
@@ -1658,15 +1763,12 @@ export class PeerTaskStore {
         }
       }
 
-      if (status === 'progress') {
-        task.awaitingAsync = Boolean(awaitingAsync);
-        if (task.awaitingAsync) {
-          task.needsContinueNotifiedAt = null;
-          task.needsContinueNotifiedHop = null;
-          task.pendingNeedsContinue = null;
-        }
-      } else if (status === 'done' || status === 'blocked' || status === 'failed') {
-        task.awaitingAsync = false;
+      task.pendingNeedsContinue = null;
+      task.needsContinueNotifiedAt = null;
+      task.awaitingDecision = status === 'need_decision';
+      task.awaitingAsync = status === 'progress' && Boolean(awaitingAsync);
+      if (waitingForInput(task)) task.needsContinueNotifiedHop = null;
+      if (status === 'done' || status === 'blocked' || status === 'failed') {
         task.status = status;
         task.finishedAt = at;
         if (status === 'blocked') {
@@ -1677,8 +1779,6 @@ export class PeerTaskStore {
           this.state.activeTaskId = null;
         }
         this.recordRecentTask(task);
-      } else {
-        task.awaitingAsync = false;
       }
 
       const receipt = {
@@ -1692,6 +1792,10 @@ export class PeerTaskStore {
         seq: fence.reportSeq,
         reportSeq: fence.reportSeq,
         status,
+        // The main stream accepted this report, not necessarily the deliverable.
+        phase: 'accepted',
+        outcome: 'pending',
+        ...(artifactCheck && { artifactCheck }),
         callbackStatus,
         serverSeq,
         committedAt: at,
@@ -1756,6 +1860,7 @@ export class PeerTaskStore {
       lastReportSeq: activeLastReportSeq,
       nextReportSeq,
       activeTaskId: activeTask ? activeTask.taskId : null,
+      awaitingDecision: Boolean(activeTask?.awaitingDecision),
       activeTask: activeTask ? clone(activeTask) : null,
       lastTaskId: this.state.lastTaskId,
       totalHops: this.state.totalHops,
@@ -1771,34 +1876,85 @@ export class PeerTaskStore {
   }
 }
 
-const NON_LOCAL_ARTIFACT_PREFIXES = [
-  'http://', 'https://', 'note:', 'src:', 'blob:', 'bot:', 'ref:', 'mem:', 'log:',
-];
+// Pin the host-provided directory once, independently of task.workdir and tool arguments.
+export function resolveArtifactRoot(root) {
+  if (root === undefined || root === null) return undefined;
+  try {
+    if (typeof root === 'string' && isAbsolute(root) && !/^[\\/]{2}/.test(root)) {
+      const path = realpathSync.native(root);
+      if (statSync(path).isDirectory()) return path;
+    }
+  } catch { /* Never put the host path in an error response. */ }
+  throw protocolError('INVALID_ARTIFACT_ROOT', 400, 'artifactRoot must be an existing local absolute directory.');
+}
 
-function isLocalArtifactPath(entry) {
-  if (typeof entry !== 'string') return false;
-  const trimmed = entry.trim();
-  if (!trimmed.startsWith('/')) return false;
-  const lower = trimmed.toLowerCase();
-  if (NON_LOCAL_ARTIFACT_PREFIXES.some((p) => lower.startsWith(p))) return false;
-  return true;
+function outsideRoot() {
+  throw protocolError('ARTIFACT_OUTSIDE_ROOT', 400, 'Use a file or directory within the assigned workspace.');
+}
+
+function nameInRoot(root, path) {
+  const name = relative(root, path);
+  if (isAbsolute(name) || name === '..' || name.startsWith('..' + sep)) outsideRoot();
+  return name || '.';
+}
+
+function artifactLocation(item, root) {
+  if (!root) {
+    // Preserve legacy reference handling without an explicit workspace.
+    const local = isAbsolute(item) && (process.platform !== 'win32' || !/^[\\/]{2}/.test(item));
+    return { name: item, path: local ? item : null };
+  }
+  // Distinguish opaque references and public URLs from filesystem names.
+  // Never resolve network shares, drive-relative names or file URLs against cwd.
+  if (/^[\\/]{2}|^file:|^([a-z]):(?![\\/])/i.test(item)) outsideRoot();
+  if (/^[a-z]:[\\/]/i.test(item)) {
+    if (process.platform !== 'win32') outsideRoot();
+  } else if (/^[a-z][a-z0-9+.-]*:/i.test(item)) {
+    return { name: item, path: null };
+  }
+  // A parent segment after a symlink can have different lexical and physical targets.
+  if (item.split(/[\\/]/).includes('..')) outsideRoot();
+  const path = resolve(root, item);
+  return { name: nameInRoot(root, path), path };
 }
 
 export function verifyReportArtifacts(artifacts, opts = {}) {
-  const status = String(opts?.status ?? 'done');
-  const enabled = opts?.verifyArtifacts !== false;
-  if (status !== 'done' || !enabled) {
-    return { ok: true, skipped: true, missing: [], empty: [] };
-  }
   const list = Array.isArray(artifacts) ? artifacts : [];
+  const declared = list.length;
+  const root = opts?.artifactRoot;
+  const reportedArtifacts = root ? [] : null;
+  let checked = 0;
+  const result = verification => ({
+    ok: true, skipped: !checked, missing: [], empty: [],
+    artifactCheck: { verification, declared, checked },
+    ...(reportedArtifacts && { reportedArtifacts }),
+  });
+  const skip = (opts?.status ?? 'done') !== 'done' ? 'not_requested'
+    : opts?.verifyArtifacts === false ? 'disabled' : null;
+  if (skip && !root) return result(skip);
+
   const missing = [];
   const empty = [];
   for (const item of list) {
-    if (!isLocalArtifactPath(item)) continue;
-    const p = item.trim();
+    if (typeof item !== 'string') continue;
+    const { name: p, path } = artifactLocation(item.trim(), root);
+    reportedArtifacts?.push(p);
+    if (!path) continue;
+    let target = path;
+    if (root) {
+      // Resolve symlinks and junctions before inspecting the final target.
+      try { target = realpathSync.native(path); }
+      catch {
+        if (!skip) missing.push(p);
+        continue;
+      }
+      nameInRoot(root, target);
+    }
+    if (skip) continue;
+    checked++;
     let st;
     try {
-      st = statSync(p);
+      st = statSync(target);
     } catch {
       missing.push(p);
       continue;
@@ -1806,27 +1962,30 @@ export function verifyReportArtifacts(artifacts, opts = {}) {
     if (st.isDirectory()) {
       let entries = [];
       try {
-        entries = readdirSync(p);
+        entries = readdirSync(target);
       } catch {
         empty.push(p);
         continue;
       }
       if (entries.length === 0) empty.push(p);
-    } else if (st.size === 0) {
+    } else if (st.size === 0 || (root && !st.isFile())) {
       empty.push(p);
     }
   }
   if (missing.length > 0 || empty.length > 0) {
     const nextReportSeq = Number.isSafeInteger(opts?.nextReportSeq) ? opts.nextReportSeq : null;
     const hint = nextReportSeq !== null
-      ? `本次门禁拦截不占用 reportSeq，补齐产物后请使用 \`reportSeq=${nextReportSeq}\` 重试。`
+      ? `本次拒绝不占用 reportSeq，可用 reportSeq=${nextReportSeq}。`
       : '';
     throw protocolError(
       'ARTIFACT_VERIFICATION_FAILED',
       400,
-      `ARTIFACT_VERIFICATION_FAILED: missing=[${missing.join(', ')}] empty=[${empty.join(', ')}] — 禁止空口报 done，先落盘验证后再汇报。${hint}`,
+      `ARTIFACT_VERIFICATION_FAILED: missing=[${missing.join(', ')}] empty=[${empty.join(', ')}] ${hint}`,
       { missing, empty, ...(nextReportSeq !== null ? { nextReportSeq } : {}) },
     );
   }
-  return { ok: true, skipped: false, missing: [], empty: [] };
+  if (skip) return result(skip);
+  if (!declared) return result('none');
+  if (!checked) return result('references');
+  return result(checked === declared ? 'local_nonempty' : 'partial');
 }

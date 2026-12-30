@@ -177,6 +177,7 @@ describe('dual-stream closed loop E2E', () => {
     const receiptRaw = await peerReportTool.handler({
       taskId,
       status: 'progress',
+      assignmentRev: pushedEvents[1].event.meta.assignmentRev,
       summary: 'Completed auth and boundary review',
       artifacts: ['pkg/src/auth.mjs', 'pkg/src/protocol.mjs'],
       nextSuggestedAction: 'Proceed to circuit-breaker tests',

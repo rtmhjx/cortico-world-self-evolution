@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, isAbsolute, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { BRIDGE_SPEC } from './bridge.mjs';
 import { DynamicWorldError, ERR } from './errors.mjs';
 import {
   estimateTokens,
@@ -8,7 +9,6 @@ import {
   loadExperienceCardsFromDir,
   normalizeExperienceCard,
   renderPromptTemplate,
-  truncateText,
 } from './experience-cards.mjs';
 import {
   DEFAULT_PROTECTED_WORLDS,
@@ -34,55 +34,25 @@ const ENV_PROMPT_PATH = fileURLToPath(new URL('../ENV_PROMPT.md', import.meta.ur
 const BUNDLED_EXPERIENCE_CARDS_DIR = fileURLToPath(new URL('../experience-cards', import.meta.url));
 const ENV_PROMPT_TEMPLATE = readFileSync(ENV_PROMPT_PATH, 'utf8');
 export const MAX_ENV_PROMPT_TOKENS = 260;
+const CATALOG_BUDGET = MAX_ENV_PROMPT_TOKENS - estimateTokens(ENV_PROMPT_TEMPLATE);
 
-export const TOOL_SPECS = Object.freeze([
-  {
-    name: 'world_operator',
-    description: 'On-demand dynamic World operator bridge: discover (catalog), mount, call, one-shot exec, unmount, or inspect status without mutating top-level tools.',
-    tags: ['read', 'act'],
-    parameters: {
-      type: 'object',
-      additionalProperties: false,
-      required: ['action'],
-      properties: {
-        action: {
-          type: 'string',
-          enum: ['catalog', 'mount', 'call', 'exec', 'unmount', 'status'],
-          description: 'Operation to run.',
-        },
-        id: {
-          type: 'string',
-          minLength: 1,
-          maxLength: 120,
-          description: 'Target World ID.',
-        },
-        tool: {
-          type: 'string',
-          minLength: 1,
-          maxLength: 120,
-          description: 'Sub-tool name.',
-        },
-        args: {
-          type: 'object',
-          description: 'Sub-tool arguments.',
-        },
-        ttlMs: {
-          type: 'integer',
-          minimum: 1,
-          description: 'Idle TTL override (ms).',
-        },
-        force: {
-          type: 'boolean',
-          description: 'Force abort on unmount.',
-        },
-        config: {
-          type: 'object',
-          description: 'Per-mount config overrides.',
-        },
-      },
-    },
-  },
-]);
+// Bundled cards are package assets like ENV_PROMPT.md. Parse them once per
+// loaded package. User-provided experienceCardsDir remains instance-local.
+let bundled;
+function bundledGuides() {
+  if (!bundled) {
+    const cards = existsSync(BUNDLED_EXPERIENCE_CARDS_DIR)
+      ? loadExperienceCardsFromDir(BUNDLED_EXPERIENCE_CARDS_DIR) : new Map();
+    const index = Array.from(cards, ([id, card]) => ({
+      id, title: card.title, summary: card.whenToUse,
+      path: resolve(BUNDLED_EXPERIENCE_CARDS_DIR, `${id}.md`),
+    }));
+    bundled = { cards, index };
+  }
+  return bundled;
+}
+
+export const TOOL_SPECS = Object.freeze([BRIDGE_SPEC]);
 
 export const TOOL_SUMMARIES = Object.freeze({
   world_operator: {
@@ -275,7 +245,7 @@ function buildWorldUiConfigGroups(zh) {
 }
 
 export class DynamicOperatorWorld {
-  #bundledExperienceCards = [];
+  #bridge;
   #inlineIds = new Set();
   #managedIds = new Set();
   #rulesStore = null;
@@ -290,10 +260,21 @@ export class DynamicOperatorWorld {
     this.defaultHost = options.defaultHost ?? null;
     this.host = null;
     this.started = false;
+    this.#initialize();
+  }
+
+  #initialize() {
     this.manager = this.#createManager();
     this.#initRulesStore(this.settings);
     this.#loadConfiguredCatalog(this.settings, this.manager);
     this.#applyActiveRulesSync(this.manager);
+    this.#bridge = this.manager.createOperatorBridgeTool(BRIDGE_SPEC, bundledGuides().index, {
+      beforeAction: async action => {
+        if (action === 'catalog' || action === 'mount' || action === 'exec' || action === 'status') {
+          await this.reloadRules();
+        }
+      },
+    });
   }
 
   #initRulesStore(settings) {
@@ -410,17 +391,7 @@ export class DynamicOperatorWorld {
     this.#inlineIds.clear();
     this.#managedIds.clear();
 
-    if (existsSync(BUNDLED_EXPERIENCE_CARDS_DIR)) {
-      const bundledCards = loadExperienceCardsFromDir(BUNDLED_EXPERIENCE_CARDS_DIR);
-      manager.setExperienceCards(bundledCards);
-      this.#bundledExperienceCards = Array.from(bundledCards, ([id, card]) => ({
-        id,
-        title: card.title,
-        summary: card.whenToUse,
-        path: resolve(BUNDLED_EXPERIENCE_CARDS_DIR, `${id}.md`),
-      }));
-    }
-
+    manager.setExperienceCards(bundledGuides().cards);
     if (settings.experienceCardsDir) {
       const cardsDir = resolveFromBase(baseDir, settings.experienceCardsDir);
       const cards = loadExperienceCardsFromDir(cardsDir);
@@ -886,55 +857,39 @@ export class DynamicOperatorWorld {
   }
 
   envPromptVars() {
-    const catalog = this.manager.listCatalog();
-    if (catalog.length === 0) {
-      const ids = this.#bundledExperienceCards.map((card) => card.id).join(', ');
-      const guides = ids ? `用 catalog 查看内置经验卡（仅供参考） ${ids}` : '';
-      return { 'operator.catalog': `桥已就绪，尚未注册 World。${guides}` };
+    // API 6 renders this variable directly. Budget it here, not just in the
+    // local preview. Descriptions and guide paths stay in catalog on demand.
+    const size = this.manager.catalogSize;
+    const budget = Math.min(this.settings.maxCatalogTokens, CATALOG_BUDGET);
+    let line = size ? `+${size} more` : '未注册 World';
+    let prefix = '';
+    let count = 0;
+    for (const id of this.manager.catalogIds()) {
+      if (!/^[a-z0-9._-]{1,120}$/i.test(id)) continue;
+      const shown = prefix ? `${prefix}, ${id}` : id;
+      count += 1;
+      const remaining = size - count;
+      const candidate = remaining ? `${shown}, +${remaining} more` : shown;
+      if (estimateTokens(candidate) > budget) break;
+      line = candidate;
+      prefix = shown;
     }
-    const maxBudget = this.settings.maxCatalogTokens;
-    const parts = [];
-    let usedTokens = 0;
-    for (let i = 0; i < catalog.length; i += 1) {
-      const item = catalog[i];
-      const summary = item.summary ? `:${truncateText(item.summary, 36, '…')}` : '';
-      const entryText = `${item.id}${summary}`;
-      const cost = estimateTokens(entryText) + 2;
-      if (parts.length > 0 && usedTokens + cost > maxBudget) {
-        parts.push(`+${catalog.length - i} more`);
-        break;
-      }
-      parts.push(entryText);
-      usedTokens += cost;
-    }
-    return { 'operator.catalog': parts.join('; ') };
+    return { 'operator.catalog': estimateTokens(line) <= budget ? line : '…' };
   }
 
   environmentPrompt() {
-    const rendered = renderPromptTemplate(ENV_PROMPT_TEMPLATE, this.envPromptVars());
-    if (estimateTokens(rendered) <= MAX_ENV_PROMPT_TOKENS) return rendered;
-    let trimmed = rendered;
-    while (trimmed.length > 32 && estimateTokens(trimmed) > MAX_ENV_PROMPT_TOKENS) {
-      trimmed = truncateText(trimmed, Math.floor(trimmed.length * 0.9), '…');
-    }
-    return trimmed;
+    return renderPromptTemplate(ENV_PROMPT_TEMPLATE, this.envPromptVars());
   }
 
   tools() {
-    return [
-      this.manager.createOperatorBridgeTool(TOOL_SPECS[0], this.#bundledExperienceCards, {
-        beforeAction: async (action) => {
-          if (action === 'catalog' || action === 'mount' || action === 'exec' || action === 'status') {
-            await this.reloadRules();
-          }
-        },
-      }),
-    ];
+    // Hosts may retain a handler across stop/start. Resolve it against the
+    // current manager, not the previous manager whose leases were revoked.
+    return [{ ...BRIDGE_SPEC, handler: (args, ctx) => this.#bridge.handler(args, ctx) }];
   }
 
   webUi(language = 'zh') {
     const zh = language === 'zh' || language === 'zh-Hant';
-    const catalogCount = this.manager.listCatalog().length;
+    const catalogCount = this.manager.catalogSize;
     const mountedCount = this.manager.listMounted().length;
     const metrics = this.manager.getMetrics();
     return {
@@ -978,8 +933,8 @@ export class DynamicOperatorWorld {
           key: `worlds.${ID}.envPrompt`,
           title: zh ? '自我进化 · 经验包 · 环境提示词' : 'Self Evolution · Experience Pack · Environment Prompt',
           description: zh
-            ? '注入 <=260 tokens 超薄算子桥操作规范与紧凑目录索引。'
-            : 'Injects ultra-thin <=260 token bridge rules and compact catalog index.',
+            ? '当前已注册 World 的简短索引。'
+            : 'Compact index of registered Worlds.',
           path: ENV_PROMPT_PATH,
           role: 'envPrompt',
           vars: [
@@ -998,10 +953,7 @@ export class DynamicOperatorWorld {
     this.host = host ?? this.defaultHost ?? null;
     if (this.started) return;
     if (this.#wasStopped) {
-      this.manager = this.#createManager();
-      this.#initRulesStore(this.settings);
-      this.#loadConfiguredCatalog(this.settings, this.manager);
-      this.#applyActiveRulesSync(this.manager);
+      this.#initialize();
       this.#wasStopped = false;
     } else {
       await this.reloadRules();

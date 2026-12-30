@@ -51,6 +51,13 @@ for (const transport of ['ipc', 'stdio']) {
                   additionalProperties: false,
                 },
                 handler: async (args, callCtx) => {
+                  if (args.text === 'attachment') return {
+                    text: 'compact result',
+                    blobs: [
+                      { bytes: new Uint8Array([254, 11, 21, 31, 255]).subarray(1, 4), mime: 'image/png', fallbackText: 'Synthetic bytes' },
+                      { handle: 'mem:sample', fallbackText: 'A saved item' },
+                    ],
+                  };
                   if (args.consoleNoise) console.log('noisy stdout log inside worker');
                   return JSON.stringify({
                     ok: true,
@@ -107,6 +114,14 @@ for (const transport of ['ipc', 'stdio']) {
       assert.notEqual(res.workerPid, process.pid);
       assert.equal(res.hasSignal, true);
 
+      const reply = await mgr.createOperatorBridgeTool().handler({
+        action: 'call', id: 'fixture-api6', tool: 'fx_echo', args: { text: 'attachment' },
+      });
+      assert.deepEqual([...reply.blobs[0].bytes], [11, 21, 31]);
+      assert.equal(reply.blobs[0].mime, 'image/png');
+      assert.equal(reply.blobs[1].handle, 'mem:sample');
+      assert.equal(JSON.parse(reply.text).output.text, 'compact result');
+      assert.doesNotMatch(reply.text, /bytes|base64|blobs|mem:sample/);
       const unmounted = await mgr.unmount('fixture-api6');
       assert.equal(unmounted.unmounted, true);
       assert.equal(exits.length, 1);

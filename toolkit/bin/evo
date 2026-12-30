@@ -4,4 +4,9 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-os.execv(sys.executable, [sys.executable, str(ROOT / "evo" / "evo.py"), *sys.argv[1:]])
+if sys.argv[1:] == ["--version"]:
+    from runpy import run_path
+    print(Path(__file__).name, run_path(str(ROOT / "__init__.py"))["__version__"])
+    sys.exit(0)
+
+os.execv(sys.executable, [sys.executable, "-B", str(ROOT / "evo" / "evo.py"), *sys.argv[1:]])

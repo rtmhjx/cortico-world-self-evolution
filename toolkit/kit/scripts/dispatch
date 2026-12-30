@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -971,6 +972,9 @@ def _launch_codex_detached(
 
 
 def cmd_send(args: argparse.Namespace) -> int:
+    expected = args.expect_sha256
+    if expected and not re.fullmatch(r"[a-f0-9]{64}", expected):
+        raise ValueError("--expect-sha256 must contain 64 lowercase hexadecimal digits")
     cfg = load_targets(Path(args.targets_file))
     peer_cli = str(cfg.get("peerCli") or DEFAULT_PEER_CLI)
     runs_root = Path(cfg.get("runsRoot") or DEFAULT_RUNS_ROOT)
@@ -1082,6 +1086,7 @@ def cmd_send(args: argparse.Namespace) -> int:
             "targetType": ttype,
             "taskId": args.task,
             "goal": args.goal,
+            **({"expectedSha256": expected} if expected else {}),
             "workdir": workdir,
             "briefPath": str(brief_path) if brief_path else None,
             "command": cmd,
@@ -1142,6 +1147,7 @@ def cmd_send(args: argparse.Namespace) -> int:
             "taskId": args.task,
             "target": args.to,
             "goal": args.goal,
+            **({"expectedSha256": expected} if expected else {}),
             "workdir": workdir,
             "briefPath": str(brief_path) if brief_path else None,
             "epoch": None,
@@ -1218,6 +1224,7 @@ def cmd_send(args: argparse.Namespace) -> int:
         "taskId": args.task,
         "target": args.to,
         "goal": args.goal,
+        **({"expectedSha256": expected} if expected else {}),
         "workdir": workdir,
         "briefPath": str(brief_path) if brief_path else None,
         "epoch": epoch,
@@ -1333,6 +1340,24 @@ def cmd_cancel(args: argparse.Namespace) -> int:
     return 0
 
 
+def check_artifact(dispatch: dict[str, Any] | None, path: Path | None) -> str:
+    """Check bytes against the dispatcher's expectation. A report alone supplies no evidence."""
+    expected = (dispatch or {}).get("expectedSha256")
+    if not expected:
+        return "unspecified"
+    if path is None or not path.is_file():
+        return "missing"
+    digest = hashlib.sha256()
+    size = 0
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(128 * 1024), b""):
+            digest.update(chunk)
+            size += len(chunk)
+    if not size:
+        return "empty"
+    return "matched" if digest.hexdigest() == expected else "mismatch"
+
+
 def cmd_finish(args: argparse.Namespace) -> int:
     episodes_path = Path(args.episodes_file)
     events = load_episodes(episodes_path)
@@ -1352,6 +1377,9 @@ def cmd_finish(args: argparse.Namespace) -> int:
     target = args.target or (last_dispatch.get("target") if last_dispatch else "unknown")
     report_path = Path(args.report) if args.report else (DEFAULT_RUNS_ROOT / args.task / "report.md")
     report_exists = report_path.is_file()
+    # Keep an actor's declaration for compatibility. A digest checks one artifact, not the whole task.
+    matched_target = last_dispatch is None or last_dispatch.get("target") == target
+    check = check_artifact(last_dispatch, args.artifact) if matched_target else "different_target"
     kit_used = [k.strip() for k in (args.kit_used or "").split(",") if k.strip()]
 
     ev: dict[str, Any] = {
@@ -1360,6 +1388,10 @@ def cmd_finish(args: argparse.Namespace) -> int:
         "taskId": args.task,
         "target": target,
         "outcome": args.outcome,
+        "basis": "reported",
+        "artifactCheck": check,
+        "reportStatus": ("missing" if not report_exists else "present" if report_path.stat().st_size else "empty"),
+        "kitBasis": "declared",
         "wallSec": wall_sec,
         "reportPath": str(report_path),
         "reportExists": report_exists,
@@ -1401,7 +1433,7 @@ def cmd_finish(args: argparse.Namespace) -> int:
     else:
         line = (
             f"FINISHED {args.task} | outcome={args.outcome} | target={target} | "
-            f"wall={wall_sec}s | report={'yes' if report_exists else 'no'}"
+            f"wall={wall_sec}s | report={ev['reportStatus']} | artifact={check} | basis=reported"
         )
         if codex_diag:
             line += f" | diag={codex_diag['code']}: {codex_diag['hint']}"
@@ -1470,6 +1502,8 @@ def aggregate_episodes(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if etype == "dispatch":
             row["status"] = "running"
             row["outcome"] = None
+            row.update(artifactCheck="unspecified", reportStatus="unknown", reportExists=False,
+                       reportPath=None, basis=None, kitUsed=[], wallSec=None)
             if ev.get("ts"):
                 row["dispatchTs"] = ev["ts"]
             if not row["startedAt"] and ev.get("ts"):
@@ -1511,7 +1545,10 @@ def aggregate_episodes(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
                         att["wallSec"] = inferred
                         att["wallSecSource"] = "inferred_cancel"
         elif etype == "finish":
-            outcome = ev.get("outcome") or "done"
+            outcome = ev.get("outcome") or "unknown"
+            row.update(artifactCheck=ev.get("artifactCheck", "unspecified"),
+                       reportStatus=ev.get("reportStatus", "unknown"),
+                       basis=ev.get("basis", "reconciled" if ev.get("reconciled") else "legacy"))
             row["status"] = outcome
             row["outcome"] = outcome
             raw_wall = ev.get("wallSec")
@@ -1588,7 +1625,7 @@ def cmd_history(args: argparse.Namespace) -> int:
             att_seg = f" | attempts={r['attemptCount']}{tot}"
         print(
             f"[{r['status']:<9}] {r['taskId']} | target={r['target']} | "
-            f"steers={r['steerCount']} | wall={wall}{att_seg} | report={rep} | kit={kits}{seed_tag}"
+            f"steers={r['steerCount']} | wall={wall}{att_seg} | report={rep} | kit-declared={kits} | artifact={r.get('artifactCheck', 'unspecified')}{seed_tag}"
         )
     return 0
 
@@ -1724,6 +1761,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_st.set_defaults(func=cmd_status)
 
     p_send = sub.add_parser("send", help="Dispatch a task to a configured target")
+    p_send.add_argument("--expect-sha256", help="Expected digest of one deliverable, recorded before dispatch")
     p_send.add_argument("--to", required=True)
     p_send.add_argument("--task", required=True)
     p_send.add_argument("--goal", required=True)
@@ -1765,6 +1803,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_fin.add_argument("--task", required=True)
     p_fin.add_argument("--outcome", required=True, choices=["done", "failed", "cancelled"])
     p_fin.add_argument("--target", default=None)
+    p_fin.add_argument("--artifact", type=Path, help="Compare this file to the dispatch digest")
     p_fin.add_argument("--report", default="")
     p_fin.add_argument("--note", default="")
     p_fin.add_argument("--reason", default="", help="Optional reason for failed/cancelled outcomes (stored as failReason/cancelReason)")

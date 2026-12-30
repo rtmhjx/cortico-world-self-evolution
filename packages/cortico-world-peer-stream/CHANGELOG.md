@@ -1,5 +1,9 @@
 # Changelog
 
+## 4.0.0 · Step 4
+
+- 明确派单适用范围。工具参数随 `strictFence` 和 `verifyArtifacts` 配置变化。上报回执增加 `phase`、`outcome` 与 `artifactCheck`，区分回调接收与内容验收。
+
 ## 3.5.4-rc.0
 
 - **双授权与 CLA 切换**：自 `3.5.4-rc.0` 起新增部分采用 `AGPL-3.0-only OR LicenseRef-rtmhjx-Commercial` 双授权并附带 `LICENSE` / `LICENSES/` 许可声明与贡献者 CLA；`3.5.3` 及更早版本保留原 MIT 许可（`4572cf6`）。

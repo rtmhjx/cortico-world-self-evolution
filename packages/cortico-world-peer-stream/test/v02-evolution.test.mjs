@@ -84,7 +84,7 @@ afterEach(async () => {
 });
 
 describe('v0.2.0 evolution: idle-while-running needs_continue', () => {
-  it('emits needs_continue once per hop after idleStallNotifyMs, resets on steer, and cancels on handoff/done', async () => {
+  it('emits needs_continue once per hop after idleStallNotifyMs, resets on steer, and cancels on handoff/done', async t => {
     const dir = makeTempDir();
     const token = 'stall-inbound-token';
     const receiver = await startMockMainBrain();
@@ -137,8 +137,7 @@ describe('v0.2.0 evolution: idle-while-running needs_continue', () => {
     assert.equal(earlyStatus.needsContinue, false);
     assert.equal(receiver.messages.length, 0);
 
-    // Wait past 50ms debounce
-    await sleep(100);
+    await t.waitFor(async () => assert.ok(!!(await getStatus()).activeTask?.needsContinueNotifiedAt), { interval: 20, timeout: 3000 });
     assert.equal(receiver.messages.length, 1);
     assert.equal(receiver.messages[0].device_id, 'peer-worker-stream');
     assert.match(
@@ -181,7 +180,7 @@ describe('v0.2.0 evolution: idle-while-running needs_continue', () => {
     assert.equal(receiver.messages.length, 1);
 
     world.onRunPhase({ state: 'idle', running: [], enteredAt: new Date().toISOString() });
-    await sleep(90);
+    await t.waitFor(() => assert.ok(receiver.messages.length >= 2), { interval: 10, timeout: 3000 });
     assert.equal(receiver.messages.length, 2);
     assert.match(
       receiver.messages[1].text,
@@ -201,6 +200,7 @@ describe('v0.2.0 evolution: idle-while-running needs_continue', () => {
       taskId: 'stall-task-1',
       status: 'done',
       epoch: 1,
+      assignmentRev: host.wakes.at(-1).event.meta.assignmentRev,
       summary: 'Completed cleanly',
     }));
     assert.equal(doneRes.ok, true);
@@ -463,6 +463,7 @@ describe('v0.2.0 evolution: pendingSteers retention, tools/report consumption, a
     const doneRes = JSON.parse(await tool2.handler({
       taskId: 'steer-keep-1',
       status: 'done',
+      assignmentRev: host2.wakes[2].event.meta.assignmentRev,
       summary: 'All steers processed',
     }));
     assert.equal(doneRes.ok, true);
@@ -533,7 +534,7 @@ describe('v0.2.0 evolution: structured dispatch fields, peer-cli.mjs enhancement
     assert.equal(dispatchRes.stderr.includes(inboundToken), false);
 
     const wakeText = host.wakes[0].event.text;
-    assert.match(wakeText, /^\[主脑指令 kind=dispatch task=cli-struct-1 hop=1\/10\]/);
+    assert.match(wakeText, /^\[主脑指令 kind=dispatch task=cli-struct-1 hop=1\]/);
     assert.ok(wakeText.includes('epoch: 1'));
     assert.ok(wakeText.includes('goal: Deliver peer-stream v0.2.0'));
     assert.ok(wakeText.includes('acceptance:\n- All tests pass\n- Zero external deps'));
@@ -553,7 +554,7 @@ describe('v0.2.0 evolution: structured dispatch fields, peer-cli.mjs enhancement
     assert.equal(lines.length, 1);
     assert.ok(lines[0].includes('task=cli-struct-1'));
     assert.ok(lines[0].includes('phase=model'));
-    assert.ok(lines[0].includes('hop=1/10'));
+    assert.match(lines[0], /\bhop=1(?:\s|$)/);
     assert.ok(lines[0].includes('epoch=1'));
     assert.ok(lines[0].includes('unreadSteers=0'));
     assert.ok(lines[0].includes('idleWhileRunningMs=0'));
@@ -599,7 +600,8 @@ describe('v0.2.0 evolution: structured dispatch fields, peer-cli.mjs enhancement
     // wait exits 0 on terminal done
     const [tool] = world.tools();
     setTimeout(() => {
-      void tool.handler({ taskId: 'cli-struct-1', status: 'done', summary: 'Finished' });
+      void tool.handler({ taskId: 'cli-struct-1', status: 'done', summary: 'Finished',
+        assignmentRev: host.wakes.at(-1).event.meta.assignmentRev });
     }, 40);
     const waitDoneRes = await runCliSubprocess([
       'wait',
@@ -616,13 +618,13 @@ describe('v0.2.0 evolution: structured dispatch fields, peer-cli.mjs enhancement
     assert.equal(waitDoneOut.status, 'done');
   });
 
-  it('keeps package.json 3.5.3, describe.json, ENV_PROMPT.md, and envPromptVars synchronized', async () => {
+  it('keeps package.json, describe.json, ENV_PROMPT.md, and envPromptVars synchronized', async () => {
     const pkgRoot = new URL('..', import.meta.url);
     const pkgJson = JSON.parse(readFileSync(new URL('./package.json', pkgRoot), 'utf8'));
     const describeJson = JSON.parse(readFileSync(new URL('./describe.json', pkgRoot), 'utf8'));
     const envPromptMd = readFileSync(new URL('./ENV_PROMPT.md', pkgRoot), 'utf8');
 
-    assert.equal(pkgJson.version, '3.5.4-rc.0');
+    assert.equal(pkgJson.version, '4.0.0');
     assert.equal(pkgJson.dependencies, undefined);
     assert.deepEqual(describeJson.tools[0].parameters, worldDef.describe.tools[0].parameters);
     assert.equal(describeJson.prompts[0].content.trim(), envPromptMd.trim());

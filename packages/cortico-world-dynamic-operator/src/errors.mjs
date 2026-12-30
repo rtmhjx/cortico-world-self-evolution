@@ -51,6 +51,29 @@ export function defaultNextAction(code, ctx = {}) {
   }
 }
 
+function errorStatus(code) {
+  switch (code) {
+    case ERR.UNKNOWN_WORLD:
+    case ERR.UNKNOWN_TOOL:
+    case ERR.WORLD_NOT_MOUNTED:
+    case ERR.WORLD_UNMOUNTING:
+      return { phase: 'blocked', outcome: 'unavailable' };
+    case ERR.INVALID_CONFIG:
+    case ERR.INVALID_ARGS:
+    case ERR.INVALID_ACTION:
+    case ERR.INVALID_WORLD:
+    case ERR.PROTECTED_WORLD:
+    case ERR.TOOL_NAME_CONFLICT:
+    case ERR.HOST_LEASE_REVOKED:
+      return { phase: 'blocked', outcome: 'rejected' };
+    case ERR.WORLD_START_TIMEOUT:
+    case ERR.WORLD_STOP_TIMEOUT:
+      return { phase: 'unknown', outcome: 'unknown' };
+    default:
+      return { phase: 'failed', outcome: 'failed' };
+  }
+}
+
 export function toStructuredError(error, ctx = {}) {
   const code = error instanceof DynamicWorldError && error.code
     ? error.code
@@ -60,6 +83,7 @@ export function toStructuredError(error, ctx = {}) {
   const nextAction = cardHint || error?.details?.nextAction || defaultNextAction(code, ctx);
   const out = {
     ok: false,
+    ...errorStatus(code),
     errorCode: code,
     message,
     nextAction,

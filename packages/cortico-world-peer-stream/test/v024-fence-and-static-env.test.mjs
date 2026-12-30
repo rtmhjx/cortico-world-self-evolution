@@ -396,6 +396,9 @@ describe('v0.2.4 4-tuple commit fence (assignmentRev, epoch, hop, reportSeq)', (
     const ok1Json = await ok1.json();
     assert.equal(ok1Json.ok, true);
     assert.equal(ok1Json.idempotent, false);
+    assert.equal(ok1Json.phase, 'accepted');
+    assert.equal(ok1Json.outcome, 'pending');
+    assert.equal(ok1Json.artifactCheck.verification, 'not_requested');
     assert.equal(ok1Json.reportSeq, 1);
     assert.equal(receiver.messages.length, 1);
 
@@ -544,6 +547,8 @@ describe('v0.2.4 4-tuple commit fence (assignmentRev, epoch, hop, reportSeq)', (
       body: JSON.stringify({ taskId: 'strict-1', kind: 'dispatch', text: 'strict check' }),
     });
     const [strictTool] = strictWorld.tools();
+    assert.deepEqual(strictTool.parameters.required,
+      ['taskId', 'status', 'summary', 'assignmentRev', 'epoch', 'hop', 'reportSeq']);
     const missingToolFence = await strictTool.handler({ taskId: 'strict-1', status: 'done', summary: 'no fence' });
     assert.equal(missingToolFence.failed, true);
     assert.equal(JSON.parse(missingToolFence.text).error, 'FENCE_REQUIRED');
@@ -726,6 +731,10 @@ describe('v0.2.4 static ENV_PROMPT (KV prefix preservation) & tail gauge', () =>
       assert.equal(describeJson.prompts[0].content.includes(forbidden), false, `describe.json envPrompt must not include ${forbidden}`);
     }
     assert.ok(envPromptMd.includes('{{peer.endpoint}}'));
+    assert.equal(describeJson.prompts[0].content, envPromptMd);
+    assert.deepEqual(describeJson.tools, worldDef.describe.tools);
+    assert.doesNotMatch(envPromptMd, /唯一|静默归档|禁止|严禁|立即|不得/);
+    assert.ok(envPromptMd.length < 180);
 
     const dir = makeTempDir();
     const token = 'static-prefix-token';
@@ -740,7 +749,7 @@ describe('v0.2.4 static ENV_PROMPT (KV prefix preservation) & tail gauge', () =>
         token,
         callbackUrl: receiver.url,
         callbackToken: 'static-cb-token',
-        idleStallNotifyMs: 0,
+        idleStallNotifyMs: 60000,
       },
       dataDir: dir,
       botDir: dir,
@@ -782,6 +791,7 @@ describe('v0.2.4 static ENV_PROMPT (KV prefix preservation) & tail gauge', () =>
     // 4. another steer + auto_nudge on normal onTurnEnded
     world.onRunPhase({ state: 'model', round: 4, running: [], enteredAt: new Date().toISOString() });
     world.onTurnEnded({ kind: 'normal' });
+    world.onRunPhase({ state: 'idle' });
     stages.push(await captureSystem0());
 
     // 5. done

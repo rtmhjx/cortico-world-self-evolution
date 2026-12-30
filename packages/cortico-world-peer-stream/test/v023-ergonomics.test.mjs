@@ -139,7 +139,7 @@ describe('peer-stream v0.2.3 ergonomics', () => {
     assert.ok(line.includes('lastReport=progress'));
   });
 
-  it('suppresses false needs_continue on progress with awaitingAsync=true and clears on steer/non-async report', async () => {
+  it('suppresses false needs_continue on progress with awaitingAsync=true and clears on steer/non-async report', async t => {
     const dir = makeTempDir();
     const token = 'async-wait-token';
     const receiver = await startMockMainBrain();
@@ -208,7 +208,7 @@ describe('peer-stream v0.2.3 ergonomics', () => {
     world.onTurnEnded();
     world.onRunPhase({ state: 'idle', running: [], enteredAt: new Date().toISOString() });
 
-    await sleep(90);
+    await t.waitFor(() => assert.ok(receiver.messages.length >= 2), { interval: 10, timeout: 3000 });
     assert.equal(receiver.messages.length, 2);
     assert.equal(receiver.messages[1].device_id, 'peer-worker-stream');
     assert.match(receiver.messages[1].text, /^\[副流提醒 task=async-job-1 status=needs_continue /);
@@ -249,6 +249,8 @@ describe('peer-stream v0.2.3 ergonomics', () => {
     // Normal turn ended while task is still running -> auto-nudge fires once
     world.onRunPhase({ state: 'model', round: 7, running: [], enteredAt: new Date().toISOString() });
     world.onTurnEnded();
+    assert.equal(host.wakes.length, 1);
+    world.onRunPhase({ state: 'idle' });
     assert.equal(host.wakes.length, 2);
     assert.equal(host.wakes[1].event.meta.kind, 'auto_nudge');
     assert.equal(host.wakes[1].opts.trigger, 'flush');
@@ -267,6 +269,7 @@ describe('peer-stream v0.2.3 ergonomics', () => {
     assert.equal(host.wakes.length, 3);
     world.onRunPhase({ state: 'model', round: 1, running: [], enteredAt: new Date().toISOString() });
     world.onTurnEnded({ kind: 'response-incomplete', responseId: 'r1', incompleteReason: 'deadline' });
+    world.onRunPhase({ state: 'idle' });
     assert.equal(host.wakes.length, 3);
   });
 });

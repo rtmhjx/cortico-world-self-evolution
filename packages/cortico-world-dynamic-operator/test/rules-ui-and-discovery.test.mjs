@@ -222,7 +222,7 @@ test('discoverInstalledWorlds scans extensions/node_modules & link: specs, exclu
     mkdirSync(selfDir, { recursive: true });
     writeFileSync(join(selfDir, 'package.json'), JSON.stringify({
       name: 'cortico-world-dynamic-operator',
-      version: '0.2.0',
+      version: '4.0.0',
       type: 'module',
       cortico: { kind: 'world', api: 6 },
     }), 'utf8');
@@ -299,7 +299,7 @@ test('discoverInstalledWorlds scans extensions/node_modules & link: specs, exclu
       name: 'host-extensions',
       private: true,
       dependencies: {
-        'cortico-world-dynamic-operator': '0.2.0',
+        'cortico-world-dynamic-operator': '4.0.0',
         'cortico-provider-sample': '1.0.0',
         'cortico-world-alpha-notes': '1.2.0',
         'cortico-world-deep-search': `link:${externalLinkedDir}`,

@@ -345,3 +345,214 @@ test('structured error codes include Experience Card domain hints and nextAction
 
   await mgr.dispose();
 });
+
+test('call and exec propagate child failure or pending work before truncation without reading logs as receipts', async t => {
+  const manager = new DynamicWorldManager({ maxToolOutputChars: 120 });
+  t.after(() => manager.dispose({ includeProtected: true }));
+  manager.register({
+    id: 'receipts',
+    create: () => ({
+      id: 'receipts', envPromptVars: () => null, async start() {}, async stop() {},
+      tools: () => [{
+        name: 'receipt_return', parameters: { type: 'object' }, description: 'Fixture',
+        handler: async args => args.value,
+      }],
+    }),
+  });
+  const op = manager.createOperatorBridgeTool();
+  const id = 'receipts';
+  const tool = 'receipt_return';
+  await op.handler({ action: 'mount', id });
+  for (const action of ['call', 'exec']) {
+    const invoke = value => op.handler({ action, id, tool, args: { value } });
+    const failures = [
+      [{ failed: true, text: 'no' }, 'failed', 'failed'],
+      [JSON.stringify({ ok: false, message: 'x'.repeat(1000) }), 'failed', 'failed'],
+      [{ text: JSON.stringify({ phase: 'blocked', outcome: 'needs_permission' }), failed: true }, 'blocked', 'needs_permission'],
+      [{ text: JSON.stringify({ phase: 'unknown', outcome: 'unknown' }), failed: true }, 'unknown', 'unknown'],
+    ];
+    for (const [value, phase, outcome] of failures) {
+      const result = await invoke(value);
+      assert.equal(result.failed, true);
+      const data = JSON.parse(result.text);
+      assert.equal(data.ok, false);
+      assert.equal(data.phase, phase);
+      assert.equal(data.outcome, outcome);
+      if (typeof value === 'string') assert.ok(data.output.length <= 120);
+    }
+    const pending = JSON.parse(await invoke(JSON.stringify({ ok: true, phase: 'queued' })));
+    assert.equal(pending.phase, 'queued');
+    assert.equal(pending.outcome, 'pending');
+    const text = JSON.parse(await invoke('log line with {"ok":false}'));
+    assert.equal(text.outcome, 'succeeded');
+    assert.equal(text.output, 'log line with {"ok":false}');
+  }
+  await op.handler({ action: 'unmount', id });
+  const missing = await op.handler({ action: 'call', id, tool });
+  assert.equal(missing.failed, true);
+  assert.equal(JSON.parse(missing.text).outcome, 'unavailable');
+});
+
+test('only a device tool’s own structured reply can confirm an effect through the bridge', async t => {
+  const manager = new DynamicWorldManager();
+  t.after(() => manager.dispose({ includeProtected: true }));
+  const id = 'device-fixture';
+  const tools = ['coodock_use', 'cua_use', 'pet_cua_probe'];
+  manager.register({
+    id,
+    create: () => ({
+      id, envPromptVars: () => null, async start() {}, async stop() {},
+      tools: () => tools.map(name => ({
+        name, parameters: { type: 'object' }, description: 'Synthetic device receipt. No device I/O.',
+        handler: async args => args.reply,
+      })),
+    }),
+  });
+  const bridge = manager.createOperatorBridgeTool();
+  const completed = { kind: 'action', phase: 'completed', outcome: 'succeeded' };
+  for (const tool of tools) {
+    for (const [reply, phase, outcome, kind] of [
+      [{ ...completed, dryRun: true }, 'planned', 'pending', 'action'],
+      [{ ok: false, kind: 'action', dryRun: true, phase: 'planned', outcome: 'pending' }, 'planned', 'pending', 'action'],
+      [{ ok: true, doneReason: 'action_planned' }, 'planned', 'pending'],
+      [{ ok: true, state: 'queued_for_phone' }, 'queued', 'pending'],
+      [{ ok: true, state: 'claimed' }, 'claimed', 'pending'],
+      [{ ok: true, state: 'speaking' }, 'running', 'pending'],
+      [{ ok: true, reason: 'done' }, 'unknown', 'unknown'],
+      [{ ok: true, output: completed }, 'unknown', 'unknown'],
+      [{ ok: true, event: JSON.stringify(completed) }, 'unknown', 'unknown'],
+      ['log ' + JSON.stringify(completed), 'unknown', 'unknown'],
+      [JSON.stringify(completed) + '\nlog', 'unknown', 'unknown'],
+      [{ text: JSON.stringify(completed), state: 'queued' }, 'queued', 'pending'],
+      [{ text: JSON.stringify(completed), failed: true }, 'failed', 'failed', 'action'],
+      [{ text: JSON.stringify({ state: 'rejected' }), failed: true }, 'blocked', 'rejected'],
+      [JSON.stringify(completed), ...(tool === 'coodock_use' ? ['completed', 'succeeded'] : ['unknown', 'unknown']), 'action'],
+      [{ ...completed, frame_origin: 'shared' }, 'completed', 'succeeded', 'observation'],
+      [{ ...completed, kind: 'observation' }, 'completed', 'succeeded', 'observation'],
+    ]) {
+      const result = await bridge.handler({ action: 'exec', id, tool, args: { reply } });
+      const parsed = JSON.parse(result.text ?? result);
+      assert.equal(parsed.tool, tool);
+      assert.deepEqual([parsed.phase, parsed.outcome, parsed.kind], [phase, outcome, kind]);
+      assert.equal(parsed.ok, !result.failed);
+      assert.equal(parsed.autoUnmounted, true);
+    }
+  }
+});
+
+test('owner shutdown releases protected children once while normal unmount stays protected', async () => {
+  const manager = new DynamicWorldManager();
+  const id = 'owner-managed';
+  let stops = 0;
+  manager.register({
+    id, protected: true,
+    create: () => ({ id, tools: () => [], async start() {}, async stop() { stops++; } }),
+  });
+  await manager.mount(id);
+  await assert.rejects(manager.unmount(id, { force: true, reason: 'dispose' }),
+    error => error.code === ERR.PROTECTED_WORLD);
+  await manager.dispose();
+  assert.equal(manager.isMounted(id), true);
+  await manager.dispose({ includeProtected: true });
+  assert.equal(stops, 1);
+  assert.equal(manager.isMounted(id), false);
+  await manager.dispose({ includeProtected: true });
+  assert.equal(stops, 1);
+});
+
+test('removing a factory restores its fallback guide without retaining local overrides', async t => {
+  const id = 'isolated';
+  const manager = new DynamicWorldManager();
+  t.after(() => manager.dispose({ includeProtected: true }));
+  manager.setExperienceCards({ [id]: { worldId: id, title: 'Package guide' } });
+  manager.register({ id, experienceCard: { worldId: id, title: 'Local guide' }, create() {} });
+  assert.equal(manager.getExperienceCard(id).title, 'Local guide');
+  manager.unregister(id);
+  assert.equal(manager.getExperienceCard(id).title, 'Package guide');
+});
+
+test('pet receipts accept only their own typed first line and keep the body out of status', async t => {
+  const manager = new DynamicWorldManager();
+  t.after(() => manager.dispose());
+  const id = 'synthetic';
+  manager.register({
+    id, create: () => ({
+      id, async start() {}, async stop() {},
+      tools: () => ['pet_cua_screenshot', 'pet_cua_click', 'coodock_use'].map(name => ({
+        name, parameters: { type: 'object' }, description: 'Synthetic receipt.',
+        handler: async ({ reply }) => reply,
+      })),
+    }),
+  });
+  const bridge = manager.createOperatorBridgeTool();
+  const run = async (tool, reply) => {
+    const result = await bridge.handler({ action: 'exec', id, tool, args: { reply } });
+    return JSON.parse(result.text ?? result);
+  };
+  const observed = { kind: 'observation', phase: 'completed', outcome: 'succeeded', dispatched: false, effect: 'unknown', screenshot: true };
+  const header = JSON.stringify(observed);
+  const shot = await run('pet_cua_screenshot', { text: header + '\n已获取桌面截图。' });
+  assert.deepEqual([shot.kind, shot.phase, shot.outcome], ['observation', 'completed', 'succeeded']);
+  for (const [phase, outcome, dispatched] of [
+    ['blocked', 'needs_permission', false], ['blocked', 'unavailable', false],
+    ['blocked', 'rejected', false], ['unknown', 'unknown', null],
+    ['failed', 'failed', true], ['accepted', 'pending', true],
+  ]) {
+    const first = { ...observed, kind: 'action', phase, outcome, dispatched };
+    const result = await run('pet_cua_click', {
+      text: JSON.stringify(first) + '\n本地化正文\n' + header, failed: phase !== 'accepted',
+    });
+    assert.deepEqual([result.phase, result.outcome], [phase, outcome]);
+  }
+  for (const text of [
+    'prose\n' + header,
+    '{}\n' + header,
+    JSON.stringify({ output: observed }) + '\nnotes',
+    JSON.stringify({ ...observed, dispatched: true }) + '\nnotes',
+    JSON.stringify({ kind: 'observation', phase: 'completed', outcome: 'succeeded' }) + '\nnotes',
+  ]) assert.equal((await run('pet_cua_screenshot', { text })).outcome, 'unknown');
+  assert.equal((await run('coodock_use', { text: header + '\nnotes' })).outcome, 'unknown');
+});
+
+test('an old exec cannot release a new mount with the same ID', async t => {
+  const manager = new DynamicWorldManager();
+  t.after(() => manager.dispose({ includeProtected: true }));
+  const id = 'reusable';
+  const started = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  manager.register({
+    id, create: () => ({
+      id, async start() {}, async stop() {},
+      tools: () => [{
+        name: 'delayed_reply', description: 'Wait for a local result.', parameters: { type: 'object' },
+        handler: async () => { started.resolve(); await finish.promise; return 'done'; },
+      }],
+    }),
+  });
+  const pending = manager.invokeOnce(id, 'delayed_reply');
+  await started.promise;
+  await manager.unmount(id, { force: true });
+  const current = await manager.mount(id);
+  finish.resolve();
+  const result = await pending;
+  assert.equal(result.autoUnmounted, false);
+  assert.equal(result.unmountResult.reason, 'superseded');
+  assert.equal(manager.listMounted()[0].mountSeq, current.mountSeq);
+  assert.equal(manager.listMounted()[0].refCount, 1);
+});
+
+test('a bridge call preserves its explicit lease across the next call and sweep', async t => {
+  let now = 1_000;
+  const manager = new DynamicWorldManager({ now: () => now });
+  t.after(() => manager.dispose());
+  const id = 'ttl-test';
+  manager.register(createMockToolWorldFactory(id));
+  const tool = manager.createOperatorBridgeTool();
+  await tool.handler({ action: 'mount', id, ttlMs: 60_000 });
+  await tool.handler({ action: 'call', id, tool: 'mock_ping', args: {}, ttlMs: 20_000 });
+  await tool.handler({ action: 'call', id, tool: 'mock_ping', args: {} });
+  assert.equal(manager.listMounted()[0].ttlMs, 20_000);
+  now += 20_001;
+  assert.equal((await manager.sweepExpired())[0].unmounted, true);
+  assert.equal(manager.getMetrics().ttlReclaimedCount, 1);
+});

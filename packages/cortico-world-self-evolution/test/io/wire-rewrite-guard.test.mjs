@@ -63,7 +63,8 @@ test('guardWireToolCall rejects corrupted payload with hint', () => {
   const g = guardWireToolCall('workspace_run', { script: `print(${PH}())` });
   assert.equal(g.ok, false);
   assert.equal(g.code, 'WORKSPACE_INPUT_REWRITTEN');
-  assert.match(g.hint, /拼接/);
+  assert.match(g.hint, /可能发生 URL 改写.*未执行/);
+  assert.doesNotMatch(g.hint, /拼接|不要重试/);
   assert.equal(guardWireToolCall('workspace_write', { text: PH }).hint, WIRE_REWRITE_HINT);
 });
 

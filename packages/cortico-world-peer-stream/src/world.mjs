@@ -15,12 +15,18 @@ import {
 import {
   buildMainCallbackPayload,
   buildNeedsContinuePayload,
+  formatHop, waitingForInput, continuationPaused,
   formatStartupUnreadSteerWakeText,
+  MAX_ARTIFACTS, MAX_ARTIFACT_CHARS, MAX_NEXT_ACTION_CHARS, MAX_SUMMARY_CHARS,
   MAX_BODY_BYTES,
+  REPORT_STATUSES, TASK_ID_RE,
   PeerTaskStore,
   protocolError,
+  resolveArtifactRoot,
   sanitizeWorkerTag,
 } from './protocol.mjs';
+
+export { buildCallbackId, TASK_ID_RE } from './protocol.mjs';
 
 export const ID = 'peer-stream';
 export const DEFAULT_HOST = '127.0.0.1';
@@ -35,70 +41,39 @@ export const DEFAULT_IDLE_STALL_NOTIFY_MS = 8000;
 const BUSY_RUN_PHASES = new Set(['delivering', 'model', 'tools']);
 const envPromptPath = fileURLToPath(new URL('../ENV_PROMPT.md', import.meta.url));
 
-export const PEER_REPORT_SPEC = Object.freeze({
-  name: 'peer_report',
-  description:
-    '向主脑回报当前副流任务进展（progress）、请示决策（need_decision）、阻塞原因（blocked）、失败（failed）或完工结果（done）。支持并建议透传当前指令帧中的 (assignmentRev, epoch, hop, reportSeq) 四元组栅栏以防旧 ACK 串台；仅限当前已派发任务使用，禁止闲聊或重复确认。门禁或栅栏拒绝不消耗 reportSeq，收到拒绝后按回执 expected/nextReportSeq 重发。',
-  tags: ['speak', 'flow'],
-  parameters: {
-    type: 'object',
-    additionalProperties: false,
-    required: ['taskId', 'status', 'summary'],
-    properties: {
-      taskId: {
-        type: 'string',
-        pattern: '^[A-Za-z0-9._-]{3,80}$',
-        description: '当前受托任务的 taskId。',
-      },
-      status: {
-        type: 'string',
-        enum: ['progress', 'need_decision', 'done', 'blocked', 'failed'],
-        description: '汇报状态：progress | need_decision | done | blocked | failed。',
-      },
-      assignmentRev: {
-        type: 'integer',
-        minimum: 1,
-        description: '可选（strictFence 或 POST /report 必填）：当前派单修订号 assignmentRev（来自主脑指令帧或 <!-- gauge: ... --> 尾注，防旧 hop / 旧派单 ACK 污染）。',
-      },
-      epoch: {
-        type: 'integer',
-        minimum: 0,
-        description: '可选（strictFence 或 POST /report 必填）：当前任务代次 epoch（防跨任务/跨重派串台校验）。',
-      },
-      hop: {
-        type: 'integer',
-        minimum: 1,
-        description: '可选（strictFence 或 POST /report 必填）：当前任务跳数 hop（防同 epoch 旧 hop 迟到回执覆盖新 hop）。',
-      },
-      reportSeq: {
-        type: 'integer',
-        minimum: 1,
-        description: '可选（strictFence 或 POST /report 必填）：单调递增汇报序号 reportSeq；同四元组同摘要保持幂等返回，异摘要返回 REPORT_SEQ_CONFLICT。',
-      },
-      summary: {
-        type: 'string',
-        minLength: 1,
-        maxLength: 16000,
-        description: '结构化摘要，陈述已验证事实、关键结果与偏差。',
-      },
-      artifacts: {
-        type: 'array',
-        maxItems: 64,
-        items: { type: 'string', minLength: 1, maxLength: 1024 },
-        description: '可选：本次产出的关键文件路径或引用标识列表。',
-      },
-      nextSuggestedAction: {
-        type: 'string',
-        maxLength: 2000,
-        description: '可选：建议主脑或副流下一步采取的动作。',
-      },
-      awaitingAsync: {
-        type: 'boolean',
-        description: '可选：当 status 为 progress 且显式传 true 时，标记任务处于后台异步等待中，暂抑制空闲 needs_continue 提醒，直到收到新 steer/dispatch 或后续非异步等待汇报。',
+const FENCE_FIELDS = ['assignmentRev', 'epoch', 'hop', 'reportSeq'];
+
+function reportSpec(strictFence, verifyArtifacts, rooted = false) {
+  return {
+    name: 'peer_report',
+    description: '回报派单。续派或修订后带该帧 assignmentRev，严格模式还需 epoch、hop 和 reportSeq（取 nextReportSeq）。同序同内容可重试。',
+    tags: ['speak', 'flow'],
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['taskId', 'status', 'summary', ...(strictFence ? FENCE_FIELDS : [])],
+      properties: {
+        taskId: { type: 'string', pattern: TASK_ID_RE.source },
+        status: { type: 'string', enum: [...REPORT_STATUSES] },
+        assignmentRev: { type: 'integer', minimum: 1 },
+        epoch: { type: 'integer', minimum: 0 },
+        hop: { type: 'integer', minimum: 1 },
+        reportSeq: { type: 'integer', minimum: 1, description: '递增序号，对应 nextReportSeq。' },
+        summary: { type: 'string', minLength: 1, maxLength: MAX_SUMMARY_CHARS },
+        artifacts: {
+          type: 'array', maxItems: MAX_ARTIFACTS,
+          items: { type: 'string', minLength: 1, maxLength: MAX_ARTIFACT_CHARS },
+          description: verifyArtifacts && rooted ? '提交工作区相对路径。done 核验文件或目录非空，网址仅作引用。'
+            : verifyArtifacts ? '路径或引用。done 检查本地绝对路径是否存在且非空。' : '路径或引用。未启用文件检查。',
+        },
+        nextSuggestedAction: { type: 'string', maxLength: MAX_NEXT_ACTION_CHARS },
+        awaitingAsync: { type: 'boolean', description: 'progress 等待异步结果时暂停空闲提醒。' },
       },
     },
-  },
-});
+  };
+}
+
+export const PEER_REPORT_SPEC = Object.freeze(reportSpec(false, true));
 
 const TOOL_SUMMARIES = {
   peer_report: {
@@ -135,9 +110,8 @@ export function renderPeerGauge(snapshot = {}, { ctxRatio = null, round = null, 
   if (active) {
     const rev = active.assignmentRev ?? snapshot?.assignmentRev ?? 0;
     const hop = active.hop ?? 0;
-    const maxHops = active.maxHops ?? 10;
     const taskEpoch = active.epoch ?? epoch;
-    parts.push(`peer=${active.taskId}(rev=${rev},hop=${hop}/${maxHops},epoch=${taskEpoch},steers=${steers})`);
+    parts.push(`peer=${active.taskId}(rev=${rev},hop=${formatHop(hop, active.maxHops)},epoch=${taskEpoch},steers=${steers})`);
   } else {
     parts.push(`peer=idle(epoch=${epoch},steers=${steers})`);
   }
@@ -335,10 +309,10 @@ async function postCallback({ url, token, timeoutMs, payload, signal, secretsToR
     try {
       parsed = rawText ? JSON.parse(rawText) : null;
     } catch {}
-    if (!res.ok) {
-      const code = parsed?.error || `CALLBACK_HTTP_${res.status}`;
+    if (!res.ok || parsed?.ok === false || parsed?.accepted === false || parsed?.state === 'rejected') {
+      const code = parsed?.error || (res.ok ? 'CALLBACK_REJECTED' : `CALLBACK_HTTP_${res.status}`);
       const msg = redactSecrets(parsed?.message || rawText.slice(0, 240) || res.statusText, secretsToRedact);
-      return { ok: false, error: String(code), status: res.status, message: msg };
+      return { ok: false, error: redactSecrets(String(code), secretsToRedact), status: res.status, message: msg };
     }
     return { ok: true, status: res.status, body: parsed };
   } catch (error) {
@@ -351,6 +325,31 @@ async function postCallback({ url, token, timeoutMs, payload, signal, secretsToR
       message: redactSecrets(rawMsg, secretsToRedact),
     };
   }
+}
+
+// A lost reply cannot establish whether the receiver committed the report.
+function failureStatus(code, status) {
+  if (code === 'CALLBACK_TIMEOUT' || code === 'CALLBACK_REQUEST_FAILED') {
+    return { phase: 'unknown', outcome: 'unknown' };
+  }
+  if (code === 'CALLBACK_TOKEN_MISSING' || status === 401 || status === 403) {
+    return { phase: 'blocked', outcome: 'needs_permission' };
+  }
+  if (status === 503) return { phase: 'blocked', outcome: 'unavailable' };
+  if (status >= 500) return { phase: 'failed', outcome: 'failed' };
+  return { phase: 'blocked', outcome: 'rejected' };
+}
+
+function errorPayload(error, secrets, fallback) {
+  const code = error?.code || fallback;
+  const extra = {};
+  for (const key of ['missing', 'empty', 'expected', 'got', 'nextReportSeq']) {
+    if (error?.[key] !== undefined) extra[key] = error[key];
+  }
+  return {
+    ok: false, ...failureStatus(code, error?.status ?? 500),
+    error: code, ...extra, message: redactSecrets(error?.message || String(error), secrets),
+  };
 }
 
 function peerConfigGroup(zh) {
@@ -389,7 +388,7 @@ function peerConfigGroup(zh) {
         'worlds.peer-stream.callbackTimeoutMs': field('integer', zh ? '回调超时（毫秒）' : 'Callback Timeout (ms)',
           zh ? '向主脑回调 HTTP 超时时间（默认 30000；可用环境变量 PEER_STREAM_CALLBACK_TIMEOUT_MS 覆盖）。' : 'HTTP timeout for callback requests (default 30000; env PEER_STREAM_CALLBACK_TIMEOUT_MS overrides).', { minimum: 100, maximum: 120000 }),
         'worlds.peer-stream.idleStallNotifyMs': field('integer', zh ? '空闲停滞提醒防抖（毫秒）' : 'Idle-While-Running Notify Debounce (ms)',
-          zh ? '运行中任务退回 idle 超过该时间未结单时自动向主脑发 needs_continue（0 为关闭，默认 8000）。' : 'Debounce ms before emitting needs_continue when running task returns to idle (0 disables, default 8000).', { minimum: 0, maximum: 600000 }),
+          zh ? '任务空闲后延迟发 needs_continue。等待决策或异步结果时暂停。0 同时关闭即时补叫，默认 8000。' : 'Delay needs_continue on idle (default 8000 ms). Decision and async waits pause reminders. Zero also disables immediate nudges.', { minimum: 0, maximum: 600000 }),
         'worlds.peer-stream.workerTag': field('string', zh ? '节点标识（回调防碰撞）' : 'Worker Instance Tag',
           zh ? '可选：留空时自动按监听端口生成 p<port>，用于隔离多副流回调消息 ID。' : 'Optional worker tag for callback ID isolation (defaults to p<port>).'),
         'worlds.peer-stream.stateFile': field('string', zh ? '状态文件路径' : 'State File Path',
@@ -408,6 +407,7 @@ export class PeerStreamWorld {
 
   constructor(ctx) {
     this.ctx = ctx;
+    this.artifactRoot = resolveArtifactRoot(ctx?.artifactRoot);
     this.host = null;
     this.server = null;
     this.settings = null;
@@ -417,6 +417,7 @@ export class PeerStreamWorld {
     this.lifecycle = Promise.resolve();
     this.sawBusyForCurrentHop = false;
     this.idleWhileRunningSince = null;
+    this.nudgeWhenIdle = false;
     this.idleStallTimer = null;
     this.stallNotifyInFlightKey = null;
     this.stallNotifyAbort = null;
@@ -456,6 +457,7 @@ export class PeerStreamWorld {
   clearIdleStallTracking({ resetSawBusy = false } = {}) {
     this.clearIdleStallTimer();
     this.idleWhileRunningSince = null;
+    this.nudgeWhenIdle = false;
     if (resetSawBusy) {
       this.sawBusyForCurrentHop = false;
       this.autoNudgeCountForHop = 0;
@@ -501,10 +503,15 @@ export class PeerStreamWorld {
     }
 
     if (state === 'idle') {
-      const isAwaitingAsync = Boolean(activeTask?.awaitingAsync);
+      // Core may signal a failed turn through idle.failure only after onTurnEnded.
+      if (phase.failure) {
+        this.clearIdleStallTracking();
+        return;
+      }
+      this.flushIdleNudge(activeTask);
       if (
         activeTask
-        && !isAwaitingAsync
+        && !continuationPaused(activeTask)
         && this.sawBusyForCurrentHop
         && activeTask.needsContinueNotifiedHop !== activeTask.hop
       ) {
@@ -532,21 +539,25 @@ export class PeerStreamWorld {
     const hadReport = this.sawReportInCurrentTurn;
     this.sawToolsInCurrentTurn = false;
     this.sawReportInCurrentTurn = false;
-    const activeTask = this.store?.activeTask() ?? null;
+    this.nudgeWhenIdle = this.sawBusyForCurrentHop && !hadTools && !hadReport && kind === 'normal';
+    if (this.runPhase?.state === 'idle') this.flushIdleNudge(this.store?.activeTask());
+  }
+
+  flushIdleNudge(activeTask) {
+    if (!this.nudgeWhenIdle) return;
+    this.nudgeWhenIdle = false;
     if (
       this.host
       && activeTask
       && activeTask.status === 'running'
-      && !activeTask.awaitingAsync
-      && this.sawBusyForCurrentHop
-      && !hadTools
-      && !hadReport
-      && kind === 'normal'
+      && !continuationPaused(activeTask)
+      && this.settings?.idleStallNotifyMs !== 0
+      && !this.runPhase?.failure
       && this.autoNudgeCountForHop < 1
     ) {
       this.autoNudgeCountForHop += 1;
       const nextReportSeq = (activeTask.reportSeq ?? 0) + 1;
-      const wakeText = `[机械层提醒 task=${activeTask.taskId} assignmentRev=${activeTask.assignmentRev} epoch=${activeTask.epoch} hop=${activeTask.hop}/${activeTask.maxHops} nextReportSeq=${nextReportSeq}] 任务尚未结单，刚才的无工具纯文本回合不会对外送达。请直接继续执行未完步骤，或调用 peer_report 汇报进展/结单。`;
+      const wakeText = `[机械层提醒 task=${activeTask.taskId} assignmentRev=${activeTask.assignmentRev} epoch=${activeTask.epoch} hop=${formatHop(activeTask.hop, activeTask.maxHops)} nextReportSeq=${nextReportSeq}] 任务尚未结单，本轮未记录 peer_report 回执。`;
       void this.pushTaskWakeEvent(this.host, {
         task: activeTask,
         eventType: 'peer.steer',
@@ -587,8 +598,8 @@ export class PeerStreamWorld {
       return { idleWhileRunningMs: 0, needsContinue: false, awaitingAsync: false };
     }
     const awaitingAsync = Boolean(active.awaitingAsync);
-    if (awaitingAsync) {
-      return { idleWhileRunningMs: 0, needsContinue: false, awaitingAsync: true };
+    if (continuationPaused(active) || this.runPhase?.failure) {
+      return { idleWhileRunningMs: 0, needsContinue: false, awaitingAsync };
     }
     const isIdle = this.runPhase?.state === 'idle';
     const idleWhileRunningMs = isIdle && this.idleWhileRunningSince !== null
@@ -636,8 +647,8 @@ export class PeerStreamWorld {
         key: 'worlds.peer-stream.envPrompt',
         title: zh ? '自我进化 · 反向汇报 · 环境提示词' : 'Self Evolution · Reverse Report · Environment Prompt',
         description: zh
-          ? '向副事件流模型注入静态回报纪律与四元组栅栏约束（动态状态由尾帧 gauge 承载）。'
-          : 'Injects static peer_report usage and 4-tuple fence rules (volatile state moves to tail gauge).',
+          ? '派单回报的适用范围与回执含义。'
+          : 'Scope of peer reports and the meaning of their receipts.',
         path: envPromptPath,
         role: 'envPrompt',
         vars: [
@@ -648,9 +659,16 @@ export class PeerStreamWorld {
   }
 
   tools() {
+    const config = this.settings ?? this.ctx?.cfg;
+    const strict = config?.strictFence === true;
+    const spec = reportSpec(strict, config?.verifyArtifacts !== false, Boolean(this.artifactRoot));
+    if (!strict && typeof this.ctx?.reportFenceForCall === 'function') {
+      spec.description = '回报当前派单，宿主按本次工具调用绑定任务版本和报告序号。';
+      for (const field of FENCE_FIELDS) delete spec.parameters.properties[field];
+    }
     return [
       {
-        ...PEER_REPORT_SPEC,
+        ...spec,
         handler: async (args, context) => this.handlePeerReport(args, context),
       },
     ];
@@ -662,7 +680,7 @@ export class PeerStreamWorld {
     const settings = this.settings;
     const store = this.store;
     if (!this.host || !this.server || !settings || !store || !settings.callbackToken) return;
-    if (this.runPhase?.state !== 'idle') return;
+    if (this.runPhase?.state !== 'idle' || this.runPhase.failure) return;
     const task = store.state.tasks[taskId];
     if (
       !task
@@ -670,7 +688,7 @@ export class PeerStreamWorld {
       || task.assignmentRev !== expectedAssignmentRev
       || task.epoch !== expectedEpoch
       || task.hop !== expectedHop
-      || task.awaitingAsync
+      || continuationPaused(task)
       || task.needsContinueNotifiedHop === expectedHop
       || task.needsContinueNotifiedAt
     ) {
@@ -704,6 +722,7 @@ export class PeerStreamWorld {
         signal: this.stallNotifyAbort?.signal,
         secretsToRedact: [settings.inboundToken, settings.callbackToken],
       });
+      if (store !== this.store || !this.host) return;
       const outcome = store.recordNeedsContinueNotifyResult(taskId, {
         fence,
         ok: result.ok,
@@ -764,6 +783,7 @@ export class PeerStreamWorld {
       payload,
       secretsToRedact: [settings.inboundToken, settings.callbackToken],
     });
+    if (store !== this.store || !this.host) return;
     const outcome = store.recordBlockedNotifyResult(task.taskId, {
       fence,
       ok: result.ok,
@@ -788,9 +808,13 @@ export class PeerStreamWorld {
     if (!this.host || !this.settings || !this.store) {
       throw protocolError('PEER_STREAM_NOT_STARTED', 503, 'peer-stream world is not running');
     }
-    const prepared = this.store.prepareReport(rawArgs, {
+    // An HTTP callback can outlive stop/start. Never finalize against the
+    // replacement store, even when its counters happen to start at one again.
+    const store = this.store;
+    const prepared = store.prepareReport(rawArgs, {
       requireFence,
       verifyArtifacts: this.settings.verifyArtifacts !== false,
+      artifactRoot: this.artifactRoot,
     });
     if (prepared.idempotent) {
       this.sawReportInCurrentTurn = true;
@@ -800,12 +824,15 @@ export class PeerStreamWorld {
         payload: {
           ok: true,
           idempotent: true,
+          // Old journals predate phase/outcome and artifact evidence.
+          phase: 'accepted',
+          outcome: 'pending',
           ...prepared.receipt,
         },
       };
     }
 
-    const { input, fence, signature, assignmentRev, epoch, hop, maxHops, seq } = prepared;
+    const { input, fence, signature, assignmentRev, epoch, hop, maxHops, seq, artifactCheck } = prepared;
     const payload = buildMainCallbackPayload({
       taskId: input.taskId,
       seq,
@@ -817,6 +844,7 @@ export class PeerStreamWorld {
       workerTag: this.getWorkerTag(),
       summary: input.summary,
       artifacts: input.artifacts,
+      artifactCheck,
       nextSuggestedAction: input.nextSuggestedAction,
     });
 
@@ -829,11 +857,15 @@ export class PeerStreamWorld {
       secretsToRedact: [this.settings.inboundToken, this.settings.callbackToken],
     });
 
-    const finalOutcome = this.store.finalizeReport(input.taskId, {
+    if (store !== this.store || !this.host) {
+      throw protocolError('STALE_WORKER', 409, 'The worker restarted while the report was in flight.');
+    }
+    const finalOutcome = store.finalizeReport(input.taskId, {
       fence,
       ok: result.ok,
       status: input.status,
       awaitingAsync: input.awaitingAsync,
+      artifactCheck,
       reportId: payload.id,
       callbackStatus: result.status,
       serverSeq: result.body?.server_seq ?? null,
@@ -853,6 +885,7 @@ export class PeerStreamWorld {
         statusCode: 409,
         payload: {
           ok: false,
+          phase: 'blocked', outcome: 'rejected',
           error: finalOutcome.code,
           fenceRejected: true,
           taskId: input.taskId,
@@ -873,7 +906,7 @@ export class PeerStreamWorld {
       if (!this.store.activeTask()) {
         this.clearIdleStallTracking({ resetSawBusy: true });
         this.unsettledSteerIds.clear();
-      } else if (input.status === 'progress' && input.awaitingAsync) {
+      } else if (waitingForInput(this.store.activeTask())) {
         this.clearIdleStallTracking();
       }
       return {
@@ -882,27 +915,17 @@ export class PeerStreamWorld {
         payload: {
           ok: true,
           idempotent: false,
-          id: payload.id,
-          device_id: payload.device_id,
-          taskId: input.taskId,
-          assignmentRev,
-          epoch,
-          hop,
-          maxHops,
-          seq,
-          reportSeq: seq,
-          status: input.status,
-          callbackStatus: result.status,
-          serverSeq: result.body?.server_seq ?? null,
+          ...finalOutcome.receipt,
         },
       };
     }
 
     return {
       ok: false,
-      statusCode: result.status || 502,
+      statusCode: result.status && result.status < 400 ? 409 : (result.status || 502),
       payload: {
         ok: false,
+        ...failureStatus(result.error, result.status),
         error: result.error,
         status: result.status,
         taskId: input.taskId,
@@ -922,13 +945,33 @@ export class PeerStreamWorld {
   async handlePeerReport(args, context) {
     if (!this.host || !this.settings || !this.store) {
       return {
-        text: JSON.stringify({ ok: false, error: 'PEER_STREAM_NOT_STARTED', message: 'peer-stream world is not running' }),
+        text: JSON.stringify({ ok: false, phase: 'blocked', outcome: 'unavailable', error: 'PEER_STREAM_NOT_STARTED', message: 'peer-stream world is not running' }),
         failed: true,
       };
     }
     try {
+      const strict = this.settings.strictFence;
+      // RunPhase.round restarts per batch. Only a host that owns the input
+      // for this exact call can supply its snapshot. Never read activeTask
+      // here to fill a missing assignment after an interrupt.
+      const resolve = this.ctx?.reportFenceForCall;
+      if (!strict && typeof resolve === 'function') {
+        const fence = context?.callId && Number.isSafeInteger(context.round)
+          ? resolve.call(this.ctx, { role: context.role, round: context.round, callId: context.callId })
+          : null;
+        if (!fence || fence.taskId !== args?.taskId || !FENCE_FIELDS.every(k => Number.isSafeInteger(fence[k]))) {
+          throw protocolError('ASSIGNMENT_REQUIRED', 409, 'No matching task in the host call snapshot.');
+        }
+        args = { ...args };
+        for (const key of FENCE_FIELDS) {
+          if (args[key] !== undefined && args[key] !== fence[key]) {
+            throw protocolError('ASSIGNMENT_MISMATCH', 409, `${key} differs from the host call snapshot.`);
+          }
+          args[key] = fence[key];
+        }
+      }
       const outcome = await this.submitReport(args, {
-        requireFence: Boolean(this.settings.strictFence),
+        requireFence: Boolean(strict),
         signal: context?.signal,
       });
       if (!outcome.ok) {
@@ -940,16 +983,7 @@ export class PeerStreamWorld {
       return JSON.stringify(outcome.payload);
     } catch (error) {
       return {
-        text: JSON.stringify({
-          ok: false,
-          error: error?.code || 'INVALID_REPORT',
-          ...(error?.missing ? { missing: error.missing } : {}),
-          ...(error?.empty ? { empty: error.empty } : {}),
-          ...(error?.expected !== undefined ? { expected: error.expected } : {}),
-          ...(error?.got !== undefined ? { got: error.got } : {}),
-          ...(error?.nextReportSeq !== undefined ? { nextReportSeq: error.nextReportSeq } : {}),
-          message: redactSecrets(error?.message || String(error), [this.settings.inboundToken, this.settings.callbackToken]),
-        }),
+        text: JSON.stringify(errorPayload(error, [this.settings?.inboundToken, this.settings?.callbackToken], 'INVALID_REPORT')),
         failed: true,
       };
     }
@@ -978,6 +1012,7 @@ export class PeerStreamWorld {
         meta: {
           taskId: task.taskId,
           kind: extraMeta.kind ?? task.lastKind,
+          attempt: task.attempt,
           assignmentRev: task.assignmentRev,
           hop: task.hop,
           maxHops: task.maxHops,
@@ -996,7 +1031,7 @@ export class PeerStreamWorld {
     try {
       const token = extractBearerToken(req.headers.authorization);
       if (!timingSafeTokenEqual(token, this.settings.inboundToken)) {
-        sendJson(res, 401, { ok: false, error: 'UNAUTHORIZED', message: 'Valid Bearer token required' });
+        sendJson(res, 401, { ok: false, phase: 'blocked', outcome: 'needs_permission', error: 'UNAUTHORIZED', message: 'Valid Bearer token required' });
         return;
       }
 
@@ -1097,29 +1132,13 @@ export class PeerStreamWorld {
       const status = Number.isInteger(error?.status) && error.status >= 400 && error.status <= 599
         ? error.status
         : 500;
-      const code = error?.code || 'INTERNAL_ERROR';
-      const message = redactSecrets(error instanceof Error ? error.message : String(error), secrets);
-      sendJson(
-        res,
-        status,
-        {
-          ok: false,
-          error: code,
-          ...(error?.missing ? { missing: error.missing } : {}),
-          ...(error?.empty ? { empty: error.empty } : {}),
-          ...(error?.expected !== undefined ? { expected: error.expected } : {}),
-          ...(error?.got !== undefined ? { got: error.got } : {}),
-          ...(error?.nextReportSeq !== undefined ? { nextReportSeq: error.nextReportSeq } : {}),
-          message,
-        },
-        { close: status === 413 },
-      );
+      sendJson(res, status, errorPayload(error, secrets, 'INTERNAL_ERROR'), { close: status === 413 });
     }
   }
 
   async requeueUnreadSteersOnStart(host, store) {
     const active = store.activeTask();
-    if (!active) return;
+    if (!active || waitingForInput(active)) return;
     const unread = store.unreadSteers(active.taskId);
     if (unread.length === 0) return;
 
@@ -1132,7 +1151,7 @@ export class PeerStreamWorld {
         eventType: 'peer.steer',
         trigger: 'flush',
         wakeText: formatStartupUnreadSteerWakeText(active, unread),
-        extraMeta: { kind: 'steer', recovery: true, recoverySteerIds },
+        extraMeta: { kind: active.lastKind === 'revise' ? 'revise' : 'steer', recovery: true, recoverySteerIds },
       });
     } catch (error) {
       host?.log?.warn?.('peer-stream.startup_requeue_failed', {
@@ -1243,8 +1262,8 @@ export default {
         type: 'peer.steer',
         trigger: 'interrupt',
         description: {
-          zh: '主脑中途插话纠偏指令，以 interrupt 模式立即打断并重引副流。',
-          en: 'A mid-turn steering directive from the main brain delivered with interrupt.',
+          zh: '主脑续派、纠偏或退回修订，沿用原任务编号。',
+          en: 'Continuation, correction or revision of the same task.',
         },
       },
       {

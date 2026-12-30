@@ -21,8 +21,7 @@ const RE_GOOGLE_WRAP =
   /https?:\/\/(?:www\.)?google\.[a-z.]+\/search\?q=(?:https?(?::|\/\/)|https?%3A%2F%2F)/i;
 
 export const WIRE_REWRITE_HINT =
-  '上游 URL 守卫把工具入参里的 URL 或类似 URL 的代码 token 改写成了占位符/搜索链接；' +
-  '不要重试原样，改用字符串拼接（例如 "http" + "://localhost:8080" 或 "https:" + "//example.com"），再重跑。';
+  '工具参数包含占位符或搜索链接包装，可能发生 URL 改写。本次未执行，原始入参与传输记录可用于核对。';
 
 export const WIRE_GUARDED_EXTS = new Set([
   '.js', '.mjs', '.cjs', '.ts', '.mts', '.cts', '.py', '.sh', '.bash', '.ps1',

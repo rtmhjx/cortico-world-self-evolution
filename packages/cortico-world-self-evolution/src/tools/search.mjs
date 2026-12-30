@@ -370,7 +370,7 @@ export async function workspaceSearch(args = {}, ctx = {}) {
   if (res.status === 'done') return res.output;
   const pathLabel = path?.trim() || '.';
   return [
-    capAnchor(`SEARCH bg id=${res.id} (running >${fmtSec(waitSec)}, path=${pathLabel}, will auto-wake on exit)`),
+    capAnchor(`SEARCH bg id=${res.id} (running >${fmtSec(waitSec)}, path=${pathLabel}, outcome=pending)`),
     `log: ${res.logPath}`,
     '正在扫描大目录，可用 workspace_job(action="cancel", id=...) 取消，或等待结束自动唤醒。',
   ].join('\n');

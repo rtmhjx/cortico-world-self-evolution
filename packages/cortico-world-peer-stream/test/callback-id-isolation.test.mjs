@@ -20,10 +20,6 @@ function makeTempDir() {
   return dir;
 }
 
-function sleep(ms) {
-  return new Promise((r) => setTimeout(r, ms));
-}
-
 function createHost() {
   return {
     async pushEvent(event) { return { cursor: 1, ...event }; },
@@ -103,7 +99,7 @@ describe('v0.2.2 callback ID isolation & retry idempotency', () => {
     );
   });
 
-  it('isolates callback IDs across two worker ports handling the same taskId (0 ID_PAYLOAD_CONFLICT)', async () => {
+  it('isolates callback IDs across two worker ports handling the same taskId (0 ID_PAYLOAD_CONFLICT)', async t => {
     const mainBrain = await startDeduplicatingMainBrain();
     const dir1 = makeTempDir();
     const dir2 = makeTempDir();
@@ -135,7 +131,7 @@ describe('v0.2.2 callback ID isolation & retry idempotency', () => {
     assert.equal(d1.status, 200);
     w1.onRunPhase({ state: 'model', round: 1 });
     w1.onRunPhase({ state: 'idle' });
-    await sleep(90);
+    await t.waitFor(() => assert.ok(mainBrain.messages.length >= 1), { interval: 10, timeout: 3000 });
     assert.equal(mainBrain.messages.length, 1);
     const idFromW1 = mainBrain.messages[0].id;
     assert.equal(idFromW1, `peer-worker-p${port1}-e1-shared-callback-task-nc1`);
@@ -159,7 +155,7 @@ describe('v0.2.2 callback ID isolation & retry idempotency', () => {
     assert.equal(mainBrain.messages.length, 2);
   });
 
-  it('isolates needs_continue vs peer_report and distinct epochs for the same taskId on the same worker', async () => {
+  it('isolates needs_continue vs peer_report and distinct epochs for the same taskId on the same worker', async t => {
     const mainBrain = await startDeduplicatingMainBrain();
     const dir = makeTempDir();
     const token = 'iso-token-002';
@@ -183,7 +179,7 @@ describe('v0.2.2 callback ID isolation & retry idempotency', () => {
     assert.equal((await postTask({ taskId: 'same-task-multi', kind: 'dispatch', text: 'Run epoch 1' })).status, 200);
     w.onRunPhase({ state: 'model', round: 1 });
     w.onRunPhase({ state: 'idle' });
-    await sleep(90);
+    await t.waitFor(() => assert.ok(mainBrain.messages.length >= 1), { interval: 10, timeout: 3000 });
     assert.equal(mainBrain.messages.length, 1);
     const ncId = mainBrain.messages[0].id;
     assert.equal(ncId, `peer-worker-p${port}-e1-same-task-multi-nc1`);
