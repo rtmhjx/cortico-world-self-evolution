@@ -155,8 +155,9 @@ describe('callback timeout default + same-reportSeq idempotent retry', () => {
     assert.equal(p1.outcome, 'unknown');
     assert.equal(p1.retryReportSeq, 1);
 
+    world.settings.callbackTimeoutMs = 5000;
     const r2 = await tool.handler(args);
-    assert.equal(typeof r2, 'string');
+    assert.equal(typeof r2, 'string', `expected r2 string receipt, got: ${JSON.stringify(r2)}`);
     const p2 = JSON.parse(r2);
     assert.equal(p2.ok, true);
     assert.equal(p2.reportSeq, 1);
@@ -194,8 +195,9 @@ describe('callback timeout default + same-reportSeq idempotent retry', () => {
     const r1 = await tool.handler({ taskId: 'revised-task', status: 'done', summary: 'attempt one', reportSeq: 1 });
     assert.equal(JSON.parse(r1.text).error, 'CALLBACK_TIMEOUT');
 
+    world.settings.callbackTimeoutMs = 5000;
     const r2 = await tool.handler({ taskId: 'revised-task', status: 'done', summary: 'attempt one (revised)', reportSeq: 1 });
-    assert.equal(typeof r2, 'string');
+    assert.equal(typeof r2, 'string', `expected r2 string receipt, got: ${JSON.stringify(r2)}`);
     const p2 = JSON.parse(r2);
     assert.equal(p2.ok, true);
     assert.equal(p2.reportSeq, 1);
@@ -224,7 +226,7 @@ describe('callback timeout default + same-reportSeq idempotent retry', () => {
       callbackUrl: brain.url,
       callbackToken: 'cb-timeout-token',
       inboundToken: 'in-timeout-token',
-      extraCfg: { callbackTimeoutMs: 300 },
+      extraCfg: { callbackTimeoutMs: 5000 },
     });
     await dispatchTask(world, 'in-timeout-token', 'timeout-strict-task');
     const [tool] = world.tools();

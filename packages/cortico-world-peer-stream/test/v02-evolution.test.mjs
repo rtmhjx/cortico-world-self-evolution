@@ -99,7 +99,7 @@ describe('v0.2.0 evolution: idle-while-running needs_continue', () => {
         token,
         callbackUrl: receiver.url,
         callbackToken: 'stall-cb-token',
-        idleStallNotifyMs: 50,
+        idleStallNotifyMs: 150,
       },
       dataDir: dir,
       botDir: dir,
@@ -133,11 +133,14 @@ describe('v0.2.0 evolution: idle-while-running needs_continue', () => {
     world.onRunPhase({ state: 'idle', running: [], enteredAt: new Date().toISOString() });
 
     // Before debounce window expires: not yet notified
-    const earlyStatus = await getStatus();
+    const earlyStatus = world.computeStallStatus(world.store.statusSnapshot());
     assert.equal(earlyStatus.needsContinue, false);
     assert.equal(receiver.messages.length, 0);
 
-    await t.waitFor(async () => assert.ok(!!(await getStatus()).activeTask?.needsContinueNotifiedAt), { interval: 20, timeout: 3000 });
+    await t.waitFor(
+      async () => assert.ok(receiver.messages.length >= 1 && Boolean((await getStatus()).activeTask?.needsContinueNotifiedAt)),
+      { interval: 20, timeout: 3000 },
+    );
     assert.equal(receiver.messages.length, 1);
     assert.equal(receiver.messages[0].device_id, 'peer-worker-stream');
     assert.match(
@@ -147,13 +150,13 @@ describe('v0.2.0 evolution: idle-while-running needs_continue', () => {
 
     const stalledStatus = await getStatus();
     assert.equal(stalledStatus.needsContinue, true);
-    assert.ok(stalledStatus.idleWhileRunningMs >= 50);
+    assert.ok(stalledStatus.idleWhileRunningMs >= 150);
     assert.ok(stalledStatus.activeTask.needsContinueNotifiedAt);
 
     // Repeated model -> idle on the SAME hop=1 must NOT spam duplicate needs_continue
     world.onRunPhase({ state: 'model', round: 30, running: [], enteredAt: new Date().toISOString() });
     world.onRunPhase({ state: 'idle', running: [], enteredAt: new Date().toISOString() });
-    await sleep(90);
+    await sleep(180);
     assert.equal(receiver.messages.length, 1);
 
     // New steer advances hop=2 -> resets needsContinueNotifiedAt and stall counters
@@ -175,12 +178,15 @@ describe('v0.2.0 evolution: idle-while-running needs_continue', () => {
     await sleep(20);
     world.onRunPhase({ state: 'handoff', running: [], enteredAt: new Date().toISOString() });
     assert.equal(receiver.messages.length, 1);
-    await sleep(50);
+    await sleep(180);
     // Still in handoff, so no notification yet
     assert.equal(receiver.messages.length, 1);
 
     world.onRunPhase({ state: 'idle', running: [], enteredAt: new Date().toISOString() });
-    await t.waitFor(() => assert.ok(receiver.messages.length >= 2), { interval: 10, timeout: 3000 });
+    await t.waitFor(
+      async () => assert.ok(receiver.messages.length >= 2 && Boolean((await getStatus()).activeTask?.needsContinueNotifiedAt)),
+      { interval: 10, timeout: 3000 },
+    );
     assert.equal(receiver.messages.length, 2);
     assert.match(
       receiver.messages[1].text,
@@ -204,7 +210,7 @@ describe('v0.2.0 evolution: idle-while-running needs_continue', () => {
       summary: 'Completed cleanly',
     }));
     assert.equal(doneRes.ok, true);
-    await sleep(90);
+    await sleep(180);
     assert.equal(receiver.messages.length, 3); // 2 needs_continue + 1 done
     assert.match(receiver.messages[2].text, /^\[副流回报 task=stall-task-1 status=done hop=3\/5\]/);
 
@@ -212,6 +218,141 @@ describe('v0.2.0 evolution: idle-while-running needs_continue', () => {
     assert.equal(finalStatus.activeTaskId, null);
     assert.equal(finalStatus.needsContinue, false);
     assert.equal(finalStatus.idleWhileRunningMs, 0);
+  });
+
+  it('prevents idleStallTimer from preempting reportSeq while submitReport callback is in flight, preserves pendingReportRetry, and re-arms after non-terminal report commits', async (t) => {
+    const dir = makeTempDir();
+    const token = 'race-guard-token';
+    const messages = [];
+    let nextDelayMs = 120;
+    let nextStatusCode = 201;
+    const server = createServer(async (req, res) => {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      const delayMs = nextDelayMs;
+      const statusCode = nextStatusCode;
+      if (delayMs > 0) await sleep(delayMs);
+      messages.push(body);
+      res.writeHead(statusCode, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(
+        statusCode >= 200 && statusCode < 300
+          ? { id: body.id, state: 'accepted', server_seq: messages.length }
+          : { error: 'TEMP_UNAVAILABLE' },
+      ));
+    });
+    await new Promise((r) => server.listen(0, '127.0.01', r));
+    const callbackUrl = `http://127.0.0.1:${server.address().port}/v1/messages`;
+    cleanups.push(() => new Promise((r) => {
+      server.close(() => r());
+      server.closeAllConnections?.();
+    }));
+
+    const host = createHost();
+    const world = worldDef.create({
+      cfg: {
+        ...worldDef.defaults(),
+        enabled: true,
+        host: '127.0.0.1',
+        port: 0,
+        token,
+        callbackUrl,
+        callbackToken: 'race-guard-cb',
+        idleStallNotifyMs: 30,
+      },
+      dataDir: dir,
+      botDir: dir,
+      secret: () => '',
+    });
+    await world.start(host);
+    cleanups.push(() => world.stop());
+
+    const baseUrl = `http://127.0.0.1:${world.address().port}`;
+    const postTask = (body) => fetch(`${baseUrl}/v1/tasks`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+      body: JSON.stringify(body),
+    });
+    const getStatus = async () => (await fetch(`${baseUrl}/v1/status`, {
+      headers: { authorization: `Bearer ${token}` },
+    })).json();
+
+    // 1. Slow done callback (> idleStallNotifyMs) must not be preempted by needs_continue
+    assert.equal((await postTask({
+      taskId: 'race-done-1',
+      kind: 'dispatch',
+      text: 'Finish with slow callback',
+    })).status, 200);
+    world.onRunPhase({ state: 'model', round: 1, running: [], enteredAt: new Date().toISOString() });
+    world.onRunPhase({ state: 'idle', running: [], enteredAt: new Date().toISOString() });
+
+    const [peerReportTool] = world.tools();
+    const doneRes = JSON.parse(await peerReportTool.handler({
+      taskId: 'race-done-1',
+      status: 'done',
+      epoch: 1,
+      assignmentRev: host.wakes.at(-1).event.meta.assignmentRev,
+      summary: 'Completed under slow callback',
+    }));
+    assert.equal(doneRes.ok, true);
+    assert.equal(doneRes.reportSeq, 1);
+    await sleep(80);
+    assert.equal(messages.length, 1);
+    assert.match(messages[0].text, /^\[副流回报 task=race-done-1 status=done /);
+    const stDone = await getStatus();
+    assert.equal(stDone.activeTaskId, null);
+    assert.equal(stDone.rejectedAckCount, 0);
+
+    // 2. Failed non-terminal report while still idle must not race during flight, then re-arm idle stall check
+    assert.equal((await postTask({
+      taskId: 'race-fail-progress-1',
+      kind: 'dispatch',
+      text: 'Progress callback fails transiently',
+    })).status, 200);
+    world.onRunPhase({ state: 'model', round: 1, running: [], enteredAt: new Date().toISOString() });
+    world.onRunPhase({ state: 'idle', running: [], enteredAt: new Date().toISOString() });
+
+    nextDelayMs = 70;
+    nextStatusCode = 500;
+    const failRes = await peerReportTool.handler({
+      taskId: 'race-fail-progress-1',
+      status: 'progress',
+      epoch: 2,
+      assignmentRev: host.wakes.at(-1).event.meta.assignmentRev,
+      summary: 'Transient 500',
+    });
+    assert.equal(failRes.failed, true);
+    assert.equal(messages.length, 2); // 1 prior done + 1 failed progress, no needs_continue during flight
+    assert.ok(world.store.state.tasks['race-fail-progress-1'].pendingReportRetry);
+
+    // While pendingReportRetry is active, continuationPaused suppresses needs_continue so reportSeq is not invalidated.
+    await sleep(70);
+    assert.equal(messages.length, 2);
+
+    // Retrying the same reportSeq succeeds even with another slow callback (> idleStallNotifyMs).
+    nextDelayMs = 70;
+    nextStatusCode = 201;
+    const retryRes = await peerReportTool.handler({
+      taskId: 'race-fail-progress-1',
+      status: 'progress',
+      epoch: 2,
+      assignmentRev: host.wakes.at(-1).event.meta.assignmentRev,
+      reportSeq: 1,
+      summary: 'Transient 500',
+    });
+    assert.ok(!retryRes.failed);
+    assert.equal(world.store.state.tasks['race-fail-progress-1'].pendingReportRetry, null);
+    assert.equal(messages.length, 3); // 1 prior done + 1 failed progress + 1 retried progress, no needs_continue during flight
+
+    // Once the non-terminal progress report commits and clears pendingReportRetry, idleStallTimer re-arms.
+    nextDelayMs = 0;
+    nextStatusCode = 201;
+    await t.waitFor(
+      async () => assert.ok(messages.length >= 4 && Boolean((await getStatus()).activeTask?.needsContinueNotifiedAt)),
+      { interval: 10, timeout: 3000 },
+    );
+    assert.equal(messages.length, 4);
+    assert.match(messages[3].text, /^\[副流提醒 task=race-fail-progress-1 status=needs_continue /);
   });
 });
 

@@ -31,6 +31,17 @@ function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
+async function waitFor(predicate, { timeoutMs = 1500, intervalMs = 10, label = 'condition' } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  while (true) {
+    if (await predicate()) return;
+    if (Date.now() >= deadline) {
+      throw new Error(`waitFor timed out after ${timeoutMs}ms: ${label}`);
+    }
+    await sleep(intervalMs);
+  }
+}
+
 function sha256(text) {
   return createHash('sha256').update(text, 'utf8').digest('hex');
 }
@@ -256,7 +267,7 @@ describe('v0.2.4 4-tuple commit fence (assignmentRev, epoch, hop, reportSeq)', (
       status: 'done',
       summary: 'stale hop 1 done',
     });
-    await sleep(20);
+    await waitFor(() => typeof releaseFirstCallback === 'function', { label: 'first callback enters gate' });
 
     // Coordinator steers to hop 2 while hop 1 callback is still in flight
     assert.equal((await postTask({ taskId: 'race-task', kind: 'steer', text: 'hop 2 new work' })).status, 200);

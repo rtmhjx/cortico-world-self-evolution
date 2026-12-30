@@ -131,7 +131,10 @@ describe('v0.2.2 callback ID isolation & retry idempotency', () => {
     assert.equal(d1.status, 200);
     w1.onRunPhase({ state: 'model', round: 1 });
     w1.onRunPhase({ state: 'idle' });
-    await t.waitFor(() => assert.ok(mainBrain.messages.length >= 1), { interval: 10, timeout: 3000 });
+    await t.waitFor(
+      () => assert.ok(mainBrain.messages.length >= 1 && Boolean(w1.store.state.tasks['shared-callback-task']?.needsContinueNotifiedAt)),
+      { interval: 10, timeout: 3000 },
+    );
     assert.equal(mainBrain.messages.length, 1);
     const idFromW1 = mainBrain.messages[0].id;
     assert.equal(idFromW1, `peer-worker-p${port1}-e1-shared-callback-task-nc1`);
@@ -179,7 +182,10 @@ describe('v0.2.2 callback ID isolation & retry idempotency', () => {
     assert.equal((await postTask({ taskId: 'same-task-multi', kind: 'dispatch', text: 'Run epoch 1' })).status, 200);
     w.onRunPhase({ state: 'model', round: 1 });
     w.onRunPhase({ state: 'idle' });
-    await t.waitFor(() => assert.ok(mainBrain.messages.length >= 1), { interval: 10, timeout: 3000 });
+    await t.waitFor(
+      () => assert.ok(mainBrain.messages.length >= 1 && Boolean(w.store.state.tasks['same-task-multi']?.needsContinueNotifiedAt)),
+      { interval: 10, timeout: 3000 },
+    );
     assert.equal(mainBrain.messages.length, 1);
     const ncId = mainBrain.messages[0].id;
     assert.equal(ncId, `peer-worker-p${port}-e1-same-task-multi-nc1`);

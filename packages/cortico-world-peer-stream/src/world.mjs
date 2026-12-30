@@ -420,6 +420,7 @@ export class PeerStreamWorld {
     this.nudgeWhenIdle = false;
     this.idleStallTimer = null;
     this.stallNotifyInFlightKey = null;
+    this.reportInFlightCount = 0;
     this.stallNotifyAbort = null;
     this.awaitingPostSteerExitFromTools = false;
     this.unsettledSteerIds = new Set();
@@ -468,13 +469,37 @@ export class PeerStreamWorld {
 
   scheduleIdleStallCheck(taskId, expectedAssignmentRev, expectedEpoch, expectedHop) {
     const delayMs = this.settings?.idleStallNotifyMs ?? DEFAULT_IDLE_STALL_NOTIFY_MS;
-    if (delayMs <= 0 || this.idleStallTimer) return;
+    if (delayMs <= 0 || this.idleStallTimer || this.reportInFlightCount > 0) return;
     const timer = setTimeout(() => {
       if (this.idleStallTimer === timer) this.idleStallTimer = null;
       void this.sendNeedsContinueNotification(taskId, expectedAssignmentRev, expectedEpoch, expectedHop);
     }, delayMs);
     timer.unref?.();
     this.idleStallTimer = timer;
+  }
+
+  rescheduleIdleStallIfNeeded() {
+    if (this.reportInFlightCount > 0) return;
+    if (this.runPhase?.state !== 'idle' || this.runPhase.failure || !this.sawBusyForCurrentHop) return;
+    const activeTask = this.store?.activeTask() ?? null;
+    if (
+      !activeTask
+      || activeTask.status !== 'running'
+      || continuationPaused(activeTask)
+      || activeTask.needsContinueNotifiedHop === activeTask.hop
+      || activeTask.needsContinueNotifiedAt
+    ) {
+      return;
+    }
+    if (this.idleWhileRunningSince === null) {
+      this.idleWhileRunningSince = Date.now();
+    }
+    this.scheduleIdleStallCheck(
+      activeTask.taskId,
+      activeTask.assignmentRev,
+      activeTask.epoch,
+      activeTask.hop,
+    );
   }
 
   onRunPhase(phase) {
@@ -677,6 +702,7 @@ export class PeerStreamWorld {
   async sendNeedsContinueNotification(taskId, expectedAssignmentRev, expectedEpoch, expectedHop) {
     const key = `${taskId}:${expectedAssignmentRev}:${expectedEpoch}:${expectedHop}`;
     if (this.stallNotifyInFlightKey === key) return;
+    if (this.reportInFlightCount > 0) return;
     const settings = this.settings;
     const store = this.store;
     if (!this.host || !this.server || !settings || !store || !settings.callbackToken) return;
@@ -811,6 +837,19 @@ export class PeerStreamWorld {
     // An HTTP callback can outlive stop/start. Never finalize against the
     // replacement store, even when its counters happen to start at one again.
     const store = this.store;
+    this.clearIdleStallTimer();
+    this.reportInFlightCount += 1;
+    try {
+      return await this._submitReportInner(store, rawArgs, { requireFence, signal });
+    } finally {
+      if (this.store === store) {
+        this.reportInFlightCount = Math.max(0, this.reportInFlightCount - 1);
+        this.rescheduleIdleStallIfNeeded();
+      }
+    }
+  }
+
+  async _submitReportInner(store, rawArgs, { requireFence = false, signal = undefined } = {}) {
     const prepared = store.prepareReport(rawArgs, {
       requireFence,
       verifyArtifacts: this.settings.verifyArtifacts !== false,
@@ -1195,6 +1234,7 @@ export class PeerStreamWorld {
       this.lastTurnEnded = null;
       this.clearIdleStallTracking({ resetSawBusy: true });
       this.stallNotifyInFlightKey = null;
+      this.reportInFlightCount = 0;
       this.stallNotifyAbort = new AbortController();
       this.awaitingPostSteerExitFromTools = false;
       this.unsettledSteerIds.clear();
@@ -1208,6 +1248,7 @@ export class PeerStreamWorld {
     this.stallNotifyAbort?.abort();
     this.stallNotifyAbort = null;
     this.stallNotifyInFlightKey = null;
+    this.reportInFlightCount = 0;
     const server = this.server;
     this.server = null;
     this.boundAddress = null;
