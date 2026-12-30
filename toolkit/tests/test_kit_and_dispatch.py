@@ -2,9 +2,11 @@
 """Isolated unittest suite for `kit` and `dispatch` delegation contract CLI."""
 from __future__ import annotations
 
+import contextlib
 import http.server
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 import socket
@@ -1728,6 +1730,251 @@ class DispatchLoopbackControlPlaneTest(unittest.TestCase):
                 stop_evt.set()
                 srv.shutdown()
                 srv.server_close()
+
+
+class CodexApprovalAndBwrapDiagTest(unittest.TestCase):
+    """Regression tests for codex approval_policy=never and bwrap RTM_NEWADDR diagnostics."""
+
+    def test_codex_approval_policy_default_override_and_dual_launch_paths(self) -> None:
+        mod = load_dispatch_module()
+        with tempfile.TemporaryDirectory(prefix="dispatch-codex-approval-") as td:
+            tmp = Path(td)
+            base_cmd = ["/usr/bin/codex", "exec", "-C", str(tmp), "-"]
+            ensured = mod._ensure_codex_approval_policy(base_cmd)
+            self.assertEqual(ensured[-1], "-")
+            self.assertIn("--config", ensured)
+            idx = ensured.index("--config")
+            self.assertEqual(ensured[idx + 1], 'approval_policy="never"')
+
+            # Explicit overrides are preserved without duplicating --config
+            for explicit in (
+                ["/usr/bin/codex", "exec", "--config", 'approval_policy="on-request"', "-"],
+                ["/usr/bin/codex", "exec", "-c", 'approval_policy="untrusted"', "-"],
+                ["/usr/bin/codex", "exec", '--config=approval_policy="never"', "-"],
+                ["/usr/bin/codex", "exec", "-a", "never", "-"],
+                ["/usr/bin/codex", "exec", "--ask-for-approval", "never", "-"],
+                ["/usr/bin/codex", "exec", "--dangerously-bypass-approvals-and-sandbox", "-"],
+                ["/usr/bin/codex", "exec", "--full-auto", "-"],
+            ):
+                with self.subTest(explicit=explicit):
+                    self.assertEqual(mod._ensure_codex_approval_policy(explicit), explicit)
+
+            # Non-exec commands remain untouched
+            self.assertEqual(mod._ensure_codex_approval_policy(["/bin/true"]), ["/bin/true"])
+
+            # _launch_codex_detached injects default approval_policy on both systemd-run and Popen paths
+            launch_args = dict(
+                task_id="fixture-approval",
+                cmd=list(base_cmd),
+                workdir=str(tmp),
+                log_path=tmp / "codex-run.log",
+                prompt_stdin_path=None,
+                codex_env={"PATH": "/bin"},
+                ts_now="2026-12-30T10:00:00+08:00",
+            )
+            with mock.patch.object(mod, "_check_codex_systemd_available", return_value=("sr", "sc", None)), \
+                 mock.patch.object(mod, "_query_systemd_unit_pid", return_value=999), \
+                 mock.patch.object(mod.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as srun:
+                pid, unit = mod._launch_codex_detached(**launch_args)
+                self.assertEqual(pid, 999)
+                self.assertTrue(unit)
+                sd_cmd = srun.call_args.args[0]
+                self.assertIn('approval_policy="never"', sd_cmd)
+                self.assertEqual(sd_cmd[-1], "-")
+
+            with mock.patch.object(mod, "_check_codex_systemd_available", return_value=(None, None, "disabled_by_env")), \
+                 mock.patch.object(mod, "_workspace_service", return_value=False), \
+                 mock.patch.object(mod.subprocess, "Popen", return_value=mock.Mock(pid=456)) as popen:
+                pid, unit = mod._launch_codex_detached(**launch_args)
+                self.assertEqual((pid, unit), (456, None))
+                popen_cmd = popen.call_args.args[0]
+                self.assertIn('approval_policy="never"', popen_cmd)
+                self.assertEqual(popen_cmd[-1], "-")
+
+            # cmd_send --dry-run injects default approval_policy="never" and honors target overrides
+            fake_codex = tmp / "fake-codex"
+            fake_codex.write_text("#!/bin/sh\necho codex-cli 0.1.0-mock\n", encoding="utf-8")
+            fake_codex.chmod(fake_codex.stat().st_mode | stat.S_IXUSR)
+            targets_file = tmp / "targets.json"
+            targets_file.write_text(
+                json.dumps(
+                    {
+                        "runsRoot": str(tmp / "runs"),
+                        "targets": {
+                            "codex": {"type": "codex", "bin": str(fake_codex)},
+                            "codex-custom": {
+                                "type": "codex",
+                                "bin": str(fake_codex),
+                                "approvalPolicy": "on-request",
+                            },
+                            "codex-snake": {
+                                "type": "codex",
+                                "bin": str(fake_codex),
+                                "approval_policy": "untrusted",
+                            },
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            for tgt, expected_policy in (
+                ("codex", 'approval_policy="never"'),
+                ("codex-custom", 'approval_policy="on-request"'),
+                ("codex-snake", 'approval_policy="untrusted"'),
+            ):
+                res = run_cli(
+                    DISPATCH_BIN, "send", "--to", tgt, "--task", f"t-{tgt}",
+                    "--goal", "check policy", "--text", "hi",
+                    "--targets-file", str(targets_file), "--dry-run", "--json",
+                )
+                self.assertEqual(res.returncode, 0, res.stderr or res.stdout)
+                cmd_out = json.loads(res.stdout)["command"]
+                self.assertIn("--config", cmd_out)
+                cidx = cmd_out.index("--config")
+                self.assertEqual(cmd_out[cidx + 1], expected_policy)
+
+    def test_codex_bwrap_rtm_newaddr_diagnostics_across_finish_reconcile_and_status(self) -> None:
+        mod = load_dispatch_module()
+        marker = mod.CODEX_BWRAP_RTM_NEWADDR_MARKER
+        with tempfile.TemporaryDirectory(prefix="dispatch-codex-bwrap-") as td:
+            tmp = Path(td)
+            runs_root = tmp / "runs"
+            runs_root.mkdir()
+            run_dir = runs_root / "fixture-bwrap-run"
+            run_dir.mkdir()
+            self.assertIsNone(mod.detect_codex_bwrap_hint(run_dir=run_dir))
+
+            # 1. Detect in codex-run.log (tail bounded to 64 KiB) & surface via reconcile
+            (run_dir / "codex-run.log").write_text(f"stderr: {marker}\n", encoding="utf-8")
+            diag_log = mod.detect_codex_bwrap_hint(run_dir=run_dir)
+            self.assertIsNotNone(diag_log)
+            assert diag_log is not None
+            self.assertEqual(diag_log["source"], "codex-run.log")
+            self.assertEqual(diag_log["code"], mod.CODEX_BWRAP_ROOT_CAUSE_CODE)
+            self.assertIn("/etc/apparmor.d/bwrap", diag_log["hint"])
+            self.assertIn("unprivileged_userns", diag_log["hint"])
+
+            now_dt = mod.dt.datetime.now().astimezone()
+            ep_file = tmp / "episodes.jsonl"
+            dispatch_ev = {
+                "event": "dispatch",
+                "ts": now_dt.isoformat(timespec="seconds"),
+                "taskId": "fixture-bwrap-run",
+                "target": "codex",
+                "workdir": str(run_dir),
+            }
+            mod.append_episode_event(ep_file, dispatch_ev)
+
+            # Clean run without bwrap marker has zero diagnostic fields in reconcile
+            clean_dir = runs_root / "fixture-clean-run"
+            clean_dir.mkdir()
+            clean_ev = {
+                "event": "dispatch",
+                "ts": now_dt.isoformat(timespec="seconds"),
+                "taskId": "fixture-clean-run",
+                "target": "codex",
+                "workdir": str(clean_dir),
+            }
+            cands = mod.reconcile_episode_candidates([dispatch_ev, clean_ev], runs_root, now_dt)
+            by_tid = {c["taskId"]: c for c in cands}
+            self.assertEqual(by_tid["fixture-bwrap-run"]["diagnostic"]["code"], mod.CODEX_BWRAP_ROOT_CAUSE_CODE)
+            self.assertIn("/etc/apparmor.d/bwrap", by_tid["fixture-bwrap-run"]["diagnosticHint"])
+            self.assertNotIn("diagnostic", by_tid["fixture-clean-run"])
+            self.assertNotIn("diagnosticHint", by_tid["fixture-clean-run"])
+
+            # cmd_reconcile text & JSON output
+            r_rec = run_cli(
+                DISPATCH_BIN, "reconcile", "--runs-root", str(runs_root),
+                "--episodes-file", str(ep_file), "--json",
+            )
+            self.assertEqual(r_rec.returncode, 0, r_rec.stderr)
+            rec_json = json.loads(r_rec.stdout)
+            self.assertEqual(rec_json["runningCount"], 1)
+            self.assertEqual(rec_json["candidates"][0]["diagnostic"]["code"], mod.CODEX_BWRAP_ROOT_CAUSE_CODE)
+
+            r_rec_txt = run_cli(
+                DISPATCH_BIN, "reconcile", "--runs-root", str(runs_root),
+                "--episodes-file", str(ep_file),
+            )
+            self.assertEqual(r_rec_txt.returncode, 0, r_rec_txt.stderr)
+            self.assertIn(mod.CODEX_BWRAP_ROOT_CAUSE_CODE, r_rec_txt.stdout)
+
+            # 2. codex-last-message.txt takes precedence over codex-run.log & surfaces via cmd_finish
+            (run_dir / "codex-last-message.txt").write_text(f"failed: {marker}\n", encoding="utf-8")
+            diag_msg = mod.detect_codex_bwrap_hint(run_dir=run_dir)
+            assert diag_msg is not None
+            self.assertEqual(diag_msg["source"], "codex-last-message.txt")
+
+            finish_args = mod.build_parser().parse_args([
+                "finish", "--task", "fixture-bwrap-run", "--outcome", "failed",
+                "--target", "codex", "--reason", "sandbox crash",
+                "--episodes-file", str(ep_file), "--json",
+            ])
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = mod.cmd_finish(finish_args)
+            self.assertEqual(rc, 0)
+            fin_payload = json.loads(buf.getvalue())
+            self.assertEqual(fin_payload["diagnostic"]["code"], mod.CODEX_BWRAP_ROOT_CAUSE_CODE)
+            self.assertIn("/etc/apparmor.d/bwrap", fin_payload["diagnosticHint"])
+
+            # 3. cmd_status surfaces diagnostic for latest non-done episode, then clears after done
+            fake_codex = tmp / "fake-codex"
+            fake_codex.write_text("#!/bin/sh\necho codex-cli 0.1.0-mock\n", encoding="utf-8")
+            fake_codex.chmod(fake_codex.stat().st_mode | stat.S_IXUSR)
+            auth_file = tmp / "auth.json"
+            auth_file.write_text(json.dumps({"tokens": {"access_token": "fixture"}}), encoding="utf-8")
+            targets_file = tmp / "targets.json"
+            targets_file.write_text(
+                json.dumps(
+                    {
+                        "runsRoot": str(runs_root),
+                        "targets": {
+                            "codex": {
+                                "type": "codex",
+                                "bin": str(fake_codex),
+                                "authFile": str(auth_file),
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            r_st_json = run_cli(
+                DISPATCH_BIN, "status", "codex", "--targets-file", str(targets_file),
+                "--episodes-file", str(ep_file), "--json",
+            )
+            self.assertEqual(r_st_json.returncode, 0, r_st_json.stderr)
+            st_codex = json.loads(r_st_json.stdout)["targets"]["codex"]
+            self.assertEqual(st_codex["diagnostic"]["code"], mod.CODEX_BWRAP_ROOT_CAUSE_CODE)
+            self.assertEqual(st_codex["diagnosticTaskId"], "fixture-bwrap-run")
+
+            r_st_txt = run_cli(
+                DISPATCH_BIN, "status", "codex", "--targets-file", str(targets_file),
+                "--episodes-file", str(ep_file),
+            )
+            self.assertEqual(r_st_txt.returncode, 0, r_st_txt.stderr)
+            self.assertIn(f"diag={mod.CODEX_BWRAP_ROOT_CAUSE_CODE}(fixture-bwrap-run)", r_st_txt.stdout)
+
+            # Subsequent done episode automatically clears status diagnostic (zero diagnostic fields)
+            mod.append_episode_event(ep_file, {
+                "event": "dispatch", "ts": now_dt.isoformat(timespec="seconds"),
+                "taskId": "fixture-ok-run", "target": "codex", "workdir": str(clean_dir),
+            })
+            mod.append_episode_event(ep_file, {
+                "event": "finish", "ts": now_dt.isoformat(timespec="seconds"),
+                "taskId": "fixture-ok-run", "target": "codex", "outcome": "done",
+            })
+            r_st_after = run_cli(
+                DISPATCH_BIN, "status", "codex", "--targets-file", str(targets_file),
+                "--episodes-file", str(ep_file), "--json",
+            )
+            self.assertEqual(r_st_after.returncode, 0, r_st_after.stderr)
+            st_after = json.loads(r_st_after.stdout)["targets"]["codex"]
+            self.assertNotIn("diagnostic", st_after)
+            self.assertNotIn("diagnosticHint", st_after)
+            self.assertNotIn("diagnosticTaskId", st_after)
 
 
 if __name__ == "__main__":

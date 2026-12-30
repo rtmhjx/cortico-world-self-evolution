@@ -40,6 +40,15 @@ PROXY_ENV_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "NO_
 DEFAULT_CODEX_SYSTEMD_UNIT_PREFIX = "cortico-codex"
 DEFAULT_CODEX_SYSTEMD_TIMEOUT_SEC = 10.0
 CODEX_SYSTEMD_ENV_KEYS = (*PROXY_ENV_KEYS, "CODEX_HOME", "PATH")
+DEFAULT_CODEX_APPROVAL_POLICY = "never"
+CODEX_BWRAP_RTM_NEWADDR_MARKER = "bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted"
+CODEX_BWRAP_ROOT_CAUSE_CODE = "codex_bwrap_apparmor_userns"
+CODEX_BWRAP_ROOT_CAUSE_HINT = (
+    "Ubuntu AppArmor unprivileged_userns blocked /usr/bin/bwrap loopback setup "
+    "(RTM_NEWADDR: Operation not permitted); configure /etc/apparmor.d/bwrap to allow "
+    "unprivileged_userns or switch away from bwrap sandbox"
+)
+CODEX_DIAG_LOG_TAIL_BYTES = 64 * 1024
 
 KV_RE = re.compile(r"([A-Za-z0-9_]+)=([^\s]+)")
 
@@ -471,6 +480,8 @@ def query_codex_status(target_cfg: dict[str, Any]) -> dict[str, Any]:
 def cmd_status(args: argparse.Namespace) -> int:
     cfg = load_targets(Path(args.targets_file))
     peer_cli = str(cfg.get("peerCli") or DEFAULT_PEER_CLI)
+    runs_root = Path(cfg.get("runsRoot") or DEFAULT_RUNS_ROOT)
+    episodes_path = Path(getattr(args, "episodes_file", DEFAULT_EPISODES_FILE) or DEFAULT_EPISODES_FILE)
     targets = cfg["targets"]
     if args.target == "all":
         names = [k for k, v in targets.items() if isinstance(v, dict) and v.get("type") in ("peer", "codex")]
@@ -508,6 +519,17 @@ def cmd_status(args: argparse.Namespace) -> int:
         if not results[name].get("ok"):
             any_err = True
 
+    for name, info in results.items():
+        if isinstance(info, dict) and info.get("ok") and info.get("type") == "codex":
+            codex_diag, codex_diag_task = _detect_latest_codex_episode_bwrap_hint(
+                episodes_path, runs_root, target_name=name
+            )
+            if codex_diag:
+                info["diagnostic"] = codex_diag
+                info["diagnosticHint"] = codex_diag["hint"]
+                if codex_diag_task:
+                    info["diagnosticTaskId"] = codex_diag_task
+
     if args.json:
         print(json.dumps({"ok": not any_err, "targets": results}, ensure_ascii=False, indent=2))
         return 0 if not any_err else 1
@@ -520,7 +542,13 @@ def cmd_status(args: argparse.Namespace) -> int:
         if info.get("type") == "codex":
             state = "READY" if info.get("loggedIn") else "NOT_LOGGED_IN"
             auth_lbl = "present" if info.get("authFileExists") else "missing"
-            print(f"{name:<10} | {state:<13} | version={info.get('version')} | auth={auth_lbl}")
+            diag_seg = ""
+            if info.get("diagnosticHint"):
+                diag_code = (info.get("diagnostic") or {}).get("code") or CODEX_BWRAP_ROOT_CAUSE_CODE
+                diag_task = info.get("diagnosticTaskId")
+                task_lbl = f"({diag_task})" if diag_task else ""
+                diag_seg = f" | diag={diag_code}{task_lbl}: {info['diagnosticHint']}"
+            print(f"{name:<10} | {state:<13} | version={info.get('version')} | auth={auth_lbl}{diag_seg}")
             continue
         state = "IDLE" if info["idle"] else f"BUSY({info['status']})"
         task = info["taskId"] or "-"
@@ -704,6 +732,150 @@ def _workspace_service() -> bool:
     return bool(re.search(r"/wse-[^/\n]+\.service(?:/|$)", groups, re.M))
 
 
+_CODEX_APPROVAL_POLICY_KV_RE = re.compile(r"(?:^|[.\s])approval_policy\s*=")
+
+
+def _is_codex_exec_cmd(cmd: list[str]) -> bool:
+    return len(cmd) >= 2 and cmd[1] == "exec"
+
+
+def _has_codex_approval_override(cmd: list[str]) -> bool:
+    """Return True if cmd already sets an approval policy or bypass flag."""
+    i = 0
+    n = len(cmd)
+    while i < n:
+        tok = str(cmd[i])
+        if tok in ("-a", "--ask-for-approval", "--dangerously-bypass-approvals-and-sandbox", "--full-auto"):
+            return True
+        if tok.startswith(("-a=", "--ask-for-approval=")):
+            return True
+        if tok in ("-c", "--config") and i + 1 < n:
+            if _CODEX_APPROVAL_POLICY_KV_RE.search(str(cmd[i + 1])):
+                return True
+            i += 2
+            continue
+        if tok.startswith(("-c=", "--config=")):
+            val = tok.split("=", 1)[1]
+            if _CODEX_APPROVAL_POLICY_KV_RE.search(val):
+                return True
+        i += 1
+    return False
+
+
+def _ensure_codex_approval_policy(
+    cmd: list[str],
+    policy: str | None = DEFAULT_CODEX_APPROVAL_POLICY,
+) -> list[str]:
+    """Ensure non-interactive codex exec carries --config approval_policy=<policy> unless overridden."""
+    out = list(cmd)
+    if not policy or not _is_codex_exec_cmd(out) or _has_codex_approval_override(out):
+        return out
+    cfg_args = ["--config", f'approval_policy="{policy}"']
+    if len(out) >= 3 and out[-1] == "-":
+        return out[:-1] + cfg_args + out[-1:]
+    return out[:2] + cfg_args + out[2:]
+
+
+def _resolve_report_path(run_dir: Path) -> Path:
+    run_dir = Path(run_dir)
+    root_report = run_dir / "report.md"
+    if root_report.is_file():
+        return root_report
+    out_report = run_dir / "out" / "report.md"
+    if out_report.is_file():
+        return out_report
+    return root_report
+
+
+def _resolve_reconcile_run_dir(raw_workdir: Any, runs_root: Path, task_id: str) -> Path:
+    fallback = runs_root / task_id
+    if not isinstance(raw_workdir, str):
+        return fallback
+    wd_text = raw_workdir.strip()
+    if not wd_text or "\x00" in wd_text:
+        return fallback
+    wd_path = Path(wd_text).expanduser()
+    candidate = wd_path if wd_path.is_absolute() else Path(os.path.normpath(str(runs_root / wd_path)))
+    try:
+        if candidate.is_dir():
+            return candidate
+    except OSError:
+        return fallback
+    return fallback
+
+
+def _read_text_tail(path: Path, max_bytes: int = CODEX_DIAG_LOG_TAIL_BYTES) -> str:
+    try:
+        if not path.is_file():
+            return ""
+        size = path.stat().st_size
+        with path.open("rb") as fh:
+            if size > max_bytes:
+                fh.seek(size - max_bytes)
+            return fh.read(max_bytes).decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def detect_codex_bwrap_hint(
+    *,
+    text: str | None = None,
+    run_dir: Path | None = None,
+    log_path: Path | None = None,
+    last_message_path: Path | None = None,
+) -> dict[str, str] | None:
+    """Detect Ubuntu AppArmor bwrap loopback failure in Codex logs/output."""
+    if text and CODEX_BWRAP_RTM_NEWADDR_MARKER in text:
+        return {
+            "code": CODEX_BWRAP_ROOT_CAUSE_CODE,
+            "marker": CODEX_BWRAP_RTM_NEWADDR_MARKER,
+            "source": "reason",
+            "hint": CODEX_BWRAP_ROOT_CAUSE_HINT,
+        }
+    last_msg = last_message_path or (run_dir / "codex-last-message.txt" if run_dir is not None else None)
+    if last_msg is not None and CODEX_BWRAP_RTM_NEWADDR_MARKER in _read_text_tail(last_msg):
+        return {
+            "code": CODEX_BWRAP_ROOT_CAUSE_CODE,
+            "marker": CODEX_BWRAP_RTM_NEWADDR_MARKER,
+            "source": "codex-last-message.txt",
+            "hint": CODEX_BWRAP_ROOT_CAUSE_HINT,
+        }
+    run_log = log_path or (run_dir / "codex-run.log" if run_dir is not None else None)
+    if run_log is not None and CODEX_BWRAP_RTM_NEWADDR_MARKER in _read_text_tail(run_log):
+        return {
+            "code": CODEX_BWRAP_ROOT_CAUSE_CODE,
+            "marker": CODEX_BWRAP_RTM_NEWADDR_MARKER,
+            "source": "codex-run.log",
+            "hint": CODEX_BWRAP_ROOT_CAUSE_HINT,
+        }
+    return None
+
+
+def _detect_latest_codex_episode_bwrap_hint(
+    episodes_path: Path,
+    runs_root: Path,
+    target_name: str = "codex",
+) -> tuple[dict[str, str] | None, str | None]:
+    """Inspect the latest non-done codex episode for bwrap loopback AppArmor failure."""
+    events = load_episodes(episodes_path)
+    if not events:
+        return None, None
+    codex_rows = [r for r in aggregate_episodes(events) if r.get("target") == target_name]
+    if not codex_rows:
+        return None, None
+    latest = codex_rows[-1]
+    if latest.get("outcome") == "done" or latest.get("status") == "done":
+        return None, None
+    reason_blob = "\n".join(
+        str(v) for v in (latest.get("failReason"), latest.get("cancelReason"), latest.get("note")) if v
+    )
+    run_dir = _resolve_reconcile_run_dir(latest.get("workdir"), runs_root, latest["taskId"])
+    diag = detect_codex_bwrap_hint(text=reason_blob or None, run_dir=run_dir)
+    if diag:
+        return diag, str(latest.get("taskId") or "")
+    return None, None
+
+
 def _launch_codex_detached(
     *,
     task_id: str,
@@ -715,6 +887,7 @@ def _launch_codex_detached(
     ts_now: str,
 ) -> tuple[int | None, str | None]:
     """Launch codex detached via systemd-run --user when reachable; fall back to Popen."""
+    cmd = _ensure_codex_approval_policy(cmd)
     with log_path.open("ab") as log_fh:
         header = f"=== dispatch codex task={task_id} ts={ts_now} workdir={workdir} ===\n".encode("utf-8")
         log_fh.write(header)
@@ -890,8 +1063,13 @@ def cmd_send(args: argparse.Namespace) -> int:
             "-o",
             str(codex_last_msg_path),
         ]
+        codex_approval_policy = str(
+            tcfg.get("approvalPolicy") or tcfg.get("approval_policy") or DEFAULT_CODEX_APPROVAL_POLICY
+        ).strip()
         if codex_model:
             cmd.extend(["-m", codex_model])
+        if codex_approval_policy and not _has_codex_approval_override(cmd):
+            cmd.extend(["--config", f'approval_policy="{codex_approval_policy}"'])
         if brief_path is not None:
             cmd.append("-")
             codex_stdin_from_brief = True
@@ -1221,17 +1399,45 @@ def cmd_finish(args: argparse.Namespace) -> int:
     }
     if args.calls is not None:
         ev["calls"] = args.calls
-    if args.note:
-        ev["note"] = args.note.strip()
+    reason_text = str(getattr(args, "reason", "") or "").strip()
+    note_text = str(getattr(args, "note", "") or "").strip()
+    if reason_text:
+        if args.outcome == "failed":
+            ev["failReason"] = reason_text
+        elif args.outcome == "cancelled":
+            ev["cancelReason"] = reason_text
+    if note_text:
+        ev["note"] = note_text
+
+    codex_diag: dict[str, str] | None = None
+    if target == "codex" and args.outcome != "done":
+        finish_run_dir = _resolve_reconcile_run_dir(
+            last_dispatch.get("workdir") if last_dispatch else None,
+            DEFAULT_RUNS_ROOT,
+            args.task,
+        )
+        if not finish_run_dir.is_dir() and report_path:
+            finish_run_dir = report_path.parent
+        codex_diag = detect_codex_bwrap_hint(
+            text="\n".join(v for v in (reason_text, note_text) if v) or None,
+            run_dir=finish_run_dir,
+        )
 
     append_episode_event(episodes_path, ev)
     if args.json:
-        print(json.dumps({"ok": True, "event": ev}, ensure_ascii=False, indent=2))
+        payload: dict[str, Any] = {"ok": True, "event": ev}
+        if codex_diag:
+            payload["diagnostic"] = codex_diag
+            payload["diagnosticHint"] = codex_diag["hint"]
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
-        print(
+        line = (
             f"FINISHED {args.task} | outcome={args.outcome} | target={target} | "
             f"wall={wall_sec}s | report={ev['reportStatus']} | artifact={check} | basis=reported"
         )
+        if codex_diag:
+            line += f" | diag={codex_diag['code']}: {codex_diag['hint']}"
+        print(line)
     return 0
 
 
@@ -1283,6 +1489,14 @@ def aggregate_episodes(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
             row["goal"] = ev["goal"]
         if ev.get("seeded"):
             row["seeded"] = True
+        if ev.get("workdir"):
+            row["workdir"] = ev["workdir"]
+        if ev.get("note"):
+            row["note"] = ev["note"]
+        if ev.get("failReason"):
+            row["failReason"] = ev["failReason"]
+        if ev.get("cancelReason"):
+            row["cancelReason"] = ev["cancelReason"]
 
         etype = ev.get("event")
         if etype == "dispatch":
@@ -1290,6 +1504,8 @@ def aggregate_episodes(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
             row["outcome"] = None
             row.update(artifactCheck="unspecified", reportStatus="unknown", reportExists=False,
                        reportPath=None, basis=None, kitUsed=[], wallSec=None)
+            if ev.get("ts"):
+                row["dispatchTs"] = ev["ts"]
             if not row["startedAt"] and ev.get("ts"):
                 row["startedAt"] = ev["ts"]
             row["attempts"].append({
@@ -1414,6 +1630,122 @@ def cmd_history(args: argparse.Namespace) -> int:
     return 0
 
 
+def reconcile_episode_candidates(
+    events: list[dict[str, Any]],
+    runs_root: Path,
+    now_dt: dt.datetime,
+    stale_hours: float = 6.0,
+) -> list[dict[str, Any]]:
+    """Read-only scan of running episodes: report.md on disk => likely finished, never closed."""
+    out: list[dict[str, Any]] = []
+    for r in aggregate_episodes(events):
+        if r.get("status") != "running":
+            continue
+        start = parse_ts(r.get("dispatchTs") or r.get("startedAt") or r.get("updatedAt"))
+        run_dir = _resolve_reconcile_run_dir(r.get("workdir"), runs_root, r["taskId"])
+        report_path = _resolve_report_path(run_dir)
+        report_exists = report_path.is_file()
+        report_mtime = None
+        inferred_wall = None
+        age_hours = None
+        if start is not None:
+            age_hours = round(max(0.0, (now_dt - start).total_seconds() / 3600.0), 2)
+        if report_exists:
+            report_mtime = dt.datetime.fromtimestamp(report_path.stat().st_mtime).astimezone()
+            if start is not None:
+                inferred_wall = round(max(0.0, (report_mtime - start).total_seconds()), 1)
+        stale = bool(age_hours is not None and age_hours >= stale_hours)
+        if report_exists:
+            suggestion = "finish_done"
+        elif stale:
+            suggestion = "stale_running"
+        else:
+            suggestion = "wait"
+        cand: dict[str, Any] = {
+            "taskId": r["taskId"],
+            "target": r.get("target"),
+            "dispatchTs": r.get("dispatchTs") or r.get("startedAt"),
+            "steerCount": r.get("steerCount", 0),
+            "ageHours": age_hours,
+            "runDir": str(run_dir),
+            "reportPath": str(report_path),
+            "reportExists": report_exists,
+            "kitUsed": [],
+            "reportMtime": report_mtime.isoformat(timespec="seconds") if report_mtime else None,
+            "inferredWallSec": inferred_wall,
+            "stale": stale,
+            "suggestion": suggestion,
+        }
+        if r.get("target") == "codex":
+            codex_diag = detect_codex_bwrap_hint(run_dir=run_dir)
+            if codex_diag:
+                cand["diagnostic"] = codex_diag
+                cand["diagnosticHint"] = codex_diag["hint"]
+        out.append(cand)
+    return out
+
+
+def cmd_reconcile(args: argparse.Namespace) -> int:
+    episodes_path = Path(args.episodes_file)
+    events = load_episodes(episodes_path)
+    now_dt = dt.datetime.now().astimezone()
+    runs_root = Path(args.runs_root) if args.runs_root else DEFAULT_RUNS_ROOT
+    cands = reconcile_episode_candidates(events, runs_root, now_dt, stale_hours=args.stale_hours)
+    if args.task:
+        cands = [c for c in cands if c["taskId"] == args.task]
+    planned = [c for c in cands if c["suggestion"] == "finish_done"]
+    applied: list[str] = []
+    if args.apply:
+        for c in planned:
+            ev = {
+                "event": "finish",
+                "ts": now_dt.isoformat(timespec="seconds"),
+                "taskId": c["taskId"],
+                "target": c["target"] or "unknown",
+                "outcome": "done",
+                "wallSec": c["inferredWallSec"],
+                "wallSecSource": "report_mtime",
+                "reportPath": c["reportPath"],
+                "reportExists": True,
+                "kitUsed": c["kitUsed"],
+                "reconciled": True,
+            }
+            append_episode_event(episodes_path, ev)
+            applied.append(c["taskId"])
+    payload = {
+        "ok": True,
+        "episodesFile": str(episodes_path),
+        "runsRoot": str(runs_root),
+        "staleHours": args.stale_hours,
+        "runningCount": len(cands),
+        "plannedCount": len(planned),
+        "staleRunningCount": sum(1 for c in cands if c["suggestion"] == "stale_running"),
+        "applied": applied,
+        "appliedCount": len(applied),
+        "candidates": cands,
+    }
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(
+            f"RECONCILE running={payload['runningCount']} planned={payload['plannedCount']} "
+            f"stale={payload['staleRunningCount']} applied={payload['appliedCount']}"
+        )
+        for c in cands:
+            wall_lbl = f"{c['inferredWallSec']}s" if c["inferredWallSec"] is not None else "-"
+            line = (
+                f"  [{c['suggestion']:<13}] {c['taskId']} | age={c['ageHours']}h | "
+                f"wall_inferred={wall_lbl} | report={c['reportExists']}"
+            )
+            if c.get("kitUsed"):
+                line += f" | kit={','.join(c['kitUsed'])}"
+            if c.get("diagnosticHint"):
+                diag_code = (c.get("diagnostic") or {}).get("code") or CODEX_BWRAP_ROOT_CAUSE_CODE
+                line += f" | diag={diag_code}: {c['diagnosticHint']}"
+            print(line)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="dispatch",
@@ -1424,6 +1756,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_st = sub.add_parser("status", help="Query target status (<target>|all)")
     p_st.add_argument("target", nargs="?", default="all")
     p_st.add_argument("--targets-file", default=str(DEFAULT_TARGETS_FILE))
+    p_st.add_argument("--episodes-file", default=str(DEFAULT_EPISODES_FILE))
     p_st.add_argument("--json", action="store_true")
     p_st.set_defaults(func=cmd_status)
 
@@ -1473,6 +1806,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_fin.add_argument("--artifact", type=Path, help="Compare this file to the dispatch digest")
     p_fin.add_argument("--report", default="")
     p_fin.add_argument("--note", default="")
+    p_fin.add_argument("--reason", default="", help="Optional reason for failed/cancelled outcomes (stored as failReason/cancelReason)")
     p_fin.add_argument("--calls", type=int, default=None)
     p_fin.add_argument("--wall-sec", type=float, default=None)
     p_fin.add_argument("--kit-used", default="")
@@ -1486,6 +1820,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_hist.add_argument("--episodes-file", default=str(DEFAULT_EPISODES_FILE))
     p_hist.add_argument("--json", action="store_true")
     p_hist.set_defaults(func=cmd_history)
+
+    p_rec = sub.add_parser("reconcile", help="Preview/close running episodes that already have report.md on disk")
+    p_rec.add_argument("--task", default="")
+    p_rec.add_argument("--runs-root", default="")
+    p_rec.add_argument("--stale-hours", type=float, default=6.0)
+    p_rec.add_argument("--apply", action="store_true", help="Append reconciled finish events (default: read-only preview)")
+    p_rec.add_argument("--episodes-file", default=str(DEFAULT_EPISODES_FILE))
+    p_rec.add_argument("--json", action="store_true")
+    p_rec.set_defaults(func=cmd_reconcile)
 
     return ap
 
